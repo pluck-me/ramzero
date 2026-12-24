@@ -22,6 +22,7 @@ pub const WM_GETMINMAXINFO: u32 = 0x0024;
 pub const WM_DRAWITEM: u32 = 0x002B;
 pub const WM_MEASUREITEM: u32 = 0x002C;
 pub const WM_SETFONT: u32 = 0x0030;
+pub const WM_GETOBJECT: u32 = 0x003D;
 pub const WM_NOTIFY: u32 = 0x004E;
 pub const WM_NCDESTROY: u32 = 0x0082;
 pub const WM_NCPAINT: u32 = 0x0085;
@@ -440,6 +441,8 @@ extern "system" {
     pub fn CallWindowProcW(proc_: Option<WndProc>, hwnd: Handle, msg: u32, w: usize, l: isize) -> isize;
     pub fn SetWindowLongPtrW(hwnd: Handle, index: i32, value: isize) -> isize;
     pub fn SetFocus(hwnd: Handle) -> Handle;
+    pub fn GetFocus() -> Handle;
+    pub fn NotifyWinEvent(event: u32, hwnd: Handle, object: i32, child: i32);
     pub fn SendMessageTimeoutW(
         hwnd: Handle,
         msg: u32,
@@ -633,7 +636,7 @@ pub fn stop_inheriting_std_handles() {
 }
 
 /// Resolve `symbol` (NUL-terminated, or an ordinal cast to a pointer) from a system DLL.
-fn proc_address(dll: &str, symbol: *const u8) -> Option<*const c_void> {
+pub fn proc_address(dll: &str, symbol: *const u8) -> Option<*const c_void> {
     // System32 only: an elevated GUI must never pick up a DLL planted beside the executable.
     const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
     let name = crate::winapi::to_wide(dll);
@@ -651,6 +654,21 @@ fn proc_address(dll: &str, symbol: *const u8) -> Option<*const c_void> {
     }
     let address = unsafe { GetProcAddress(module, symbol) };
     (!address.is_null()).then_some(address)
+}
+
+/// Prepare this thread for calls from other programs. It has a message loop, as they need.
+pub fn start_com() -> bool {
+    type Init = unsafe extern "system" fn(*const c_void, u32) -> i32;
+    const COINIT_APARTMENTTHREADED: u32 = 2;
+    proc_address("ole32.dll", c"CoInitializeEx".as_ptr().cast())
+        .is_some_and(|p| unsafe { transmute::<*const c_void, Init>(p)(ptr::null(), COINIT_APARTMENTTHREADED) } >= 0)
+}
+
+/// Copy a NUL-terminated text into a string that another program frees.
+pub fn bstr(text: &[u16]) -> *const u16 {
+    type Alloc = unsafe extern "system" fn(*const u16) -> *const u16;
+    proc_address("oleaut32.dll", c"SysAllocString".as_ptr().cast())
+        .map_or(ptr::null(), |p| unsafe { transmute::<*const c_void, Alloc>(p)(text.as_ptr()) })
 }
 
 /// Opt into per-monitor-v2 DPI awareness (Windows 10 1703+).

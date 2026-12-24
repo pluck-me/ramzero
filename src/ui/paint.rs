@@ -1,6 +1,7 @@
 //! Theme, layout and GDI rendering of the compact grouped memory view.
 //! The same `render` routine draws the live window and the `--screenshot-bmp` export.
 
+use super::access::{self, Part};
 use super::ffi::*;
 use crate::winapi::to_wide;
 use std::io::Write;
@@ -126,6 +127,8 @@ pub enum Hit {
     Button,
     Arrow,
     Status,
+    /// A row of the settings window, and the key that does the same as a press.
+    Row(usize, usize),
 }
 
 /// Everything needed to draw one frame.
@@ -136,8 +139,41 @@ pub struct View {
     /// Draw the UAC shield next to the button caption (process is not elevated).
     pub shield: bool,
     pub status: String,
+    /// A click on the status line shows more.
+    pub status_opens: bool,
     pub hover: Hit,
     pub pressed: Hit,
+    /// The part that Space and Enter press.
+    pub focus: Hit,
+    /// Draw a frame around it, because the user works with the keyboard.
+    pub shows_focus: bool,
+}
+
+impl View {
+    /// The same frame in words.
+    pub fn parts(&self, layout: &Layout) -> Vec<Part> {
+        let mut parts = Vec::with_capacity(20);
+        let mut add = |hit, name: &str, value: &str, action: &'static str, area| {
+            let (role, mut state) =
+                if action.is_empty() { (access::TEXT, 0) } else { (access::BUTTON, access::FOCUSABLE) };
+            if hit == self.focus {
+                state |= access::FOCUSED;
+            }
+            parts.push(Part { name: name.to_string(), value: value.to_string(), role, state, action, area, hit });
+        };
+        for (i, group) in self.groups.iter().enumerate() {
+            let (value, action) = if group.collapsed { ("collapsed", "Expand") } else { ("expanded", "Collapse") };
+            add(Hit::Header(i), group.title, value, action, layout.headers[i]);
+            for (row, &area) in group.rows.iter().zip(&layout.rows[i]) {
+                add(Hit::None, &format!("{}: {}", row.label, row.value), "", "", area);
+            }
+        }
+        add(Hit::Button, self.button, "", "Press", layout.button);
+        add(Hit::Arrow, "Clean once with another preset or area", "", "Open", layout.arrow);
+        let (hit, action) = if self.status_opens { (Hit::Status, "Press") } else { (Hit::None, "") };
+        add(hit, &self.status, "", action, layout.status);
+        parts
+    }
 }
 
 pub struct Layout {
@@ -466,6 +502,19 @@ pub fn render(hdc: Handle, view: &View, layout: &Layout, fonts: &Fonts) {
     unsafe {
         SelectObject(hdc, old);
     }
+    if view.shows_focus {
+        let inside = |r: Rect| Rect::new(r.left + s(3), r.top + s(3), r.right - s(3), r.bottom - s(3));
+        let area = match view.focus {
+            Hit::Header(i) => layout.headers.get(i).copied(),
+            Hit::Button => Some(inside(caption_area)),
+            Hit::Arrow => Some(inside(arrow)),
+            Hit::Status => Some(layout.status),
+            Hit::Row(..) | Hit::None => None,
+        };
+        if let Some(area) = area {
+            frame(hdc, area, theme.dim, line);
+        }
+    }
 }
 
 /// Top-down 32bpp DIB section selected into its own memory DC.
@@ -625,23 +674,30 @@ mod tests {
     }
 
     #[test]
-    fn the_status_line_lights_up_under_the_pointer() {
-        let drawn = |hover| {
+    fn pointer_and_keyboard_show_where_they_are() {
+        let drawn = |hover, focus| {
             let view = View {
                 dark: true,
                 groups: Vec::new(),
                 button: "",
                 shield: false,
                 status: "status".to_string(),
+                status_opens: true,
                 hover,
                 pressed: Hit::None,
+                focus,
+                shows_focus: focus != Hit::None,
             };
             let layout = Layout::for_view(&view, 96);
             let mut canvas = Canvas::new(layout.width, layout.height).unwrap();
             render(canvas.dc, &view, &layout, &Fonts::new(96));
             canvas.pixels().to_vec()
         };
-        assert!(drawn(Hit::Status) != drawn(Hit::None));
+        let plain = drawn(Hit::None, Hit::None);
+        assert!(drawn(Hit::Status, Hit::None) != plain);
+        for focus in [Hit::Button, Hit::Arrow, Hit::Status] {
+            assert!(drawn(Hit::None, focus) != plain, "{focus:?}");
+        }
     }
 
     #[test]
@@ -660,8 +716,11 @@ mod tests {
             button: "Clean memory",
             shield: true,
             status: "status".to_string(),
+            status_opens: true,
             hover: Hit::Header(0),
             pressed: Hit::Button,
+            focus: Hit::Button,
+            shows_focus: true,
         };
         let frame = |dpi| {
             let fonts = Fonts::new(dpi);

@@ -4,6 +4,7 @@
 //! All state lives in one thread-local [`App`]. It is only ever borrowed through [`with`],
 //! and never across a call that runs a modal loop (menus, message boxes, UAC).
 
+mod access;
 mod apps;
 mod ffi;
 mod idle;
@@ -29,6 +30,7 @@ use crate::winapi::scheduler::{
     gui_task_installed, gui_task_is_outdated, install_gui_task, uninstall_gui_task, update_gui_copy,
 };
 use crate::winapi::{self_trim_footprint, to_wide};
+use access::{Access, Part};
 use ffi::*;
 use idle::IdleTrim;
 use paint::{
@@ -233,6 +235,10 @@ struct App {
     status: String,
     hover: Hit,
     pressed: Hit,
+    /// The part of the window that Space and Enter press.
+    focus: Hit,
+    /// The user has moved the focus with the keyboard, so show where it is.
+    shows_focus: bool,
     tray: Tray,
     hotkey: bool,
     startup_task: Option<bool>,
@@ -413,8 +419,11 @@ fn build_view(
         },
         shield: !admin,
         status: status.to_string(),
+        status_opens: false,
         hover: Hit::None,
         pressed: Hit::None,
+        focus: Hit::None,
+        shows_focus: false,
     }
 }
 
@@ -444,8 +453,16 @@ impl App {
             self.cleaning,
             &self.status,
         );
+        view.status_opens = self.config_mistake.is_some();
         view.hover = self.hover;
         view.pressed = self.pressed;
+        let is_there = match self.focus {
+            Hit::Header(i) => i < view.groups.len(),
+            Hit::Status => view.status_opens,
+            _ => true,
+        };
+        view.focus = if is_there { self.focus } else { Hit::Button };
+        view.shows_focus = self.shows_focus;
         if let Some(name) = &self.auto.paused_by {
             view.status = format!("Auto-clean paused while {name} runs");
         }
@@ -457,6 +474,10 @@ impl App {
 
     fn layout(&self) -> Layout {
         Layout::for_view(&self.view(), self.fonts.dpi)
+    }
+
+    fn parts(&self) -> Vec<Part> {
+        self.view().parts(&self.layout())
     }
 
     /// What the user points at. The status line only counts if it has more to say.
@@ -1388,20 +1409,57 @@ fn on_left_up(l: isize) {
         ReleaseCapture();
     }
     invalidate();
-    let Some(clicked) = clicked.flatten() else {
-        return;
-    };
-    match clicked {
+    if let Some(clicked) = clicked.flatten() {
+        press(clicked);
+    }
+}
+
+/// What a click on a part of the window does, or a key while it has the focus.
+fn press(part: Hit) {
+    match part {
         Hit::Button => request_clean(CleanWhat::Selected, true),
+        Hit::Arrow => show_dropdown(),
         Hit::Header(i) => {
             with(|app| {
                 app.prefs.collapsed[i] = !app.prefs.collapsed[i];
                 app.save_prefs();
             });
             invalidate();
+            tell(access::EVENT_VALUE, part);
         }
         Hit::Status => show_mistake(),
-        Hit::Arrow | Hit::None => {}
+        Hit::Row(..) | Hit::None => {}
+    }
+}
+
+fn parts() -> Option<(Handle, Vec<Part>)> {
+    with(|app| (app.hwnd, app.parts()))
+}
+
+static ACCESS: Access = Access::new(TITLE, parts);
+
+/// Tell screen readers that something happened to a part of the window.
+fn tell(event: u32, hit: Hit) {
+    if let Some((window, parts)) = parts() {
+        access::notify(window, event, parts.iter().position(|part| part.hit == hit));
+    }
+}
+
+fn focus_on(hit: Hit) {
+    with(|app| (app.focus, app.shows_focus) = (hit, true));
+    invalidate();
+    tell(access::EVENT_FOCUS, hit);
+}
+
+/// The next part that can be pressed, or the one before.
+fn next_part(parts: &[Part], focus: Hit, forward: bool) -> Hit {
+    let step = if forward { 1 } else { parts.len() - 1 };
+    let mut index = parts.iter().position(|part| part.hit == focus).unwrap_or(0);
+    loop {
+        index = (index + step) % parts.len();
+        if parts[index].hit != Hit::None {
+            return parts[index].hit;
+        }
     }
 }
 
@@ -1634,8 +1692,33 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
                         hide_window();
                     }
                 }
-                VK_RETURN | VK_SPACE if !repeated => request_clean(CleanWhat::Selected, true),
+                VK_TAB | VK_UP | VK_DOWN => {
+                    let forward = w == VK_DOWN || (w == VK_TAB && GetKeyState(VK_SHIFT) >= 0);
+                    if let Some(next) = with(|app| next_part(&app.parts(), app.view().focus, forward)) {
+                        focus_on(next);
+                    }
+                }
+                VK_RETURN | VK_SPACE if !repeated => {
+                    press(with(|app| app.view().focus).unwrap_or_default());
+                }
                 _ => {}
+            }
+            0
+        }
+        WM_SETFOCUS => {
+            if let Some(focus) = with(|app| app.view().focus) {
+                tell(access::EVENT_FOCUS, focus);
+            }
+            0
+        }
+        WM_GETOBJECT => access::answer(&ACCESS, owner, w, l),
+        access::WM_APP_ACT => {
+            // The window does not answer to the mouse either while a question is open.
+            let hit = with(|app| app.parts().get(w).filter(|_| !app.modal).map(|part| part.hit));
+            match hit.flatten() {
+                Some(hit) if l == 1 => focus_on(hit),
+                Some(hit) => press(hit),
+                None => {}
             }
             0
         }
@@ -2026,6 +2109,8 @@ pub fn run(options: GuiOptions) -> Result<()> {
         status,
         hover: Hit::None,
         pressed: Hit::None,
+        focus: Hit::Button,
+        shows_focus: false,
         tray: Tray::default(),
         hotkey: false,
         startup_task: None,
@@ -2211,6 +2296,36 @@ mod tests {
             assert_eq!(Layout::for_view(&view, 96).headers.len(), groups);
         }
         assert!(!build_view(None, &prefs, true, false, "").shield);
+    }
+
+    #[test]
+    fn keyboard_and_screen_reader_reach_what_the_mouse_reaches() {
+        let mut prefs = Prefs::defaults(&AppConfig::default());
+        prefs.collapsed = [false, true, false, false];
+        let mut view = build_view(None, &prefs, false, false, "a mistake");
+        (view.status_opens, view.focus) = (true, Hit::Button);
+        let layout = Layout::for_view(&view, 96);
+        let parts = view.parts(&layout);
+        let mut focus = Hit::Button;
+        let mut around = vec![Hit::Arrow, Hit::Status];
+        around.extend((0..4).map(Hit::Header).chain([Hit::Button]));
+        for &expected in &around {
+            assert_eq!(next_part(&parts, expected, false), focus);
+            focus = next_part(&parts, focus, true);
+            assert_eq!(focus, expected);
+            let part = parts.iter().find(|part| part.hit == focus).unwrap();
+            assert_eq!(layout.hit(part.area.left + 4, part.area.top + 4), focus);
+            assert!(!part.name.is_empty() && !part.action.is_empty());
+        }
+        let words: Vec<&str> = parts.iter().map(|part| part.name.as_str()).collect();
+        assert_eq!(words[..5], ["Physical memory", "Usage: 0.0%", "Available: 0 B", "Total available: 0 B", "Pagefile / Commit"]);
+        // The second group is collapsed, so its rows are not there.
+        assert_eq!((words[5], words[12..].len()), ("System working set", 4));
+        assert_eq!((parts[0].value.as_str(), parts[4].value.as_str()), ("expanded", "collapsed"));
+
+        // A status line that opens nothing is only a text.
+        view.status_opens = false;
+        assert_eq!(next_part(&view.parts(&layout), Hit::Arrow, true), Hit::Header(0));
     }
 
     #[test]
