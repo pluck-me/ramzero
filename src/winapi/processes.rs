@@ -121,12 +121,20 @@ pub struct ProcessMemoryInfo {
     pub is_suspended: bool,
 }
 
+/// Grow `buf` to `target` bytes. Without `try_reserve_exact`, the program would end if Windows has
+/// no memory left, which is just when it is needed.
 #[inline]
-fn grow_buf_exact(buf: &mut Vec<u8>, target: usize) {
+fn grow_buf_exact(buf: &mut Vec<u8>, target: usize) -> Result<()> {
     if target > buf.len() {
-        buf.reserve_exact(target - buf.len());
+        buf.try_reserve_exact(target - buf.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                "not enough memory for the list of processes",
+            )
+        })?;
         buf.resize(target, 0);
     }
+    Ok(())
 }
 
 /// Reusable single-syscall process scanner backed by `NtQuerySystemInformation(SystemProcessInformation)`.
@@ -162,7 +170,7 @@ impl ProcessScanner {
     fn query_raw(&mut self, class: u32) -> Result<usize> {
         let min_len = self.desired_buf_len.max(INITIAL_SCAN_BUFFER);
         if self.buf.len() < min_len {
-            grow_buf_exact(&mut self.buf, min_len);
+            grow_buf_exact(&mut self.buf, min_len)?;
         }
 
         let mut ret_len: u32 = 0;
@@ -190,7 +198,7 @@ impl ProcessScanner {
                 } else {
                     self.buf.len().saturating_mul(2).min(MAX_SCAN_BUFFER)
                 };
-                grow_buf_exact(&mut self.buf, target);
+                grow_buf_exact(&mut self.buf, target)?;
                 self.desired_buf_len = target;
                 continue;
             }
@@ -1153,12 +1161,16 @@ mod tests {
         assert_eq!(lookup_ws(&[], 4), None);
 
         let mut buf = Vec::new();
-        grow_buf_exact(&mut buf, 1024);
+        grow_buf_exact(&mut buf, 1024).unwrap();
         assert_eq!(buf.len(), 1024);
         assert!(buf.capacity() >= 1024);
-        grow_buf_exact(&mut buf, 1024 + 16_384);
+        grow_buf_exact(&mut buf, 1024 + 16_384).unwrap();
         assert_eq!(buf.len(), 17_408);
         assert!(buf.capacity() >= 17_408);
+        // More than Windows can give is an error, and what is there stays usable.
+        let error = grow_buf_exact(&mut buf, isize::MAX as usize).unwrap_err();
+        assert!(error.to_string().contains("not enough memory"), "{error}");
+        assert_eq!(buf.len(), 17_408);
     }
 
     #[test]
