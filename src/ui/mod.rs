@@ -6,6 +6,7 @@
 
 mod apps;
 mod ffi;
+mod idle;
 mod menu;
 mod paint;
 mod prefs;
@@ -28,6 +29,7 @@ use crate::winapi::scheduler::{
 };
 use crate::winapi::{self_trim_footprint, to_wide};
 use ffi::*;
+use idle::IdleTrim;
 use paint::{
     paint_buffered, render, Canvas, Fonts, Group, Hit, Layout, Level, Row, View,
     COLOR_DANGER, COLOR_OK, COLOR_WARNING,
@@ -206,6 +208,8 @@ struct App {
     last_app: Option<u32>,
     ticks: u32,
     auto: AutoClean,
+    /// `None` while "Trim idle apps after" is off.
+    idle: Option<IdleTrim>,
     eco: EcoLedger,
     /// Thread of the last cleanup, which may still be running.
     worker: Option<JoinHandle<()>>,
@@ -522,6 +526,28 @@ impl App {
             .map(CleanWhat::Auto)
     }
 
+    /// Trim the apps that nobody uses, unless a cleanup runs or `starts` now. Like the daemon, this
+    /// starts neither the cooldown nor the interval of the cleanups over, because it does not touch
+    /// the apps in use.
+    fn trim_idle_apps(&mut self, starts: bool) {
+        let minutes = if self.config_refused { 0 } else { self.prefs.trim_idle };
+        if minutes == 0 {
+            self.idle = None;
+            return;
+        }
+        let idle = match &mut self.idle {
+            Some(idle) if idle.minutes == minutes => idle,
+            idle => idle.insert(IdleTrim::new(minutes, Duration::from_millis(TICK_MS.into()))),
+        };
+        let foreground = get_foreground_pid().filter(|_| self.prefs.protect_foreground);
+        let busy = starts || self.cleaning || self.elevating || apps::is_trimming();
+        let rules = || idle::Rules::new(&self.prefs, &self.cfg);
+        let result = idle.tick(Instant::now(), foreground, busy, rules);
+        if let Some(text) = result.filter(|_| !self.cleaning) {
+            self.status = text;
+        }
+    }
+
     fn register_hotkey(&mut self) {
         if !self.hotkey {
             const VK_F1_CODE: u32 = VK_F1 as u32;
@@ -569,7 +595,7 @@ impl App {
         if self.config_mistake.as_ref() == Some(&self.status) {
             self.status = first_status(mistake.as_deref(), self.admin);
         }
-        // The interval follows the config.
+        // The interval and the idle time follow the config.
         if let Ok(prefs) = self.prefs_file.read((!refused).then_some(&cfg)) {
             self.prefs = prefs;
         }
@@ -617,7 +643,9 @@ fn on_tick() {
         if app.status == idle_status(app.admin, !taken) {
             app.status = idle_status(app.admin, taken).to_string();
         }
-        (app.auto_trigger(), app.stranded())
+        let auto = app.auto_trigger();
+        app.trim_idle_apps(auto.is_some());
+        (auto, app.stranded())
     }) else {
         return;
     };
@@ -1193,6 +1221,8 @@ fn command(id: u32) {
                 change(|p| p.above = menu::ABOVE_VALUES[i]);
             } else if let Some(i) = index(menu::EVERY, menu::EVERY_VALUES.len()) {
                 change(|p| p.every = menu::EVERY_VALUES[i]);
+            } else if let Some(i) = index(menu::IDLE, menu::IDLE_VALUES.len()) {
+                change(|p| p.trim_idle = menu::IDLE_VALUES[i]);
             } else if let Some(i) = index(menu::ONCE_PRESET, menu::PRESETS.len()) {
                 request_clean(CleanWhat::Preset(menu::PRESETS[i].0), true);
             } else if let Some(i) = index(menu::ONCE_AREA, menu::AREAS.len()) {
@@ -1871,6 +1901,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
         last_app: None,
         ticks: 0,
         auto: AutoClean::new(Instant::now()),
+        idle: None,
         eco: EcoLedger::default(),
         worker: None,
         cleaning: false,
@@ -2010,14 +2041,18 @@ mod tests {
     fn the_longest_result_fits_in_the_status_line() {
         let fonts = Fonts::new(96);
         let canvas = Canvas::new(1, 1).unwrap();
-        let text = result_text(1023 << 20, 100.0, 88.8, 88_880, 10);
-        assert!(text.ends_with(" 10 failed"), "{text}");
+        let cleanup = result_text(1023 << 20, 100.0, 88.8, 88_880, 10);
+        assert!(cleanup.ends_with(" 10 failed"), "{cleanup}");
+        let idle = idle::result_text(1023 << 20, "100 idle apps (a.exe, b.exe, c.exe, ...)");
+        assert_eq!(idle, "Released 1023.0 MiB from 100 idle apps");
         let status = Layout::new(&[(3, false); 4], 96).status;
-        unsafe {
-            let old = SelectObject(canvas.dc, fonts.small);
-            let width = paint::text_width(canvas.dc, &text);
-            SelectObject(canvas.dc, old);
-            assert!(width <= status.right - status.left, "{text}: {width}");
+        for text in [cleanup, idle] {
+            unsafe {
+                let old = SelectObject(canvas.dc, fonts.small);
+                let width = paint::text_width(canvas.dc, &text);
+                SelectObject(canvas.dc, old);
+                assert!(width <= status.right - status.left, "{text}: {width}");
+            }
         }
     }
 
@@ -2083,6 +2118,7 @@ mod tests {
             (menu::PRESET, menu::PRESETS.len()),
             (menu::ABOVE, menu::ABOVE_VALUES.len()),
             (menu::EVERY, menu::EVERY_VALUES.len()),
+            (menu::IDLE, menu::IDLE_VALUES.len()),
             (menu::ONCE_PRESET, menu::PRESETS.len()),
             (menu::ONCE_AREA, menu::AREAS.len()),
         ];

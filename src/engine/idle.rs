@@ -36,14 +36,13 @@ struct Tracked {
     trimmed: bool,
 }
 
-/// Decides which processes nobody uses, for the daemon and later the tray app.
+/// Decides which processes nobody uses, for the daemon and the tray app.
 #[derive(Debug)]
 pub struct IdleTracker {
     after: Duration,
     every: Duration,
     next_list: Option<Instant>,
     last_list: Option<Instant>,
-    /// Sorted by id and start time.
     processes: Vec<Tracked>,
 }
 
@@ -113,11 +112,11 @@ impl IdleTracker {
         let mut processes = Vec::with_capacity(list.len());
         for p in list {
             let app = app_of(&p.name);
+            // Not sorted for a faster search, because that adds 4 KB to the program.
             let quiet = self
                 .processes
-                .binary_search_by_key(&(p.pid, p.created), |t| (t.pid, t.created))
-                .ok()
-                .map(|i| &self.processes[i])
+                .iter()
+                .find(|t| (t.pid, t.created) == (p.pid, p.created))
                 .filter(|t| {
                     foreground != Some(app)
                         && below(p.cycles, t.cycles, ACTIVE_CYCLES)
@@ -147,7 +146,6 @@ impl IdleTracker {
             }
             processes.push(tracked);
         }
-        processes.sort_unstable_by_key(|t| (t.pid, t.created));
         self.processes = processes;
         idle
     }

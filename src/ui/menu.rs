@@ -33,9 +33,12 @@ pub const TRAY_CLEAN: u32 = 91;
 pub const ONCE_PRESET: u32 = 100;
 /// `ONCE_AREA + i` cleans only `AREAS[i]`.
 pub const ONCE_AREA: u32 = 120;
+/// `IDLE + i` trims the apps that nobody used for `IDLE_VALUES[i]`.
+pub const IDLE: u32 = 140;
 
 pub const ABOVE_VALUES: [u32; 8] = [0, 60, 70, 75, 80, 85, 90, 95];
 pub const EVERY_VALUES: [u32; 8] = [0, 1, 5, 10, 15, 30, 60, 120];
+pub const IDLE_VALUES: [u32; 5] = [0, 5, 10, 30, 60];
 
 pub const AREAS: [(MemoryRegion, &str); 12] = [
     (MemoryRegion::WorkingSet, "Working set"),
@@ -104,11 +107,11 @@ fn above(menu: Handle) {
     }
 }
 
-fn every(menu: Handle) {
-    for (i, v) in EVERY_VALUES.iter().enumerate() {
+fn minutes(menu: Handle, base: u32, values: &[u32]) {
+    for (i, v) in values.iter().enumerate() {
         match v {
-            0 => item(menu, EVERY + i as u32, "Disable"),
-            v => item(menu, EVERY + i as u32, &format!("{v} min")),
+            0 => item(menu, base + i as u32, "Disable"),
+            v => item(menu, base + i as u32, &format!("{v} min")),
         }
     }
 }
@@ -116,7 +119,8 @@ fn every(menu: Handle) {
 fn cleaning_submenus(menu: Handle) {
     popup(menu, "Clean areas", |m| areas(m, AREA));
     popup(menu, "Clean when above", above);
-    popup(menu, "Clean every", every);
+    popup(menu, "Clean every", |m| minutes(m, EVERY, &EVERY_VALUES));
+    popup(menu, "Trim idle apps after", |m| minutes(m, IDLE, &IDLE_VALUES));
     popup(menu, "Presets", |m| presets(m, PRESET, ""));
 }
 
@@ -231,4 +235,33 @@ pub fn sync(menu: Handle, prefs: &Prefs, startup_task: bool) {
         EVERY_VALUES.len(),
         EVERY_VALUES.iter().position(|&v| v == prefs.every),
     );
+    radio(
+        IDLE,
+        IDLE_VALUES.len(),
+        IDLE_VALUES.iter().position(|&v| v == prefs.trim_idle),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_menus_mark_the_chosen_idle_time() {
+        let mut prefs = Prefs::defaults(&crate::config::AppConfig::default());
+        for menu in [menu_bar(false), tray_menu(false)] {
+            for chosen in [0, 30] {
+                prefs.trim_idle = chosen;
+                sync(menu, &prefs, false);
+                let is_marked = |&(i, _): &(usize, &u32)| unsafe {
+                    GetMenuState(menu, IDLE + i as u32, MF_BYCOMMAND) & MF_CHECKED != 0
+                };
+                let marked: Vec<u32> = IDLE_VALUES.iter().enumerate().filter(is_marked).map(|(_, &v)| v).collect();
+                assert_eq!(marked, [chosen]);
+            }
+            unsafe {
+                DestroyMenu(menu);
+            }
+        }
+    }
 }
