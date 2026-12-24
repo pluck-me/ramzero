@@ -12,7 +12,7 @@ mod prefs;
 mod settings;
 mod tray;
 
-use crate::config::AppConfig;
+use crate::config::{while_locked, AppConfig};
 use crate::engine::{execute_clean, CleanReport};
 use crate::error::{MemError, Result};
 use crate::format::{format_bytes, format_duration_ms};
@@ -23,14 +23,16 @@ use crate::winapi::memory_pressure::{analyze_memory_health, analyze_with_snapsho
 use crate::winapi::nt_ext::EcoLedger;
 use crate::winapi::privileges::is_elevated;
 use crate::winapi::processes::{get_foreground_pid, list_processes_memory, ProcessScanner};
-use crate::winapi::scheduler::{gui_task_installed, install_gui_task, uninstall_gui_task};
+use crate::winapi::scheduler::{
+    gui_task_installed, gui_task_is_outdated, install_gui_task, uninstall_gui_task, update_gui_copy,
+};
 use crate::winapi::{self_trim_footprint, to_wide};
 use ffi::*;
 use paint::{
     paint_buffered, render, Canvas, Fonts, Group, Hit, Layout, Level, Row, View,
     COLOR_DANGER, COLOR_OK, COLOR_WARNING,
 };
-use prefs::{build_request, while_locked, AutoClean, CleanWhat, Prefs, PrefsFile};
+use prefs::{build_request, AutoClean, CleanWhat, Prefs, PrefsFile};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -50,8 +52,10 @@ const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 const WM_APP_CLEAN_DONE: u32 = WM_APP + 2;
 /// Sent by a second launch: bring the running window forward, unless `wParam` is 1.
 const WM_APP_SHOW: u32 = WM_APP + 3;
-/// Sent by an elevated launch: a non-elevated instance exits and replies `EXITING`.
+/// Sent by an elevated launch: a non-elevated instance exits and replies `EXITING`. With
+/// `REPLACE` in `wParam`, an elevated one does so too.
 const WM_APP_TAKEOVER: u32 = WM_APP + 4;
+const REPLACE: usize = 2;
 const EXITING: usize = 1;
 
 const TIMER_ID: usize = 1;
@@ -73,6 +77,8 @@ pub struct GuiOptions {
     pub minimized: bool,
     pub screenshot: Option<PathBuf>,
     pub config: Option<PathBuf>,
+    /// Hidden: the user agreed that this version replaces the copy that starts with Windows.
+    pub update_startup: bool,
 }
 
 impl GuiOptions {
@@ -86,6 +92,10 @@ impl GuiOptions {
             };
             if flag == "--minimized" {
                 out.minimized = true;
+                continue;
+            }
+            if flag == "--update-startup" {
+                out.update_startup = true;
                 continue;
             }
             let slot = match flag {
@@ -111,6 +121,9 @@ impl GuiOptions {
         let mut args = Vec::new();
         if self.minimized {
             args.push("--minimized".to_string());
+        }
+        if self.update_startup {
+            args.push("--update-startup".to_string());
         }
         if let Some(config) = &self.config {
             // The elevated or detached child may start in a different directory.
@@ -1034,7 +1047,7 @@ fn startup_task_args(options: &GuiOptions) -> Vec<String> {
     let options = GuiOptions {
         minimized: true,
         config: options.config.clone(),
-        screenshot: None,
+        ..GuiOptions::default()
     };
     options.to_args()
 }
@@ -1437,7 +1450,7 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
             0
         }
         WM_APP_TAKEOVER => {
-            if is_elevated() {
+            if is_elevated() && w & REPLACE == 0 {
                 PostMessageW(owner, WM_APP_SHOW, w, 0);
                 0
             } else {
@@ -1643,7 +1656,7 @@ fn create_mutex() -> (Handle, bool) {
 
 /// Claim the single-instance mutex, or surface the running window and return `None`. `quiet`
 /// leaves the running window alone (`--minimized`).
-fn claim_instance(admin: bool, quiet: bool) -> Option<Handle> {
+fn claim_instance(admin: bool, quiet: bool, replace: bool) -> Option<Handle> {
     const SMTO_ABORTIFHUNG: u32 = 2;
     const ASFW_ANY: u32 = u32::MAX;
     let class = to_wide(CLASS);
@@ -1664,7 +1677,7 @@ fn claim_instance(admin: bool, quiet: bool) -> Option<Handle> {
             let other = FindWindowW(class.as_ptr(), ptr::null());
             if !other.is_null() {
                 AllowSetForegroundWindow(ASFW_ANY);
-                let w = usize::from(quiet);
+                let w = usize::from(quiet) | if replace { REPLACE } else { 0 };
                 let answered =
                     SendMessageTimeoutW(other, message, w, 0, SMTO_ABORTIFHUNG, 2000, &mut reply);
                 if answered != 0 && reply != EXITING {
@@ -1774,6 +1787,40 @@ fn first_status(config_mistake: Option<&str>, admin: bool) -> String {
     config_mistake.unwrap_or(idle_status(admin, false)).to_string()
 }
 
+/// Offer to replace a startup copy of another version with this one. Returns the options to go on
+/// with, or `None` when an elevated launch of this version takes over.
+fn offer_startup_update(exe: &Path, options: GuiOptions, admin: bool) -> Option<GuiOptions> {
+    if options.minimized || options.update_startup || !gui_task_is_outdated(exe) {
+        return Some(options);
+    }
+    let mut question = concat!(
+        "RamZero starts with Windows from a copy in Program Files, and that copy is another version.",
+        "\n\nReplace it with version ",
+        env!("CARGO_PKG_VERSION"),
+        "?"
+    )
+    .to_string();
+    if !admin {
+        question.push_str(" Windows will ask for administrator rights.");
+    }
+    let kind = MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND;
+    if message_box(ptr::null_mut(), &question, kind) != IDYES {
+        return Some(options);
+    }
+    let update = GuiOptions {
+        update_startup: true,
+        ..options.clone()
+    };
+    if admin {
+        return Some(update);
+    }
+    match relaunch_exe_elevated_detached(exe, &update.to_args(), ptr::null_mut(), SW_SHOW) {
+        Ok(()) => None,
+        // The UAC prompt was canceled, so start without the update.
+        Err(_) => Some(options),
+    }
+}
+
 /// Run the GUI until the user exits, or export one frame when `options.screenshot` is set.
 pub fn run(options: GuiOptions) -> Result<()> {
     if let Some(path) = &options.screenshot {
@@ -1781,7 +1828,13 @@ pub fn run(options: GuiOptions) -> Result<()> {
     }
     enable_dpi_awareness();
     let admin = is_elevated();
-    let Some(instance_mutex) = claim_instance(admin, options.minimized) else {
+    let exe = std::env::current_exe()?;
+    let Some(options) = offer_startup_update(&exe, options, admin) else {
+        return Ok(());
+    };
+    let update = options.update_startup && admin;
+    let updated = update.then(|| update_gui_copy(&exe));
+    let Some(instance_mutex) = claim_instance(admin, options.minimized, update) else {
         return Ok(());
     };
 
@@ -1793,7 +1846,11 @@ pub fn run(options: GuiOptions) -> Result<()> {
     let module = unsafe { GetModuleHandleW(ptr::null()) };
     let window = create_window(module, admin, prefs.dark)?;
     let minimized = options.minimized || prefs.start_minimized;
-    let status = first_status(config_mistake.as_deref(), admin);
+    let status = match updated {
+        None => first_status(config_mistake.as_deref(), admin),
+        Some(Ok(())) => "This version starts with Windows now".to_string(),
+        Some(Err(e)) => format!("Startup task: {e}"),
+    };
 
     let app = App {
         hwnd: window,

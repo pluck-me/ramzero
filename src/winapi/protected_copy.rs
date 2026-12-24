@@ -4,6 +4,7 @@
 //! RamZero from there would run the replacement with administrator rights at the next logon,
 //! without a prompt. Only administrators can change files in Program Files.
 
+use crate::config::while_locked;
 use crate::winapi::{from_wide_slice, to_wide};
 use std::ffi::c_void;
 use std::fs;
@@ -66,6 +67,19 @@ pub fn create(exe: &Path, name: &str) -> io::Result<PathBuf> {
     create_in(&program_files()?, exe, name)
 }
 
+/// Whether there is a copy called `name` and it is another version than `exe`.
+pub fn is_outdated(exe: &Path, name: &str) -> bool {
+    program_files().is_ok_and(|program_files| is_outdated_in(&program_files, exe, name))
+}
+
+/// Remove the copy called `name`, unless a task starts it as `used`. A copy that still runs stays,
+/// and does no harm there.
+pub fn discard_unused(name: &str, used: &Path) {
+    if !used.parent().is_some_and(|folder| folder.ends_with(FOLDER)) {
+        discard(name);
+    }
+}
+
 /// Remove the copy called `name` after its task was removed. A copy that still runs stays, and
 /// does no harm there.
 pub fn discard(name: &str) {
@@ -116,7 +130,8 @@ fn create_in(program_files: &Path, exe: &Path, name: &str) -> io::Result<PathBuf
     // The copy of an older version may be running. Such a file cannot be written, only renamed.
     let old = copy.with_extension("old");
     let _ = fs::remove_file(&old);
-    let had_copy = fs::rename(&copy, &old).is_ok();
+    // A virus scanner may read it in this moment.
+    let had_copy = while_locked(|| fs::rename(&copy, &old)).is_ok();
     if let Err(e) = fs::write(&copy, &program) {
         let _ = fs::remove_file(&copy);
         if had_copy {
@@ -126,6 +141,11 @@ fn create_in(program_files: &Path, exe: &Path, name: &str) -> io::Result<PathBuf
     }
     let _ = fs::remove_file(&old);
     Ok(copy)
+}
+
+fn is_outdated_in(program_files: &Path, exe: &Path, name: &str) -> bool {
+    let copy = fs::read(program_files.join(FOLDER).join(name));
+    matches!((copy, fs::read(exe)), (Ok(copy), Ok(program)) if copy != program)
 }
 
 fn discard_in(program_files: &Path, name: &str) {
@@ -141,8 +161,11 @@ fn discard_in(program_files: &Path, name: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{create_in, discard_in, program_files, protected_path_in, with_file_in, FOLDER};
+    use super::{
+        create_in, discard_in, is_outdated_in, program_files, protected_path_in, with_file_in, FOLDER,
+    };
     use std::fs;
+    use std::os::windows::fs::OpenOptionsExt;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
 
@@ -167,6 +190,8 @@ mod tests {
         let findstr = std::env::var("SystemRoot").unwrap() + r"\System32\findstr.exe";
         fs::write(&exe, fs::read(findstr).unwrap()).unwrap();
 
+        let outdated = || is_outdated_in(&program_files, &exe, "ramzero.exe");
+        assert!(!outdated(), "there is no copy yet");
         let copy = create_in(&program_files, &exe, "ramzero.exe").unwrap();
         assert_eq!(copy, program_files.join(FOLDER).join("ramzero.exe"));
         assert_eq!(fs::read(&copy).unwrap(), fs::read(&exe).unwrap());
@@ -175,8 +200,17 @@ mod tests {
         assert!(protected.is_file() && !protected.to_string_lossy().starts_with(r"\\"));
 
         let mut running = Command::new(&copy).arg("x").stdin(Stdio::piped()).spawn().unwrap();
+        assert!(!outdated());
         fs::write(&exe, "new version").unwrap();
+        assert!(outdated());
+        // Another program reads the copy for a moment and does not allow to rename it.
+        let reader = fs::OpenOptions::new().read(true).share_mode(1).open(&copy).unwrap();
+        let scan = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(reader);
+        });
         assert_eq!(create_in(&program_files, &exe, "ramzero.exe").unwrap(), copy);
+        scan.join().unwrap();
         assert_eq!(fs::read(&copy).unwrap(), b"new version");
         drop(running.stdin.take());
         running.wait().unwrap();

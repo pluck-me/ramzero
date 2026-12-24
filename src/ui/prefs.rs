@@ -1,7 +1,7 @@
 //! GUI preferences (`gui.ini` beside the RamZero data files) and the auto-clean decision logic.
 //! Kept separate from the TOML config so the GUI never rewrites a hand-edited file.
 
-use crate::config::{write_atomic, AppConfig};
+use crate::config::{while_locked, write_atomic, AppConfig};
 use crate::engine::{use_smart_working_set, CleanPreset, CleanRequest, MemoryRegion};
 use crate::winapi::processes::{find_running_matching_with, ProcessScanner};
 use std::fmt::Write as _;
@@ -244,21 +244,6 @@ fn interval_minutes(cfg: &AppConfig) -> u32 {
     cfg.daemon
         .interval_secs
         .map_or(0, |secs| secs.div_ceil(60).try_into().unwrap_or(u32::MAX))
-}
-
-/// Try a file operation again for a moment while another program locks the file.
-pub fn while_locked<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    const ACCESS_DENIED: i32 = 5;
-    const SHARING_VIOLATION: i32 = 32;
-    for _ in 0..5 {
-        match operation() {
-            Err(e) if matches!(e.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION)) => {
-                std::thread::sleep(Duration::from_millis(60));
-            }
-            done => return done,
-        }
-    }
-    operation()
 }
 
 /// Replace the file in one step: the last save happens while Windows is shutting down, and

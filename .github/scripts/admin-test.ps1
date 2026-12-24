@@ -115,10 +115,27 @@ WaitFor 'the tray app starts' { (& $window) -ne 0 }
 [Win32.User]::PostMessageW((& $window), $WM_COMMAND, $STARTUP_TASK, 0) | Out-Null
 WaitFor 'startup switch on' { HasTask 'RamZeroGui' }
 $guiCopy = ProtectedProgram 'RamZeroGui'
+[Win32.User]::PostMessageW((& $window), $WM_COMMAND, $EXIT, 0) | Out-Null
+WaitFor 'the tray app exits' { $app.HasExited }
+Check 'exit code of the tray app' ($app.ExitCode -eq 0)
+
+# After an update: the copy runs since the logon, and the user starts a newer version
+function Running { @(Get-Process ramzero-gui -ErrorAction SilentlyContinue | ForEach-Object Path) }
+Start-ScheduledTask RamZeroGui
+WaitFor 'the task starts the copy' { (& $window) -ne 0 -and "$(Running)" -eq $guiCopy }
+$newer = Join-Path $dir 'ramzero-gui.exe'
+[IO.File]::WriteAllBytes($newer, [IO.File]::ReadAllBytes($gui) + [byte[]] 0)
+Start-Process $newer
+$IDYES = 6
+$question = { [Win32.User]::FindWindowExW(0, 0, '#32770', 'RamZero') }
+WaitFor 'the newer version asks to replace the copy' { (& $question) -ne 0 }
+Start-Sleep 1
+[Win32.User]::PostMessageW((& $question), $WM_COMMAND, $IDYES, 0) | Out-Null
+WaitFor 'the newer version runs instead of the old one' { (& $window) -ne 0 -and "$(Running)" -eq $newer }
+Check 'the copy is the newer version' ((Get-FileHash $guiCopy).Hash -eq (Get-FileHash $newer).Hash)
 Start-Sleep 1
 [Win32.User]::PostMessageW((& $window), $WM_COMMAND, $STARTUP_TASK, 0) | Out-Null
 WaitFor 'startup switch off' { -not (HasTask 'RamZeroGui') }
 WaitFor 'its copy is gone too' { -not (Test-Path (Split-Path (Split-Path $guiCopy))) }
 [Win32.User]::PostMessageW((& $window), $WM_COMMAND, $EXIT, 0) | Out-Null
-WaitFor 'the tray app exits' { $app.HasExited }
-Check 'exit code of the tray app' ($app.ExitCode -eq 0)
+WaitFor 'the newer version exits too' { -not (Running) }
