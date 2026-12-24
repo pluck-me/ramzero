@@ -44,10 +44,15 @@ pub struct Theme {
     pub text: u32,
     pub dim: u32,
     pub warning: u32,
+    pub danger: u32,
     pub button: u32,
     pub button_hot: u32,
     pub button_down: u32,
     pub button_border: u32,
+    pub button_text: u32,
+    /// Text on `button_hot` and `button_down`.
+    pub hot_text: u32,
+    pub hot_dim: u32,
 }
 
 impl Theme {
@@ -58,10 +63,14 @@ impl Theme {
         text: rgb(0xF0, 0xF0, 0xF0),
         dim: rgb(0x9A, 0x9A, 0x9A),
         warning: COLOR_WARNING,
+        danger: rgb(0xF4, 0x43, 0x4A),
         button: rgb(0x26, 0x26, 0x26),
         button_hot: rgb(0x36, 0x36, 0x36),
         button_down: rgb(0x2C, 0x2C, 0x2C),
         button_border: rgb(0x5A, 0x5A, 0x5A),
+        button_text: rgb(0xF0, 0xF0, 0xF0),
+        hot_text: rgb(0xF0, 0xF0, 0xF0),
+        hot_dim: rgb(0xA4, 0xA4, 0xA4),
     };
 
     pub const LIGHT: Theme = Theme {
@@ -71,17 +80,42 @@ impl Theme {
         text: rgb(0x1A, 0x1A, 0x1A),
         dim: rgb(0x6B, 0x6B, 0x6B),
         warning: rgb(0xC0, 0x50, 0x00),
+        danger: rgb(0xE0, 0x1B, 0x22),
         button: rgb(0xF3, 0xF3, 0xF3),
         button_hot: rgb(0xE5, 0xF1, 0xFB),
         button_down: rgb(0xCC, 0xE4, 0xF7),
         button_border: rgb(0xC4, 0xC4, 0xC4),
+        button_text: rgb(0x1A, 0x1A, 0x1A),
+        hot_text: rgb(0x1A, 0x1A, 0x1A),
+        hot_dim: rgb(0x6B, 0x6B, 0x6B),
     };
 
-    pub fn of(dark: bool) -> &'static Theme {
-        if dark {
-            &Theme::DARK
-        } else {
-            &Theme::LIGHT
+    pub fn of(dark: bool) -> Theme {
+        Self::choose(dark, contrast())
+    }
+
+    /// A contrast theme replaces all colors of the app. Its link color marks a high usage, because
+    /// it is the only other one that is readable on the background.
+    pub fn choose(dark: bool, contrast: Option<Contrast>) -> Theme {
+        match contrast {
+            Some(user) => Theme {
+                bg: user.window,
+                strip: user.window,
+                line: user.text,
+                text: user.text,
+                dim: user.text,
+                warning: user.link,
+                danger: user.link,
+                button: user.button,
+                button_hot: user.selected,
+                button_down: user.selected,
+                button_border: user.button_text,
+                button_text: user.button_text,
+                hot_text: user.selected_text,
+                hot_dim: user.selected_text,
+            },
+            None if dark => Theme::DARK,
+            None => Theme::LIGHT,
         }
     }
 }
@@ -130,7 +164,7 @@ pub enum Hit {
 
 /// Everything needed to draw one frame.
 pub struct View {
-    pub dark: bool,
+    pub theme: Theme,
     pub groups: Vec<Group>,
     pub button: &'static str,
     /// Draw the UAC shield next to the button caption (process is not elevated).
@@ -329,7 +363,7 @@ pub fn triangle(hdc: Handle, cx: i32, cy: i32, half: i32, up: bool, color: u32) 
 }
 
 pub fn render(hdc: Handle, view: &View, layout: &Layout, fonts: &Fonts) {
-    let theme = Theme::of(view.dark);
+    let theme = view.theme;
     let dpi = fonts.dpi;
     let s = |v| scale(v, dpi);
     let line = s(1).max(1);
@@ -376,7 +410,7 @@ pub fn render(hdc: Handle, view: &View, layout: &Layout, fonts: &Fonts) {
         let color = match group.level {
             Level::Normal => theme.text,
             Level::Warning => theme.warning,
-            Level::Danger => COLOR_DANGER,
+            Level::Danger => theme.danger,
         };
         for (row, r) in group.rows.iter().zip(&layout.rows[i]) {
             let label = Rect::new(r.left, r.top, center - s(7), r.bottom);
@@ -398,6 +432,7 @@ pub fn render(hdc: Handle, view: &View, layout: &Layout, fonts: &Fonts) {
             theme.button
         }
     };
+    let ink = |hit: Hit| if view.pressed == hit || view.hover == hit { theme.hot_text } else { theme.button_text };
     fill(
         hdc,
         Rect::new(button.left, button.top, arrow.left, button.bottom),
@@ -416,7 +451,7 @@ pub fn render(hdc: Handle, view: &View, layout: &Layout, fonts: &Fonts) {
         (arrow.top + arrow.bottom) / 2,
         s(4),
         false,
-        theme.text,
+        ink(Hit::Arrow),
     );
 
     let caption_area = Rect::new(button.left, button.top, arrow.left, button.bottom);
@@ -448,7 +483,7 @@ pub fn render(hdc: Handle, view: &View, layout: &Layout, fonts: &Fonts) {
         hdc,
         view.button,
         Rect::new(x + shield + gap, button.top, arrow.left, button.bottom),
-        theme.text,
+        ink(Hit::Button),
         DT_LEFT,
     );
 
@@ -602,6 +637,30 @@ pub fn paint_buffered(hwnd: Handle, draw: &mut dyn FnMut(Handle)) {
 mod tests {
     use super::*;
 
+    const fn contrast_theme(colors: [u32; 7]) -> Contrast {
+        const fn color(hex: u32) -> u32 {
+            rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+        }
+        let [window, text, selected, selected_text, button, button_text, link] = colors;
+        Contrast {
+            window: color(window),
+            text: color(text),
+            selected: color(selected),
+            selected_text: color(selected_text),
+            button: color(button),
+            button_text: color(button_text),
+            link: color(link),
+        }
+    }
+
+    /// Night sky, Desert, Dusk and Aquatic of Windows 11.
+    const CONTRAST_THEMES: [Contrast; 4] = [
+        contrast_theme([0x000000, 0xFFFFFF, 0xD6B4FD, 0x2B2B2B, 0x000000, 0xFFEE32, 0x8080FF]),
+        contrast_theme([0xFFFAEF, 0x3D3D3D, 0x903909, 0xFFF5E3, 0xFFFAEF, 0x202020, 0x1C5E75]),
+        contrast_theme([0x2D3236, 0xFFFFFF, 0xA1BFDE, 0x212D3B, 0x2D3236, 0xB6F6F0, 0x70EBDE]),
+        contrast_theme([0x202020, 0xFFFFFF, 0x8EE3F0, 0x263B50, 0x202020, 0xFFFFFF, 0x75E9FC]),
+    ];
+
     #[test]
     fn layout_is_stable_across_collapse_and_hit_tests() {
         let open = Layout::new(&[(3, false); 4], 96);
@@ -628,7 +687,7 @@ mod tests {
     fn the_status_line_lights_up_under_the_pointer() {
         let drawn = |hover| {
             let view = View {
-                dark: true,
+                theme: Theme::DARK,
                 groups: Vec::new(),
                 button: "",
                 shield: false,
@@ -647,7 +706,7 @@ mod tests {
     #[test]
     fn rendering_frames_releases_every_gdi_object() {
         let view = View {
-            dark: true,
+            theme: Theme::DARK,
             groups: vec![Group {
                 title: "Physical memory",
                 level: Level::Danger,
@@ -679,7 +738,7 @@ mod tests {
     }
 
     #[test]
-    fn warnings_are_readable_in_both_themes() {
+    fn every_text_is_readable_in_every_theme() {
         // Contrast as in WCAG 2, where text needs 4.5.
         let luminance = |color: u32| {
             let channel = |shift: u32| {
@@ -688,9 +747,23 @@ mod tests {
             };
             0.2126 * channel(0) + 0.7152 * channel(8) + 0.0722 * channel(16)
         };
-        for theme in [Theme::DARK, Theme::LIGHT] {
-            let (text, background) = (luminance(theme.warning), luminance(theme.bg));
-            assert!((text.max(background) + 0.05) / (text.min(background) + 0.05) >= 4.5);
+        let of_the_user = CONTRAST_THEMES.map(|user| Theme::choose(true, Some(user)));
+        for (i, theme) in [Theme::DARK, Theme::LIGHT].into_iter().chain(of_the_user).enumerate() {
+            for (text, back) in [
+                (theme.text, theme.bg),
+                (theme.text, theme.strip),
+                (theme.dim, theme.bg),
+                (theme.warning, theme.bg),
+                (theme.danger, theme.bg),
+                (theme.button_text, theme.button),
+                (theme.hot_text, theme.button_hot),
+                (theme.hot_text, theme.button_down),
+                (theme.hot_dim, theme.button_hot),
+            ] {
+                let (a, b) = (luminance(text), luminance(back));
+                let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(contrast >= 4.5, "theme {i}: {contrast:.2} for {text:06x} on {back:06x}");
+            }
         }
     }
 

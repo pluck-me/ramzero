@@ -205,7 +205,7 @@ fn render(hdc: Handle, prefs: &mut Prefs, client: Rect, dpi: u32, focus: Option<
                         square.right - s(3),
                         square.bottom - s(3),
                     );
-                    fill(hdc, inner, theme.text);
+                    fill(hdc, inner, theme.button_text);
                 }
                 let area = Rect::new(square.right + s(8), row.top, row.right, row.bottom);
                 text(hdc, label, area, theme.text, DT_LEFT);
@@ -217,7 +217,7 @@ fn render(hdc: Handle, prefs: &mut Prefs, client: Rect, dpi: u32, focus: Option<
                 for (r, glyph) in [(minus, "\u{2212}"), (plus, "+")] {
                     fill(hdc, r, theme.button);
                     frame(hdc, r, theme.button_border, line);
-                    text(hdc, glyph, r, theme.text, DT_CENTER);
+                    text(hdc, glyph, r, theme.button_text, DT_CENTER);
                 }
                 let value = Rect::new(minus.right, row.top, plus.left, row.bottom);
                 let shown = number.format(*number.get(prefs));
