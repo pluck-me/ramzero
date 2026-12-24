@@ -89,12 +89,12 @@ pub fn app_icon(size: i32) -> Handle {
 }
 
 /// Copy whole characters into a NUL-terminated buffer, never splitting a surrogate pair.
-fn copy_wide<const N: usize>(target: &mut [u16; N], value: &str) {
+pub fn copy_wide(target: &mut [u16], value: &str) {
     let mut len = 0;
     for ch in value.chars() {
         let mut units = [0u16; 2];
         let units = ch.encode_utf16(&mut units);
-        if len + units.len() >= N {
+        if len + units.len() >= target.len() {
             break;
         }
         target[len..len + units.len()].copy_from_slice(units);

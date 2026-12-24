@@ -112,6 +112,8 @@ pub struct ProcessMemoryInfo {
     pub pid: u32,
     pub name: String,
     pub working_set_bytes: u64,
+    /// The part of the working set that no other process shares, as Task Manager shows it.
+    pub private_working_set_bytes: u64,
     pub private_bytes: u64,
     pub peak_working_set_bytes: u64,
     pub page_fault_count: u32,
@@ -263,6 +265,7 @@ impl ProcessScanner {
                     pid,
                     name,
                     working_set_bytes: spi.working_set_size as u64,
+                    private_working_set_bytes: spi.working_set_private_size as u64,
                     private_bytes,
                     peak_working_set_bytes: spi.peak_working_set_size as u64,
                     page_fault_count: spi.page_fault_count,
@@ -428,6 +431,12 @@ fn matches_target_name(proc_name: &str, proc_stem: &str, target: &str) -> bool {
             || contains_ignore_ascii_case(proc_name, target))
 }
 
+/// Whether the program `name` is on a list from the config. Case and ".exe" make no difference.
+pub(crate) fn is_listed(list: &[String], name: &str) -> bool {
+    let stem = strip_exe_suffix_ascii(name);
+    list.iter().any(|rule| strip_exe_suffix_ascii(rule.trim()).eq_ignore_ascii_case(stem))
+}
+
 #[inline]
 fn lookup_ws(sorted_ws: &[(u32, u64)], pid: u32) -> Option<u64> {
     sorted_ws
@@ -529,12 +538,9 @@ fn matching_names(buf: &[u8], query: &NameQuery, names: &[String]) -> Option<Vec
                 ""
             };
 
-            let p_stem = strip_exe_suffix_ascii(proc_name);
             // A blank rule must not match processes whose name is unavailable.
-            if !p_stem.is_empty()
-                && names
-                    .iter()
-                    .any(|target| strip_exe_suffix_ascii(target.trim()).eq_ignore_ascii_case(p_stem))
+            if !strip_exe_suffix_ascii(proc_name).is_empty()
+                && is_listed(names, proc_name)
                 && !found.iter().any(|existing| existing == proc_name)
             {
                 found.push(proc_name.to_string());
@@ -591,6 +597,20 @@ pub struct TrimOptions {
     /// Hold processes picked by `pids` or `names` to `min_ws_bytes` as well.
     pub min_ws_for_picked: bool,
     pub dry_run: bool,
+}
+
+impl TrimOptions {
+    /// Trim these processes only. Without any id, options select every process that has the minimum
+    /// size, so that is set to a size that none has.
+    pub fn only(pids: Vec<u32>, hard_trim: bool) -> Self {
+        Self {
+            pids,
+            hard_trim,
+            passes: 1,
+            min_ws_bytes: u64::MAX,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -683,26 +703,19 @@ fn select_eligible(
         }
 
         // Exclusion list (zero-alloc ASCII stem matching)
-        if !opts.exclude_names.is_empty() {
-            let p_stem = strip_exe_suffix_ascii(&p.name);
-            if opts
-                .exclude_names
-                .iter()
-                .any(|ex| strip_exe_suffix_ascii(ex.trim()).eq_ignore_ascii_case(p_stem))
-            {
-                report.skipped_count += 1;
-                report.items.push(ProcessTrimItem {
-                    pid: p.pid,
-                    name: p.name,
-                    before_ws_bytes: p.working_set_bytes,
-                    after_ws_bytes: p.working_set_bytes,
-                    reclaimed_bytes: 0,
-                    succeeded: false,
-                    is_suspended: p.is_suspended,
-                    skipped_reason: Some("Excluded by rule".into()),
-                });
-                continue;
-            }
+        if is_listed(&opts.exclude_names, &p.name) {
+            report.skipped_count += 1;
+            report.items.push(ProcessTrimItem {
+                pid: p.pid,
+                name: p.name,
+                before_ws_bytes: p.working_set_bytes,
+                after_ws_bytes: p.working_set_bytes,
+                reclaimed_bytes: 0,
+                succeeded: false,
+                is_suspended: p.is_suspended,
+                skipped_reason: Some("Excluded by rule".into()),
+            });
+            continue;
         }
 
         if opts.dry_run {
@@ -956,6 +969,26 @@ mod tests {
         assert_eq!(trimmed(&[], false), [11, 13, 15]);
         // Asked for by name: only the process that owns the window is left alone.
         assert_eq!(trimmed(&["browser"], true), [13]);
+    }
+
+    #[test]
+    fn trimming_only_an_app_that_has_ended_selects_nothing() {
+        use super::{select_eligible, ProcessMemoryInfo, ProcessTrimReport, TrimOptions};
+
+        let selected = |pids: &[u32]| -> Vec<u32> {
+            let procs = [11, 13].map(|pid| ProcessMemoryInfo {
+                pid,
+                name: format!("app{pid}.exe"),
+                working_set_bytes: 1 << 40,
+                ..Default::default()
+            });
+            let opts = TrimOptions::only(pids.to_vec(), false);
+            let eligible = select_eligible(&opts, procs.to_vec(), &mut ProcessTrimReport::default());
+            eligible.iter().map(|p| p.pid).collect()
+        };
+        assert_eq!(selected(&[13]), [13]);
+        assert_eq!(selected(&[15]), []);
+        assert_eq!(selected(&[]), []);
     }
 
     #[test]

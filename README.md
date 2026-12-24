@@ -17,7 +17,7 @@
 Download prebuilt binaries for x64 or ARM64 from [Releases](https://github.com/pluck-me/ramzero/releases), or [build from source](#build).
 
 ```powershell
-ramzero-gui.exe                 # tray app and compact window (F2 settings, Ctrl+F1 clean)
+ramzero-gui.exe                 # tray app and compact window (F2 settings, F3 memory by app, Ctrl+F1 clean)
 ramzero status                  # show memory usage
 ramzero clean                   # clean with default preset (safe, default, gaming, full, max, ultra)
 ramzero -E clean --preset max   # elevate via UAC for system caches and standby list

@@ -3,10 +3,12 @@
 
 use crate::engine::{use_smart_working_set, CleanPreset, MemoryRegion};
 use crate::error::{MemError, Result};
+use crate::winapi::processes::is_listed;
 use std::borrow::Cow;
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::io::{ErrorKind, Write as _};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -162,6 +164,41 @@ impl Default for DisplayConfig {
     }
 }
 
+/// The lists of process names that the tray app can change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessList {
+    /// `clean.excluded_processes`
+    Excluded,
+    /// `daemon.pause_when_running`
+    PauseWhenRunning,
+}
+
+impl ProcessList {
+    pub fn of(self, cfg: &mut AppConfig) -> &mut Vec<String> {
+        match self {
+            Self::Excluded => &mut cfg.clean.excluded_processes,
+            Self::PauseWhenRunning => &mut cfg.daemon.pause_when_running,
+        }
+    }
+
+    /// Names of its section and its key in the file.
+    fn place(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Excluded => ("clean", "excluded_processes"),
+            Self::PauseWhenRunning => ("daemon", "pause_when_running"),
+        }
+    }
+}
+
+/// Where a list is in the text of a config file. If something is there twice, the last one counts.
+#[derive(Default)]
+struct ListPlace {
+    /// Opening bracket of the array.
+    array: Option<usize>,
+    /// End of the title of its section.
+    title: Option<usize>,
+}
+
 pub(crate) fn portable_exe_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
@@ -181,6 +218,14 @@ fn env_data_dir() -> PathBuf {
         return profile.join(".ramzero");
     }
     PathBuf::from(".")
+}
+
+fn write_config(path: &Path, content: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    write_atomic(path, content)?;
+    Ok(())
 }
 
 /// Replace `path` with `content` via a sibling temp file and rename, so a crash or full disk
@@ -297,12 +342,35 @@ impl AppConfig {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
+        write_config(path, self.to_toml().as_bytes())
+    }
+
+    /// Put the program `name` on a list in the config file, or take it off, and return that list as
+    /// the file has it now. The rest of the file stays the same, byte for byte.
+    pub fn set_listed(path: &Path, list: ProcessList, name: &str, listed: bool) -> Result<Vec<String>> {
+        let bytes = match fs::read(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+            read => read?,
+        };
+        let mark = bytes.first_chunk().copied().unwrap_or_default();
+        let mut text = decode_text(bytes)?;
+        let mut place = ListPlace::default();
+        let mut cfg = Self::parse_and_find(&text, &mut Vec::new(), list, &mut place)?;
+        let mut names = std::mem::take(list.of(&mut cfg));
+        drop(cfg);
+        if is_listed(&names, name) != listed {
+            if listed {
+                names.insert(0, name.to_string());
+            } else {
+                names.retain(|rule| !is_listed(std::slice::from_ref(rule), name));
+            }
+            edit_list(&mut text, &place, list, &names, name);
+            if *list.of(&mut Self::from_toml(&text)?) != names {
+                return Err(MemError::Parse("change this list in an editor".into()));
+            }
+            write_config(path, &encode_text(text, mark))?;
         }
-        let content = self.to_toml();
-        write_atomic(path, content.as_bytes())?;
-        Ok(())
+        Ok(names)
     }
 
     pub fn is_portable(path: &Path) -> bool {
@@ -451,6 +519,18 @@ impl AppConfig {
 
     /// [`Self::from_toml`] that also lists the ignored keys and sections in `warnings`.
     fn parse(raw: &str, warnings: &mut Vec<String>) -> Result<Self> {
+        Self::parse_and_find(raw, warnings, ProcessList::Excluded, &mut ListPlace::default())
+    }
+
+    /// [`Self::parse`] that also notes the `place` of a list.
+    fn parse_and_find(
+        raw: &str,
+        warnings: &mut Vec<String>,
+        list: ProcessList,
+        place: &mut ListPlace,
+    ) -> Result<Self> {
+        let (list_section, list_key) = list.place();
+        let offset = |part: &str| part.as_ptr() as usize - raw.as_ptr() as usize;
         let mut cfg = Self::default();
         let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         let mut lines = text.lines().enumerate();
@@ -476,6 +556,9 @@ impl AppConfig {
                 section = Section::parse(section_name);
                 if section == Section::Unknown {
                     warnings.push(format!("line {line_no}: unknown section [{section_name}]"));
+                }
+                if section_name.eq_ignore_ascii_case(list_section) {
+                    place.title = Some(offset(raw_line) + raw_line.len());
                 }
                 continue;
             }
@@ -519,6 +602,9 @@ impl AppConfig {
                 first_val
             };
 
+            if section_name.eq_ignore_ascii_case(list_section) && key.eq_ignore_ascii_case(list_key) {
+                place.array = Some(offset(first_val));
+            }
             let known = apply_kv(&mut cfg, section, key, val, line_no)?;
             match section {
                 Section::None => warnings.push(format!("line {line_no}: '{key}' is not in a section")),
@@ -691,6 +777,149 @@ fn decode_text(bytes: Vec<u8>) -> Result<String> {
         _ => String::from_utf8(bytes).ok(),
     };
     text.ok_or_else(|| MemError::Parse("not a UTF-8 file, save it with the encoding UTF-8".into()))
+}
+
+/// The reverse of [`decode_text`], with the first two bytes of the file as it was.
+fn encode_text(text: String, mark: [u8; 2]) -> Vec<u8> {
+    let bytes = match mark {
+        [0xff, 0xfe] => u16::to_le_bytes,
+        [0xfe, 0xff] => u16::to_be_bytes,
+        _ => return text.into_bytes(),
+    };
+    let mut out = mark.to_vec();
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&bytes(unit));
+    }
+    out
+}
+
+/// Change a list in the text of a config file to `names`, which has `name` added in front or taken
+/// off. Only that name changes, because people write comments between the others.
+fn edit_list(text: &mut String, place: &ListPlace, list: ProcessList, names: &[String], name: &str) {
+    let mut added = String::new();
+    let Some(open) = place.array else {
+        let (section, key) = list.place();
+        let is_crlf = text.find('\n').is_some_and(|i| text[..i].ends_with('\r'));
+        let eol = if is_crlf { "\r\n" } else { "\n" };
+        if place.title.is_none() {
+            if !text.is_empty() && !text.ends_with('\n') {
+                added.push_str(eol);
+            }
+            for part in [if text.is_empty() { "" } else { eol }, "[", section, "]"] {
+                added.push_str(part);
+            }
+        }
+        for part in [eol, key, " = "] {
+            added.push_str(part);
+        }
+        write_toml_str_array(&mut added, names);
+        if place.title.is_none() {
+            added.push_str(eol);
+        }
+        text.insert_str(place.title.unwrap_or(text.len()), &added);
+        return;
+    };
+    if is_listed(names, name) {
+        // On a line of its own if the first one has that, and indented like it.
+        let rest = &text[open + 1..];
+        let gap = &rest[..rest.len() - rest.trim_start().len()];
+        let is_first = names.len() == 1;
+        added.push_str(if is_first { "" } else { gap });
+        write_toml_quoted(&mut added, name);
+        added.push_str(match gap {
+            _ if is_first => "",
+            "" => ", ",
+            _ => ",",
+        });
+        text.insert_str(open + 1, &added);
+        return;
+    }
+    while let Some(elements) = array_elements(text, open) {
+        let listed = |e: &Element| {
+            parse_string(&text[e.text.clone()], "", 0).is_ok_and(|rule| is_listed(&[rule], name))
+        };
+        let Some(index) = elements.iter().position(listed) else {
+            break;
+        };
+        remove_element(text, &elements, index);
+    }
+}
+
+/// One element of an array in the text of a config file, and the comma behind it.
+struct Element {
+    text: Range<usize>,
+    comma: Option<usize>,
+}
+
+/// The elements of the array that opens at `open`.
+fn array_elements(text: &str, open: usize) -> Option<Vec<Element>> {
+    let bytes = text.as_bytes();
+    let mut elements = Vec::new();
+    let mut current: Option<Range<usize>> = None;
+    let mut depth = 0u32;
+    let mut next = open;
+    while next < bytes.len() {
+        let at = next;
+        next += 1;
+        match bytes[at] {
+            b'#' => {
+                while next < bytes.len() && bytes[next] != b'\n' {
+                    next += 1;
+                }
+                continue;
+            }
+            b' ' | b'\t' | b'\r' | b'\n' => continue,
+            b',' | b']' if depth == 1 => {
+                let comma = (bytes[at] == b',').then_some(at);
+                if let Some(text) = current.take() {
+                    elements.push(Element { text, comma });
+                }
+                if comma.is_none() {
+                    return Some(elements);
+                }
+                continue;
+            }
+            b'[' => {
+                depth += 1;
+                if depth == 1 {
+                    continue;
+                }
+            }
+            b']' => depth -= 1,
+            quote @ (b'"' | b'\'') => {
+                while next < bytes.len() && bytes[next] != quote {
+                    next += if quote == b'"' && bytes[next] == b'\\' { 2 } else { 1 };
+                }
+                next += 1;
+            }
+            _ => {}
+        }
+        current = Some(current.map_or(at, |element| element.start)..next);
+    }
+    None
+}
+
+/// Take one element out of an array, with the comma behind it or else the one in front of it, and
+/// with its line if nothing else is on it.
+fn remove_element(text: &mut String, elements: &[Element], index: usize) {
+    let is_blank = |b: &&u8| matches!(b, b' ' | b'\t');
+    let Element { text: Range { mut start, mut end }, comma } = elements[index];
+    if let Some(comma) = comma {
+        text.drain(comma..comma + 1);
+        end += text.as_bytes()[end..].iter().take_while(is_blank).count();
+    } else {
+        start -= text.as_bytes()[..start].iter().rev().take_while(is_blank).count();
+    }
+    text.drain(start..end);
+    let is_break = |&b: &u8| b == b'\n';
+    let line = text.as_bytes()[..start].iter().rposition(is_break).map_or(0, |i| i + 1);
+    let next_line = text.as_bytes()[start..].iter().position(is_break).map_or(text.len(), |i| start + i + 1);
+    if text[line..next_line].trim().is_empty() {
+        text.drain(line..next_line);
+    }
+    if let (None, Some(comma)) = (comma, index.checked_sub(1).and_then(|i| elements[i].comma)) {
+        text.drain(comma..comma + 1);
+    }
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -1413,6 +1642,105 @@ modified_threshold_mb = "none"
         assert_eq!(parsed.daemon.ram_threshold_percent, None);
         assert_eq!(parsed.daemon.hysteresis_percent, 5.0);
         assert_eq!(parsed.display, DisplayConfig::default());
+    }
+
+    /// `text` with the program `name` put on a list or taken off.
+    fn edited(text: &str, list: ProcessList, name: &str, listed: bool) -> String {
+        let mut text = text.to_string();
+        let mut place = ListPlace::default();
+        let mut cfg = AppConfig::parse_and_find(&text, &mut Vec::new(), list, &mut place).unwrap();
+        let names = list.of(&mut cfg);
+        names.retain(|rule| !is_listed(std::slice::from_ref(rule), name));
+        if listed {
+            names.insert(0, name.to_string());
+        }
+        edit_list(&mut text, &place, list, names, name);
+        assert_eq!(AppConfig::from_toml(&text).unwrap(), cfg, "{text}");
+        text
+    }
+
+    #[test]
+    fn a_list_edit_keeps_the_rest_of_the_file() {
+        use ProcessList::{Excluded, PauseWhenRunning};
+        // Each pair is a file without and with "game.exe". Both directions are checked.
+        for (without, with) in [
+            (
+                "# mine\r\n[Clean] # c\r\nExcluded_Processes = [\"a#1\", 'b]'] # why\r\nnew_key = 1\r\n",
+                "# mine\r\n[Clean] # c\r\nExcluded_Processes = [\"game.exe\", \"a#1\", 'b]'] # why\r\nnew_key = 1\r\n",
+            ),
+            (
+                "[clean]\nexcluded_processes = [\n\t\"a\", # keep, a ]\n\t\"b\" # and b\n]\n[daemon]",
+                "[clean]\nexcluded_processes = [\n\t\"game.exe\",\n\t\"a\", # keep, a ]\n\t\"b\" # and b\n]\n[daemon]",
+            ),
+            (
+                "[clean]\r\nexcluded_processes = [\r\n  # first\r\n  a,\r\n]\r\n",
+                "[clean]\r\nexcluded_processes = [\r\n  \"game.exe\",\r\n  # first\r\n  a,\r\n]\r\n",
+            ),
+            ("[clean]\nexcluded_processes = []", "[clean]\nexcluded_processes = [\"game.exe\"]"),
+            ("[clean]\nexcluded_processes=[ a ,b, ]", "[clean]\nexcluded_processes=[ \"game.exe\", a ,b, ]"),
+            // The last one of a key counts, and an unknown key can have any array.
+            (
+                "[clean]\nexcluded_processes = [\"x\"]\nm = [[1,\n[2]],\n3]\nexcluded_processes = [\"y\"]\n",
+                "[clean]\nexcluded_processes = [\"x\"]\nm = [[1,\n[2]],\n3]\nexcluded_processes = [\"game.exe\", \"y\"]\n",
+            ),
+        ] {
+            assert_eq!(edited(without, Excluded, "game.exe", true), with);
+            assert_eq!(edited(with, Excluded, "GAME.EXE", false), without);
+        }
+        // Every spelling of the program goes, and the comments stay.
+        let text = "[clean]\nexcluded_processes = ['Game', \"b\",\n  \"game.exe\", # mine\n  \" GAME\"]\n";
+        let expected = "[clean]\nexcluded_processes = [\"b\"\n  # mine\n]\n";
+        assert_eq!(edited(text, Excluded, "game.exe", false), expected);
+
+        // Without the key, the names that are used by default are written too.
+        let mut names = CleanConfig::default().excluded_processes;
+        names.insert(0, "game.exe".to_string());
+        let mut line = "excluded_processes = ".to_string();
+        write_toml_str_array(&mut line, &names);
+        for (text, expected) in [
+            ("", format!("[clean]\n{line}\n")),
+            ("[clean] # c", format!("[clean] # c\n{line}")),
+            ("[clean]\r\npasses = 2\r\n", format!("[clean]\r\n{line}\r\npasses = 2\r\n")),
+            ("[daemon]\r\npreset = 'max'", format!("[daemon]\r\npreset = 'max'\r\n\r\n[clean]\r\n{line}\r\n")),
+            ("# excluded_processes = []\n", format!("# excluded_processes = []\n\n[clean]\n{line}\n")),
+        ] {
+            assert_eq!(edited(text, Excluded, "game.exe", true), expected);
+        }
+        let paused = "[daemon]\npause_when_running = [\"q\\\"#.exe\"]\npreset = \"max\"\n";
+        assert_eq!(edited("[daemon]\npreset = \"max\"\n", PauseWhenRunning, "q\"#.exe", true), paused);
+    }
+
+    #[test]
+    fn set_listed_keeps_the_encoding_and_reports_what_it_could_not_do() {
+        let dir = std::env::temp_dir().join(format!("ramzero_cfg_list_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("config.toml");
+        let set = |listed| AppConfig::set_listed(&path, ProcessList::PauseWhenRunning, "Spiel \u{fc}.exe", listed);
+
+        // No file yet, and nothing to take off: nothing is written.
+        assert!(set(false).unwrap().is_empty() && !path.exists());
+        assert_eq!(set(true).unwrap(), ["Spiel \u{fc}.exe"]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[daemon]\npause_when_running = [\"Spiel \u{fc}.exe\"]\n");
+
+        let text = "\u{feff}[daemon]\r\npause_when_running = [\"obs64\"] # \u{1f3ae}\r\n";
+        let utf16 = |unit: fn(u16) -> [u8; 2]| -> Vec<u8> { text.encode_utf16().flat_map(unit).collect() };
+        for bytes in [text.into(), utf16(u16::to_le_bytes), utf16(u16::to_be_bytes)] {
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(set(true).unwrap(), ["Spiel \u{fc}.exe", "obs64"]);
+            assert_ne!(fs::read(&path).unwrap(), bytes);
+            assert_eq!(set(false).unwrap(), ["obs64"]);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+
+        // A mistake in the file, or a list that would be broken after the change: it stays as it is.
+        for (listed, value) in [(true, "5"), (false, "[\"\n# \", \"\nSpiel \u{fc}.exe\"]")] {
+            let text = format!("[daemon]\npause_when_running = {value}\n");
+            fs::write(&path, &text).unwrap();
+            assert!(set(listed).is_err(), "{value}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
