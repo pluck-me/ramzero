@@ -61,8 +61,11 @@ fn exit_code(result: ramzero::error::Result<()>) -> ExitCode {
 /// goes to the same capture file, where an extra line would leave the caller with invalid JSON.
 fn is_reported_as_json(error: &MemError, command: Option<&Commands>, captured: bool) -> bool {
     captured
-        && matches!(error, MemError::CleanFailed { .. })
-        && matches!(command, Some(Commands::Clean(args)) if args.json)
+        && match (error, command) {
+            (MemError::CleanFailed { .. }, Some(Commands::Clean(args))) => args.json,
+            (MemError::TrimFailed { .. }, Some(Commands::Trim(args))) => args.json,
+            _ => false,
+        }
 }
 
 /// Commands that keep running until stopped. Waiting for their output would hang forever.
@@ -249,6 +252,14 @@ mod tests {
         assert!(!is_reported_as_json(&failed, command(&["clean"]).as_ref(), true));
         let other = MemError::InvalidInput(String::new());
         assert!(!is_reported_as_json(&other, json.as_ref(), true));
+
+        let failed = MemError::TrimFailed {
+            failed: 1,
+            first: String::new(),
+        };
+        let json = command(&["trim", "--pid", "8", "--json"]);
+        assert!(is_reported_as_json(&failed, json.as_ref(), true));
+        assert!(!is_reported_as_json(&failed, command(&["trim", "--pid", "8"]).as_ref(), true));
     }
 
     #[test]

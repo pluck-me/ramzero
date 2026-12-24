@@ -26,6 +26,8 @@ pub enum MemError {
     },
     /// A cleanup ran, but none of its steps succeeded. `first` describes the first failure.
     CleanFailed { failed: usize, first: String },
+    /// A trim tried to trim processes, but Windows refused all of them.
+    TrimFailed { failed: usize, first: String },
     /// Two daemons would clean twice, so a session has only one.
     DaemonRunning,
     /// Configuration or I/O error.
@@ -111,6 +113,9 @@ impl fmt::Display for MemError {
             Self::DaemonRunning => f.write_str(
                 "a RamZero daemon is already running (stop it with `ramzero daemon --stop`)",
             ),
+            Self::TrimFailed { failed, first } => {
+                write!(f, "no process could be trimmed ({failed} failed), first: {first}")
+            }
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::Parse(msg) => write!(f, "Parse error: {msg}"),
             Self::InvalidInput(msg) => write!(f, "Invalid input: {msg}"),
