@@ -39,6 +39,12 @@ extern "system" {
 extern "system" {
     fn GetForegroundWindow() -> *mut c_void;
     fn GetWindowThreadProcessId(h_wnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+    fn FindWindowExW(
+        h_wnd_parent: *mut c_void,
+        h_wnd_child_after: *mut c_void,
+        lpsz_class: *const u16,
+        lpsz_window: *const u16,
+    ) -> *mut c_void;
 }
 
 /// Exact Windows x64 `SYSTEM_PROCESS_INFORMATION` layout (256 bytes).
@@ -101,7 +107,7 @@ struct SystemThreadInformation {
     wait_reason: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ProcessMemoryInfo {
     pub pid: u32,
     pub name: String,
@@ -486,7 +492,21 @@ pub fn find_running_matching_with(scanner: &mut ProcessScanner, names: &[String]
     found
 }
 
-/// Get the PID owning the currently focused foreground window, if any.
+/// The window that belongs to the app itself. ApplicationFrameHost.exe owns the frame around
+/// every Store app, and the app only a child window in it.
+fn app_window(hwnd: *mut c_void) -> *mut c_void {
+    let class = crate::winapi::to_wide("Windows.UI.Core.CoreWindow");
+    let app = unsafe {
+        FindWindowExW(hwnd, std::ptr::null_mut(), class.as_ptr(), std::ptr::null())
+    };
+    if app.is_null() {
+        hwnd
+    } else {
+        app
+    }
+}
+
+/// Get the PID of the app in the currently focused foreground window, if any.
 pub fn get_foreground_pid() -> Option<u32> {
     unsafe {
         let hwnd = GetForegroundWindow();
@@ -494,7 +514,7 @@ pub fn get_foreground_pid() -> Option<u32> {
             return None;
         }
         let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, &mut pid);
+        GetWindowThreadProcessId(app_window(hwnd), &mut pid);
         if pid > 0 {
             Some(pid)
         } else {
@@ -504,7 +524,7 @@ pub fn get_foreground_pid() -> Option<u32> {
 }
 
 /// Options for surgical per-process working set trimming.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TrimOptions {
     pub pids: Vec<u32>,
     pub names: Vec<String>,
@@ -531,7 +551,7 @@ pub struct ProcessTrimItem {
     pub skipped_reason: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ProcessTrimReport {
     pub trimmed_count: usize,
     pub skipped_count: usize,
@@ -541,24 +561,24 @@ pub struct ProcessTrimReport {
     pub items: Vec<ProcessTrimItem>,
 }
 
-/// Surgically trim working sets of matching processes using 1 syscall before and 1 syscall after.
-pub fn trim_processes(opts: &TrimOptions) -> Result<ProcessTrimReport> {
+/// Return the processes to trim. The ones that `opts` protects or excludes, and everything in a
+/// dry run, go straight into `report`.
+fn select_eligible(
+    opts: &TrimOptions,
+    before_procs: Vec<ProcessMemoryInfo>,
+    report: &mut ProcessTrimReport,
+) -> Vec<ProcessMemoryInfo> {
     let self_pid = std::process::id();
-    let fg_pid = get_foreground_pid();
-    let mut scanner = ProcessScanner::new();
-    let before_procs = scanner.scan()?;
-
-    let mut report = ProcessTrimReport {
-        trimmed_count: 0,
-        skipped_count: 0,
-        failed_count: 0,
-        total_reclaimed_bytes: 0,
-        foreground_pid: fg_pid,
-        items: Vec::new(),
-    };
-
     let has_explicit_filter = !opts.pids.is_empty() || !opts.names.is_empty();
     let mut eligible: Vec<ProcessMemoryInfo> = Vec::new();
+
+    let fg_pid = report.foreground_pid;
+    // Browsers and many other apps do most of their work in helper processes of the same name.
+    // Those are protected too, unless the user asked for this app by name.
+    let fg_name = before_procs
+        .iter()
+        .find(|p| fg_pid == Some(p.pid) && !has_explicit_filter)
+        .map(|p| p.name.clone());
 
     for p in before_procs {
         if p.pid == self_pid || p.pid <= 4 {
@@ -591,7 +611,9 @@ pub fn trim_processes(opts: &TrimOptions) -> Result<ProcessTrimReport> {
         }
 
         // Foreground protection
-        if opts.protect_foreground && fg_pid == Some(p.pid) && !explicit_pid {
+        let in_foreground = fg_pid == Some(p.pid)
+            || fg_name.as_ref().is_some_and(|name| p.name.eq_ignore_ascii_case(name));
+        if opts.protect_foreground && in_foreground && !explicit_pid {
             report.skipped_count += 1;
             report.items.push(ProcessTrimItem {
                 pid: p.pid,
@@ -646,6 +668,20 @@ pub fn trim_processes(opts: &TrimOptions) -> Result<ProcessTrimReport> {
 
         eligible.push(p);
     }
+
+    eligible
+}
+
+/// Surgically trim working sets of matching processes using 1 syscall before and 1 syscall after.
+pub fn trim_processes(opts: &TrimOptions) -> Result<ProcessTrimReport> {
+    let mut scanner = ProcessScanner::new();
+    let before_procs = scanner.scan()?;
+
+    let mut report = ProcessTrimReport {
+        foreground_pid: get_foreground_pid(),
+        ..Default::default()
+    };
+    let eligible = select_eligible(opts, before_procs, &mut report);
 
     if !opts.dry_run && !eligible.is_empty() {
         let passes = opts.passes.clamp(1, crate::engine::MAX_PASSES);
@@ -835,6 +871,101 @@ mod tests {
 
         assert_eq!(size_of::<SystemProcessInformation>(), 256);
         assert_eq!(size_of::<SystemThreadInformation>(), 80);
+    }
+
+    #[test]
+    fn foreground_protection_covers_the_helpers_of_the_app() {
+        use super::{select_eligible, ProcessMemoryInfo, ProcessTrimReport, TrimOptions};
+
+        // Real process ids are multiples of 4, so none of these is the test itself.
+        let procs = [(11, "browser.exe"), (13, "Browser.exe"), (15, "editor.exe")];
+        let trimmed = |names: &[&str], protect_foreground| -> Vec<u32> {
+            let opts = TrimOptions {
+                names: names.iter().map(|name| name.to_string()).collect(),
+                protect_foreground,
+                ..Default::default()
+            };
+            let procs = procs.map(|(pid, name)| ProcessMemoryInfo {
+                pid,
+                name: name.to_string(),
+                ..Default::default()
+            });
+            let mut report = ProcessTrimReport {
+                foreground_pid: Some(11),
+                ..Default::default()
+            };
+            let eligible = select_eligible(&opts, procs.to_vec(), &mut report);
+            eligible.iter().map(|p| p.pid).collect()
+        };
+        assert_eq!(trimmed(&[], true), [15]);
+        assert_eq!(trimmed(&[], false), [11, 13, 15]);
+        // Asked for by name: only the process that owns the window is left alone.
+        assert_eq!(trimmed(&["browser"], true), [13]);
+    }
+
+    #[test]
+    fn store_app_is_found_inside_its_frame() {
+        use super::app_window;
+        use crate::winapi::to_wide;
+        use std::ffi::c_void;
+        use std::ptr::{null, null_mut};
+
+        type Hwnd = *mut c_void;
+        #[repr(C)]
+        struct WndClassW {
+            style: u32,
+            wnd_proc: unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize,
+            extra_bytes: [i32; 2],
+            handles: [*mut c_void; 4],
+            menu_name: *const u16,
+            class_name: *const u16,
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn DefWindowProcW(hwnd: Hwnd, message: u32, w: usize, l: isize) -> isize;
+            fn RegisterClassW(class: *const WndClassW) -> u16;
+            fn CreateWindowExW(
+                ex_style: u32,
+                class: *const u16,
+                title: *const u16,
+                style: u32,
+                x: i32,
+                y: i32,
+                width: i32,
+                height: i32,
+                parent: Hwnd,
+                menu: *mut c_void,
+                instance: *mut c_void,
+                param: *mut c_void,
+            ) -> Hwnd;
+            fn DestroyWindow(hwnd: Hwnd) -> i32;
+        }
+        const WS_CHILD: u32 = 0x4000_0000;
+
+        let (frame_class, app_class) = (to_wide("STATIC"), to_wide("Windows.UI.Core.CoreWindow"));
+        let window = |class: &[u16], style, parent| unsafe {
+            let (class, none) = (class.as_ptr(), null_mut());
+            let hwnd = CreateWindowExW(0, class, null(), style, 0, 0, 9, 9, parent, none, none, none);
+            assert!(!hwnd.is_null());
+            hwnd
+        };
+        unsafe {
+            RegisterClassW(&WndClassW {
+                style: 0,
+                wnd_proc: DefWindowProcW,
+                extra_bytes: [0; 2],
+                handles: [null_mut(); 4],
+                menu_name: null(),
+                class_name: app_class.as_ptr(),
+            });
+        }
+        let frame = window(&frame_class, 0, null_mut());
+        assert_eq!(app_window(frame), frame);
+        let app = window(&app_class, WS_CHILD, frame);
+        assert_eq!(app_window(frame), app);
+        unsafe {
+            DestroyWindow(frame);
+        }
     }
 
     #[test]
