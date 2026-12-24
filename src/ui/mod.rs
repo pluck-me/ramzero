@@ -233,6 +233,8 @@ struct App {
     /// Ticks spent hidden without a tray icon, when nothing on screen leads back to the window.
     unreachable_ticks: u32,
     status: String,
+    /// What the status line has shown last. A screen reader says each new text once.
+    said: String,
     hover: Hit,
     pressed: Hit,
     /// The part of the window that Space and Enter press.
@@ -1563,12 +1565,17 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
             let frame = with(|app| {
                 let view = app.view();
                 let layout = Layout::for_view(&view, app.fonts.dpi);
-                (view, layout, app.fonts.clone())
+                let is_new = app.said != view.status;
+                app.said.clone_from(&view.status);
+                (view, layout, app.fonts.clone(), is_new)
             });
-            let Some((view, layout, fonts)) = frame else {
+            let Some((view, layout, fonts, is_new)) = frame else {
                 return DefWindowProcW(owner, msg, w, l);
             };
             paint_buffered(owner, &mut |hdc| render(hdc, &view, &layout, &fonts));
+            if is_new {
+                access::say(owner, &view.status);
+            }
             0
         }
         WM_ERASEBKGND => 1,
@@ -2114,6 +2121,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
         elevating: false,
         unreachable_ticks: 0,
         status,
+        said: String::new(),
         hover: Hit::None,
         pressed: Hit::None,
         focus: Hit::Button,

@@ -5,6 +5,7 @@
 //! The rows are in a native list view for its scrolling, keyboard and screen reader support. It keeps
 //! no data: it asks for the text and the drawing of the rows that it shows.
 
+use super::access;
 use super::ffi::*;
 use super::menu;
 use super::paint::{fill, frame, paint_buffered, scale, text, text_width, triangle, Fonts, Theme};
@@ -232,6 +233,7 @@ impl State {
     }
 
     fn set_status(&self, status: String) {
+        access::say(self.hwnd, &status);
         self.status.replace(status);
         unsafe {
             InvalidateRect(self.hwnd, ptr::null(), 0);
@@ -266,7 +268,13 @@ impl State {
             self.scanning.set(false);
             // An empty list means that the scan failed. The next one is due soon.
             if !rows.is_empty() {
+                let is_first = self.rows.borrow().is_empty();
                 self.show(Some(rows));
+                // The keys. By now, a screen reader has begun with the window and the list.
+                if is_first {
+                    let keys = self.status.borrow().clone();
+                    access::say(self.hwnd, &keys);
+                }
             }
         }
     }
@@ -646,6 +654,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Handle, msg: u32, w: usize, l: isize) -
     match msg {
         WM_PAINT => state.paint(),
         WM_ERASEBKGND => return 1,
+        WM_GETOBJECT => return access::pass_on(hwnd, w, l),
         WM_TIMER => state.refresh(),
         WM_APP_FOUND => state.on_found(),
         WM_NOTIFY => return state.on_notify(l),

@@ -5,10 +5,12 @@
 
 use super::ffi::*;
 use super::paint::Hit;
+use crate::winapi::processes::get_foreground_pid;
 use crate::winapi::to_wide;
 use std::ffi::c_void;
 use std::mem::transmute;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 pub const TEXT: u32 = 0x29;
 pub const BUTTON: u32 = 0x2B;
@@ -47,24 +49,24 @@ type Parts = fn() -> Option<(Handle, Vec<Part>)>;
 /// The object for one window. It is never freed, so nobody has to count who uses it.
 #[repr(C)]
 pub struct Access {
-    methods: &'static Methods,
+    methods: &'static Methods<28>,
     title: &'static str,
     parts: Parts,
 }
 
-/// The methods of `IAccessible`. Only Windows reads them.
+/// The methods of an object. Only Windows reads them.
 #[allow(dead_code)]
-struct Methods([*const (); 28]);
+struct Methods<const COUNT: usize>([*const (); COUNT]);
 
 // SAFETY: these are addresses of functions.
-unsafe impl Sync for Methods {}
+unsafe impl<const COUNT: usize> Sync for Methods<COUNT> {}
 
 macro_rules! methods {
     ($($method:ident)*) => { Methods([$($method as *const ()),*]) };
 }
 
 /// In the order of `oleacc.h`. Nobody needs the ones that say `none`.
-static METHODS: Methods = methods![
+static METHODS: Methods<28> = methods![
     query_interface count count
     none none none none
     parent child_count child name value none role state none none none focus none action
@@ -266,15 +268,88 @@ unsafe fn act(found: Option<(Handle, Part)>, child: Variant, only_focus: isize) 
 
 const OBJID_CLIENT: i32 = -4;
 
+/// Whether something like a screen reader has looked at a window.
+static HAS_READER: AtomicBool = AtomicBool::new(false);
+
+/// Answer `WM_GETOBJECT` for a window whose controls answer by themselves.
+pub unsafe fn pass_on(window: Handle, w: usize, l: isize) -> isize {
+    HAS_READER.store(true, Ordering::Relaxed);
+    DefWindowProcW(window, WM_GETOBJECT, w, l)
+}
+
 /// Answer `WM_GETOBJECT`, with which a screen reader asks for the object of a window.
 pub unsafe fn answer(access: &'static Access, window: Handle, w: usize, l: isize) -> isize {
     type Wrap = unsafe extern "system" fn(&Guid, usize, &Access) -> isize;
     if l as i32 == OBJID_CLIENT && start_com() {
         if let Some(wrap) = proc_address("oleacc.dll", c"LresultFromObject".as_ptr().cast()) {
+            HAS_READER.store(true, Ordering::Relaxed);
             return transmute::<*const c_void, Wrap>(wrap)(&IID_IACCESSIBLE, w, access);
         }
     }
     DefWindowProcW(window, WM_GETOBJECT, w, l)
+}
+
+/// The object that says a text, an `IRawElementProviderSimple`. The one that UI Automation makes for a
+/// window cannot do it: no screen reader gets the text, and there is no error.
+#[repr(C)]
+struct Speaker {
+    methods: &'static Methods<7>,
+    window: AtomicPtr<c_void>,
+}
+
+static SPEAKER: Speaker = Speaker { methods: &SPEAKER_METHODS, window: AtomicPtr::new(ptr::null_mut()) };
+
+/// In the order of `uiautomationcore.h`.
+static SPEAKER_METHODS: Methods<7> = methods![speaker_interface count count options nothing nothing host];
+
+const IID_PROVIDER: Guid =
+    [0xD1, 0x68, 0xDD, 0xD6, 0xFD, 0x86, 0x32, 0x43, 0x86, 0x66, 0x9A, 0xBE, 0xDE, 0xA2, 0xD2, 0x4C];
+
+unsafe extern "system" fn speaker_interface(this: &Speaker, id: &Guid, out: *mut *const Speaker) -> i32 {
+    let is_known = [IID_IUNKNOWN, IID_PROVIDER].contains(id);
+    *out = if is_known { this } else { ptr::null() };
+    if is_known { OK } else { E_NOINTERFACE }
+}
+
+unsafe extern "system" fn options(_: &Speaker, out: *mut i32) -> i32 {
+    const SERVER_SIDE: i32 = 2;
+    *out = SERVER_SIDE;
+    OK
+}
+
+/// No pattern, which is a pointer, and no property, which is a `VARIANT`. Windows knows the rest.
+unsafe extern "system" fn nothing(_: &Speaker, _: i32, out: *mut u64) -> i32 {
+    *out = 0;
+    OK
+}
+
+unsafe extern "system" fn host(this: &Speaker, out: *mut *const c_void) -> i32 {
+    type Find = unsafe extern "system" fn(Handle, *mut *const c_void) -> i32;
+    *out = ptr::null();
+    proc_address("uiautomationcore.dll", c"UiaHostProviderFromHwnd".as_ptr().cast()).map_or(E_INVALIDARG, |find| {
+        transmute::<*const c_void, Find>(find)(this.window.load(Ordering::Relaxed), out)
+    })
+}
+
+/// Let a screen reader say a text that is new in a window, while the user works with RamZero.
+pub fn say(window: Handle, text: &str) {
+    type Notify = unsafe extern "system" fn(&Speaker, i32, i32, *const u16, *const u16) -> i32;
+    const ACTION_COMPLETED: i32 = 2;
+    const CURRENT_THEN_MOST_RECENT: i32 = 4;
+    // Without a screen reader, this library is not needed.
+    if !HAS_READER.load(Ordering::Relaxed) || get_foreground_pid() != Some(std::process::id()) {
+        return;
+    }
+    // Windows 10 before 1709 does not have it.
+    if let Some(notify) = proc_address("uiautomationcore.dll", c"UiaRaiseNotificationEvent".as_ptr().cast()) {
+        SPEAKER.window.store(window, Ordering::Relaxed);
+        let (text, id) = (bstr(&to_wide(text)), bstr(&to_wide("status")));
+        unsafe {
+            transmute::<*const c_void, Notify>(notify)(&SPEAKER, ACTION_COMPLETED, CURRENT_THEN_MOST_RECENT, text, id);
+        }
+        free_bstr(text);
+        free_bstr(id);
+    }
 }
 
 /// Tell screen readers that something happened to a part.
@@ -306,6 +381,45 @@ mod tests {
         let window = WINDOW.get();
         (!window.is_null()).then(|| (window, vec![label, button]))
     });
+
+    #[test]
+    fn a_text_comes_from_an_object_that_ui_automation_accepts() {
+        type Get = unsafe extern "system" fn(&Speaker, *mut usize) -> i32;
+        type Find = unsafe extern "system" fn(&Speaker, i32, *mut usize) -> i32;
+        type Convert = unsafe extern "system" fn(*const c_void, &Guid, *mut usize) -> i32;
+        let get = |slot: usize| unsafe {
+            let mut out = 0;
+            (transmute::<*const (), Get>(SPEAKER.methods.0[slot])(&SPEAKER, &mut out), out)
+        };
+        let find = |slot: usize| unsafe {
+            let mut out = usize::MAX;
+            (transmute::<*const (), Find>(SPEAKER.methods.0[slot])(&SPEAKER, 30005, &mut out), out)
+        };
+        let convert = |object: usize, id| unsafe {
+            let mut out = usize::MAX;
+            ((**(object as *const *const Convert))(object as *const c_void, id, &mut out), out)
+        };
+        let itself = ptr::from_ref(&SPEAKER) as usize;
+        assert_eq!([&IID_IUNKNOWN, &IID_PROVIDER].map(|id| convert(itself, id)), [(OK, itself); 2]);
+        assert_eq!(convert(itself, &IID_IACCESSIBLE), (E_NOINTERFACE, 0));
+        // With 1, a client side object, UI Automation would crash the program.
+        assert_eq!(get(3), (OK, 2));
+        assert_eq!([find(4), find(5)], [(OK, 0); 2]);
+        // There is no object for a window before the first text, and one for a real window.
+        assert!(get(6).0 < 0 && get(6).1 == 0);
+        let (class, none) = (to_wide("STATIC"), ptr::null_mut());
+        let window = unsafe {
+            CreateWindowExW(0, class.as_ptr(), ptr::null(), 0, 0, 0, 9, 9, none, none, none, none)
+        };
+        SPEAKER.window.store(window, Ordering::Relaxed);
+        let (code, object) = get(6);
+        assert!(code == OK && object != 0);
+        // The object of Windows is of the same kind.
+        assert_eq!(convert(object, &IID_PROVIDER).0, OK);
+        unsafe {
+            DestroyWindow(window);
+        }
+    }
 
     #[test]
     fn each_method_is_where_windows_expects_it_and_answers_for_each_child() {

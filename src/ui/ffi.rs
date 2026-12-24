@@ -674,6 +674,15 @@ pub fn bstr(text: &[u16]) -> *const u16 {
         .map_or(ptr::null(), |p| unsafe { transmute::<*const c_void, Alloc>(p)(text.as_ptr()) })
 }
 
+pub fn free_bstr(text: *const u16) {
+    type Free = unsafe extern "system" fn(*const u16);
+    if let Some(p) = proc_address("oleaut32.dll", c"SysFreeString".as_ptr().cast()) {
+        unsafe {
+            transmute::<*const c_void, Free>(p)(text);
+        }
+    }
+}
+
 /// Opt into per-monitor-v2 DPI awareness (Windows 10 1703+).
 pub fn enable_dpi_awareness() {
     type Set = unsafe extern "system" fn(isize) -> i32;
