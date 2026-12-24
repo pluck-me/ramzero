@@ -4,6 +4,7 @@
 //! All state lives in one thread-local [`App`]. It is only ever borrowed through [`with`],
 //! and never across a call that runs a modal loop (menus, message boxes, UAC).
 
+mod apps;
 mod ffi;
 mod menu;
 mod paint;
@@ -209,6 +210,8 @@ struct App {
     hotkey: bool,
     startup_task: Option<bool>,
     settings: Handle,
+    /// The `Memory by app` window.
+    apps: Handle,
 }
 
 thread_local! {
@@ -632,6 +635,11 @@ fn process_name(pid: u32) -> Option<String> {
     procs.into_iter().find(|p| p.pid == pid).map(|p| p.name)
 }
 
+/// Start a worker thread. The job is boxed, so that the program has the code for this only once.
+fn spawn(job: Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>> {
+    std::thread::Builder::new().spawn(job)
+}
+
 /// Run a cleanup on a worker thread so the window stays responsive.
 fn start_clean(what: CleanWhat) {
     let job = with(|app| {
@@ -655,7 +663,7 @@ fn start_clean(what: CleanWhat) {
     };
     invalidate();
 
-    let worker = std::thread::Builder::new().spawn(move || {
+    let worker = spawn(Box::new(move || {
         let mut eco = EcoLedger::default();
         let outcome = execute_clean(&request, Some(&mut eco)).map_err(|e| e.to_string());
         let mut handoff = handoff();
@@ -669,7 +677,7 @@ fn start_clean(what: CleanWhat) {
         unsafe {
             PostMessageW(handoff.window as Handle, WM_APP_CLEAN_DONE, 0, 0);
         }
-    });
+    }));
     match worker {
         Ok(worker) => {
             with(|app| app.worker = Some(worker));
@@ -938,12 +946,15 @@ fn resize_window() {
 }
 
 fn apply_theme() {
-    let Some((owner, settings, dark)) = with(|app| (app.hwnd, app.settings, app.prefs.dark)) else {
+    let Some((owner, settings, apps, dark)) =
+        with(|app| (app.hwnd, app.settings, app.apps, app.prefs.dark))
+    else {
         return;
     };
     DARK.set(dark);
     set_menu_theme(dark);
-    for window in [owner, settings] {
+    apps::set_theme(dark);
+    for window in [owner, settings, apps] {
         if window.is_null() {
             continue;
         }
@@ -967,19 +978,21 @@ fn apply_theme() {
 }
 
 fn apply_on_top() {
-    let Some((owner, on_top)) = with(|app| (app.hwnd, app.prefs.on_top)) else {
+    let Some((windows, on_top)) = with(|app| ([app.hwnd, app.apps], app.prefs.on_top)) else {
         return;
     };
-    unsafe {
-        SetWindowPos(
-            owner,
-            if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST },
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+    for window in windows {
+        unsafe {
+            SetWindowPos(
+                window,
+                if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
     }
 }
 
@@ -1074,6 +1087,25 @@ fn open_settings() {
     }
 }
 
+fn open_apps() {
+    let Some((owner, existing, dark, on_top)) =
+        with(|app| (app.hwnd, app.apps, app.prefs.dark, app.prefs.on_top))
+    else {
+        return;
+    };
+    if existing.is_null() {
+        let window = apps::open(owner, dark, on_top);
+        with(|app| app.apps = window);
+    } else {
+        unsafe {
+            if IsIconic(existing) != 0 {
+                ShowWindow(existing, SW_RESTORE);
+            }
+            SetForegroundWindow(existing);
+        }
+    }
+}
+
 fn about() {
     let message = format!(
         "RamZero {}\n\
@@ -1082,7 +1114,7 @@ fn about() {
          https://github.com/henrypp/memreduct\n\
          for its Native NT API cleaning approach and compact classic layout.\n\
          RamZero is an independent project and is not affiliated with Henry++.\n\n\
-         Ctrl+F1 cleans memory \u{b7} F2 settings",
+         Ctrl+F1 cleans memory \u{b7} F2 settings \u{b7} F3 memory by app",
         env!("CARGO_PKG_VERSION")
     );
     ask(&message, MB_OK | MB_ICONINFORMATION);
@@ -1110,6 +1142,7 @@ fn command(id: u32) {
 
     match id {
         menu::SETTINGS => open_settings(),
+        menu::APPS => open_apps(),
         menu::ELEVATE => elevate(),
         menu::EXIT => quit(),
         menu::ON_TOP => change(|p| p.on_top = !p.on_top),
@@ -1377,7 +1410,7 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
             let Some((view, layout, fonts)) = frame else {
                 return DefWindowProcW(owner, msg, w, l);
             };
-            paint_buffered(owner, |hdc| render(hdc, &view, &layout, &fonts));
+            paint_buffered(owner, &mut |hdc| render(hdc, &view, &layout, &fonts));
             0
         }
         WM_ERASEBKGND => 1,
@@ -1495,6 +1528,7 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
             match w {
                 VK_F1 => about(),
                 VK_F2 => open_settings(),
+                VK_F3 => open_apps(),
                 VK_ESCAPE => {
                     if with(|app| app.tray.added) == Some(true) {
                         hide_window();
@@ -1552,6 +1586,9 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
         }
         WM_DESTROY => {
             KillTimer(owner, TIMER_ID);
+            if let Some(apps) = with(|app| app.apps) {
+                DestroyWindow(apps);
+            }
             // Waits for a history write in progress; a clean that ends later is dropped.
             let unread = {
                 let mut handoff = handoff();
@@ -1667,6 +1704,7 @@ fn create_window(instance: Handle, admin: bool, dark: bool) -> Result<Handle> {
         class_name: class_name.as_ptr(),
         icon_sm: tray::app_icon(unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16)),
     };
+    apps::register(&class);
     let window = unsafe {
         RegisterClassExW(&class);
         CreateWindowExW(
@@ -1770,6 +1808,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
         hotkey: false,
         startup_task: None,
         settings: ptr::null_mut(),
+        apps: ptr::null_mut(),
     };
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     handoff().window = window as usize;
@@ -1964,6 +2003,7 @@ mod tests {
             menu::DARK,
             menu::HEALTH,
             menu::CONFIRM,
+            menu::APPS,
             menu::PROTECT_FG,
             menu::HARD_TRIM,
             menu::STARTUP_TASK,

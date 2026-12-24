@@ -298,7 +298,7 @@ pub fn text(hdc: Handle, value: &str, mut rect: Rect, color: u32, format: u32) {
     }
 }
 
-fn text_width(hdc: Handle, value: &str) -> i32 {
+pub fn text_width(hdc: Handle, value: &str) -> i32 {
     let wide = to_wide(value);
     let mut rect = Rect::default();
     unsafe {
@@ -314,7 +314,7 @@ fn text_width(hdc: Handle, value: &str) -> i32 {
 }
 
 /// Small filled triangle pointing down (or up), centred on (`cx`, `cy`).
-fn triangle(hdc: Handle, cx: i32, cy: i32, half: i32, up: bool, color: u32) {
+pub fn triangle(hdc: Handle, cx: i32, cy: i32, half: i32, up: bool, color: u32) {
     for i in 0..=half {
         let w = if up { i } else { half - i };
         let y = cy - half / 2 + i;
@@ -569,7 +569,7 @@ impl Drop for Canvas {
 }
 
 /// Double-buffered `WM_PAINT`: `draw` renders into an off-screen bitmap that is blitted once.
-pub fn paint_buffered(hwnd: Handle, draw: impl FnOnce(Handle)) {
+pub fn paint_buffered(hwnd: Handle, draw: &mut dyn FnMut(Handle)) {
     unsafe {
         let mut ps: PaintStruct = std::mem::zeroed();
         let hdc = BeginPaint(hwnd, &mut ps);

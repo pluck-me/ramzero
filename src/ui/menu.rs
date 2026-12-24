@@ -13,6 +13,7 @@ pub const ON_TOP: u32 = 10;
 pub const DARK: u32 = 11;
 pub const HEALTH: u32 = 12;
 pub const CONFIRM: u32 = 13;
+pub const APPS: u32 = 14;
 /// `AREA + i` toggles `AREAS[i]`.
 pub const AREA: u32 = 20;
 /// `PRESET + i` selects `PRESETS[i]`.
@@ -60,14 +61,14 @@ pub const PRESETS: [(CleanPreset, &str); 6] = [
     (CleanPreset::Ultra, "Ultra (3-Pass)"),
 ];
 
-fn item(menu: Handle, id: u32, label: &str) {
+pub fn item(menu: Handle, id: u32, label: &str) {
     let label = to_wide(label);
     unsafe {
         AppendMenuW(menu, MF_STRING, id as usize, label.as_ptr());
     }
 }
 
-fn separator(menu: Handle) {
+pub fn separator(menu: Handle) {
     unsafe {
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     }
@@ -141,6 +142,8 @@ pub fn menu_bar(admin: bool) -> Handle {
         item(m, DARK, "Use &dark theme");
         item(m, HEALTH, "Show Standby && &Health group");
         item(m, CONFIRM, "&Confirm memory cleaning");
+        separator(m);
+        item(m, APPS, "Memory by &app...\tF3");
     });
     popup(bar, "&Settings", |m| {
         cleaning_submenus(m);
@@ -157,6 +160,7 @@ pub fn menu_bar(admin: bool) -> Handle {
 pub fn tray_menu(admin: bool) -> Handle {
     let menu = unsafe { CreatePopupMenu() };
     item(menu, TRAY_SHOW, "Show/Hide");
+    item(menu, APPS, "Memory by app...");
     separator(menu);
     item(menu, TRAY_CLEAN, "Clean memory...");
     separator(menu);

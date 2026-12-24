@@ -565,6 +565,7 @@ mod tests {
             handle_count: 100,
             is_foreground,
             is_suspended,
+            ..Default::default()
         }
     }
 

@@ -275,7 +275,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Handle, msg: u32, w: usize, l: isize) -
             let Some(mut prefs) = super::with(|app| app.prefs.clone()) else {
                 return DefWindowProcW(hwnd, msg, w, l);
             };
-            paint_buffered(hwnd, |hdc| {
+            paint_buffered(hwnd, &mut |hdc| {
                 let mut client = Rect::default();
                 GetClientRect(hwnd, &mut client);
                 render(hdc, &mut prefs, client, window_dpi(hwnd), FOCUS.get());
@@ -379,7 +379,7 @@ pub fn register(instance: Handle, cursor: Handle) {
 }
 
 /// Shift a window of `size` at (`x`, `y`) so it stays inside `area`; the top left corner wins.
-fn keep_inside(area: Rect, x: i32, y: i32, size: (i32, i32)) -> (i32, i32) {
+pub fn keep_inside(area: Rect, x: i32, y: i32, size: (i32, i32)) -> (i32, i32) {
     (
         x.min(area.right - size.0).max(area.left),
         y.min(area.bottom - size.1).max(area.top),

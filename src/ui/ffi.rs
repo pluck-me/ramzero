@@ -11,11 +11,19 @@ pub type Handle = *mut c_void;
 pub type WndProc = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
 
 pub const WM_DESTROY: u32 = 0x0002;
+pub const WM_SIZE: u32 = 0x0005;
+pub const WM_SETFOCUS: u32 = 0x0007;
 pub const WM_PAINT: u32 = 0x000F;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_QUERYENDSESSION: u32 = 0x0011;
 pub const WM_ENDSESSION: u32 = 0x0016;
 pub const WM_ERASEBKGND: u32 = 0x0014;
+pub const WM_GETMINMAXINFO: u32 = 0x0024;
+pub const WM_DRAWITEM: u32 = 0x002B;
+pub const WM_MEASUREITEM: u32 = 0x002C;
+pub const WM_SETFONT: u32 = 0x0030;
+pub const WM_NOTIFY: u32 = 0x004E;
+pub const WM_NCDESTROY: u32 = 0x0082;
 pub const WM_NCPAINT: u32 = 0x0085;
 pub const WM_NCACTIVATE: u32 = 0x0086;
 pub const WM_UAHDRAWMENU: u32 = 0x0091;
@@ -43,6 +51,10 @@ pub const WS_OVERLAPPED: u32 = 0;
 pub const WS_CAPTION: u32 = 0x00C0_0000;
 pub const WS_SYSMENU: u32 = 0x0008_0000;
 pub const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+pub const WS_CLIPCHILDREN: u32 = 0x0200_0000;
+pub const WS_VISIBLE: u32 = 0x1000_0000;
+pub const WS_CHILD: u32 = 0x4000_0000;
 pub const WS_EX_TOPMOST: u32 = 0x0000_0008;
 
 pub const SW_HIDE: i32 = 0;
@@ -94,6 +106,7 @@ pub const DT_HIDEPREFIX: u32 = 0x0010_0000;
 
 pub const ODS_SELECTED: u32 = 0x0001;
 pub const ODS_GRAYED: u32 = 0x0002;
+pub const ODS_FOCUS: u32 = 0x0010;
 pub const ODS_HOTLIGHT: u32 = 0x0040;
 pub const ODS_NOACCEL: u32 = 0x0100;
 
@@ -123,6 +136,7 @@ pub const VK_RIGHT: usize = 0x27;
 pub const VK_DOWN: usize = 0x28;
 pub const VK_F1: usize = 0x70;
 pub const VK_F2: usize = 0x71;
+pub const VK_F3: usize = 0x72;
 
 pub const SM_CXICON: i32 = 11;
 pub const SM_CXSMICON: i32 = 49;
@@ -287,6 +301,106 @@ pub struct DrawItemStruct {
     pub item_data: usize,
 }
 
+#[repr(C)]
+pub struct MeasureItemStruct {
+    pub ctl_type: u32,
+    pub ctl_id: u32,
+    pub item_id: u32,
+    pub item_width: u32,
+    pub item_height: u32,
+    pub item_data: usize,
+}
+
+#[repr(C)]
+pub struct MinMaxInfo {
+    pub reserved: Point,
+    pub max_size: Point,
+    pub max_position: Point,
+    pub min_track_size: Point,
+    pub max_track_size: Point,
+}
+
+#[repr(C)]
+pub struct NmHdr {
+    pub from: Handle,
+    pub id: usize,
+    pub code: u32,
+}
+
+#[repr(C)]
+pub struct NmCustomDraw {
+    pub hdr: NmHdr,
+    pub stage: u32,
+    pub hdc: Handle,
+    pub rc: Rect,
+    pub item: usize,
+    pub state: u32,
+    pub item_data: isize,
+}
+
+#[repr(C)]
+pub struct LvItemW {
+    pub mask: u32,
+    pub item: i32,
+    pub sub_item: i32,
+    pub state: u32,
+    pub state_mask: u32,
+    pub text: *mut u16,
+    pub text_max: i32,
+    pub image: i32,
+    pub data: isize,
+    pub indent: i32,
+    pub group_id: i32,
+    pub columns: u32,
+    pub column_list: *mut u32,
+    pub column_formats: *mut i32,
+    pub group: i32,
+}
+
+#[repr(C)]
+pub struct LvColumnW {
+    pub mask: u32,
+    pub format: i32,
+    pub width: i32,
+    pub text: *const u16,
+    pub text_max: i32,
+    pub sub_item: i32,
+    pub image: i32,
+    pub order: i32,
+    pub min_width: i32,
+    pub default_width: i32,
+    pub ideal_width: i32,
+}
+
+#[repr(C)]
+pub struct NmLvFindItemW {
+    pub hdr: NmHdr,
+    pub start: i32,
+    pub find: LvFindInfoW,
+}
+
+#[repr(C)]
+pub struct LvFindInfoW {
+    pub flags: u32,
+    pub text: *const u16,
+    pub data: isize,
+    pub point: Point,
+    pub direction: u32,
+}
+
+#[repr(C)]
+struct ActCtxW {
+    cb_size: u32,
+    flags: u32,
+    source: *const u16,
+    architecture: u16,
+    language: u16,
+    directory: *const u16,
+    resource: usize,
+    application: *const u16,
+    module: Handle,
+}
+
 /// Leading fields of the `UAHDRAWMENUITEM` message payload.
 #[repr(C)]
 pub struct UahDrawMenuItem {
@@ -321,6 +435,10 @@ extern "system" {
     pub fn DispatchMessageW(msg: *const Msg) -> isize;
     pub fn PostQuitMessage(code: i32);
     pub fn PostMessageW(hwnd: Handle, msg: u32, w: usize, l: isize) -> i32;
+    pub fn SendMessageW(hwnd: Handle, msg: u32, w: usize, l: isize) -> isize;
+    pub fn CallWindowProcW(proc_: Option<WndProc>, hwnd: Handle, msg: u32, w: usize, l: isize) -> isize;
+    pub fn SetWindowLongPtrW(hwnd: Handle, index: i32, value: isize) -> isize;
+    pub fn SetFocus(hwnd: Handle) -> Handle;
     pub fn SendMessageTimeoutW(
         hwnd: Handle,
         msg: u32,
@@ -390,6 +508,7 @@ extern "system" {
     pub fn UnregisterHotKey(hwnd: Handle, id: i32) -> i32;
     pub fn IsWindowVisible(hwnd: Handle) -> i32;
     pub fn IsIconic(hwnd: Handle) -> i32;
+    pub fn IsZoomed(hwnd: Handle) -> i32;
     pub fn MessageBoxW(hwnd: Handle, text: *const u16, caption: *const u16, kind: u32) -> i32;
     pub fn RegisterWindowMessageW(name: *const u16) -> u32;
     pub fn ChangeWindowMessageFilterEx(
@@ -494,6 +613,10 @@ extern "system" {
     pub fn GetLastError() -> u32;
     fn GetStdHandle(kind: u32) -> Handle;
     fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
+    fn CreateActCtxW(context: *const ActCtxW) -> Handle;
+    fn ActivateActCtx(context: Handle, cookie: *mut usize) -> i32;
+    fn DeactivateActCtx(flags: u32, cookie: usize) -> i32;
+    fn ReleaseActCtx(context: Handle);
 }
 
 /// Clear the inherit flag on our own standard handles before spawning a detached child.
@@ -617,6 +740,55 @@ pub fn outer_size(width: i32, height: i32, style: u32, menu: bool, dpi: u32) -> 
     (rect.right - rect.left, rect.bottom - rect.top)
 }
 
+/// Create a list view. A program without a manifest gets the old common controls, which flicker and
+/// have no dark scroll bar. Shell32.dll has a manifest for the current ones, so borrow that.
+pub fn create_list_view(parent: Handle, name: *const u16, style: u32) -> Handle {
+    type Init = unsafe extern "system" fn(*const [u32; 2]) -> i32;
+    const RESOURCE_NAME_VALID: u32 = 0x08;
+    const HMODULE_VALID: u32 = 0x80;
+    const INVALID_HANDLE: Handle = -1isize as Handle;
+    const ICC_LISTVIEW_CLASSES: u32 = 1;
+    let (shell, class) = (crate::winapi::to_wide("shell32.dll"), crate::winapi::to_wide("SysListView32"));
+    let none = ptr::null_mut();
+    unsafe {
+        let context = CreateActCtxW(&ActCtxW {
+            cb_size: std::mem::size_of::<ActCtxW>() as u32,
+            flags: RESOURCE_NAME_VALID | HMODULE_VALID,
+            source: ptr::null(),
+            architecture: 0,
+            language: 0,
+            directory: ptr::null(),
+            resource: 124,
+            application: ptr::null(),
+            module: GetModuleHandleW(shell.as_ptr()),
+        });
+        let mut cookie = 0;
+        let active = context != INVALID_HANDLE && ActivateActCtx(context, &mut cookie) != 0;
+        if let Some(p) = proc_address("comctl32.dll", c"InitCommonControlsEx".as_ptr().cast()) {
+            transmute::<*const c_void, Init>(p)(&[8, ICC_LISTVIEW_CLASSES]);
+        }
+        let list = CreateWindowExW(0, class.as_ptr(), name, style, 0, 0, 0, 0, parent, none, none, none);
+        if active {
+            DeactivateActCtx(0, cookie);
+        }
+        if context != INVALID_HANDLE {
+            ReleaseActCtx(context);
+        }
+        list
+    }
+}
+
+/// Give the scroll bars of `window` the dark or the light look.
+pub fn set_scroll_bar_theme(window: Handle, dark: bool) {
+    type Set = unsafe extern "system" fn(Handle, *const u16, *const u16) -> i32;
+    let theme = crate::winapi::to_wide(if dark { "DarkMode_Explorer" } else { "Explorer" });
+    if let Some(p) = proc_address("uxtheme.dll", c"SetWindowTheme".as_ptr().cast()) {
+        unsafe {
+            transmute::<*const c_void, Set>(p)(window, theme.as_ptr(), ptr::null());
+        }
+    }
+}
+
 /// Toggle the Windows 10/11 immersive dark title bar.
 pub fn set_dark_title_bar(hwnd: Handle, dark: bool) {
     type Set = unsafe extern "system" fn(Handle, u32, *const c_void, u32) -> i32;
@@ -713,5 +885,13 @@ mod tests {
         assert_eq!(size_of::<super::MonitorInfo>(), 40);
         assert_eq!(size_of::<super::BitmapInfoHeader>(), 40);
         assert_eq!(size_of::<super::DrawItemStruct>(), 64);
+        assert_eq!(size_of::<super::MeasureItemStruct>(), 32);
+        assert_eq!(size_of::<super::MinMaxInfo>(), 40);
+        assert_eq!(size_of::<super::NmCustomDraw>(), 80);
+        assert_eq!(size_of::<super::LvItemW>(), 88);
+        assert_eq!(size_of::<super::NmHdr>(), 24);
+        assert_eq!(size_of::<super::LvColumnW>(), 56);
+        assert_eq!(size_of::<super::NmLvFindItemW>(), 72);
+        assert_eq!(size_of::<super::ActCtxW>(), 56);
     }
 }
