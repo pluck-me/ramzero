@@ -207,11 +207,10 @@ fn analyze_owned(snap: MemorySnapshot, procs: &[ProcessMemoryInfo]) -> MemoryHea
         let standby_bytes = pl.standby_total_bytes;
         let standby_pct = pct(standby_bytes, phys_total);
         let free_and_zero = pl.free_bytes.saturating_add(pl.zeroed_bytes);
-        let ram_tight = phys_pct >= 65.0
-            || commit_pct >= 75.0
-            || (free_and_zero < 512 * MIB && phys_pct >= 50.0);
+        let ram_tight = phys_pct >= 65.0 || (free_and_zero < 512 * MIB && phys_pct >= 50.0);
 
-        if standby_pct > 45.0 || (ram_tight && standby_bytes > 4 * GIB) {
+        // Windows counts this cache as available, so it only matters when little else is left.
+        if ram_tight && (standby_pct > 45.0 || standby_bytes > 4 * GIB) {
             penalty += 12.0;
             bottlenecks.push(Bottleneck {
                 category: String::from("Standby List"),
@@ -223,7 +222,7 @@ fn analyze_owned(snap: MemorySnapshot, procs: &[ProcessMemoryInfo]) -> MemoryHea
                     standby_pct,
                 ),
             });
-        } else if standby_pct > 30.0 || (ram_tight && standby_bytes > 2 * GIB) {
+        } else if ram_tight && (standby_pct > 30.0 || standby_bytes > 2 * GIB) {
             penalty += 7.0;
             bottlenecks.push(Bottleneck {
                 category: String::from("Standby List"),
@@ -426,11 +425,26 @@ fn analyze_owned(snap: MemorySnapshot, procs: &[ProcessMemoryInfo]) -> MemoryHea
         PressureSeverity::Healthy
     };
 
-    let recommended_command = String::from(match severity {
-        PressureSeverity::Critical => "ramzero --elevate clean --preset ultra",
-        PressureSeverity::High => "ramzero --elevate clean --preset gaming",
-        PressureSeverity::Moderate => "ramzero clean --preset safe",
-        PressureSeverity::Healthy => "No cleanup needed — memory is healthy",
+    // The command has to change something that the report lists. No cleanup lowers the commit
+    // charge, the kernel pool or the compressed memory.
+    let listed = |category: &str| bottlenecks.iter().any(|b| b.category == category);
+    let ram = listed("Physical RAM");
+    let standby = listed("Standby List");
+    let modified = listed("Modified Page List");
+    let recommended_command = String::from(if severity == PressureSeverity::Healthy {
+        "No cleanup needed — memory is healthy"
+    } else if !(ram || standby || modified || listed("Suspended Apps")) {
+        "Close unused apps or restart Windows: a cleanup cannot lower any of these"
+    } else if severity == PressureSeverity::Critical {
+        "ramzero --elevate clean --preset ultra"
+    } else if ram && severity == PressureSeverity::High {
+        "ramzero --elevate clean --preset full"
+    } else if modified {
+        "ramzero --elevate clean --regions modified-list,standby-list"
+    } else if standby {
+        "ramzero --elevate clean --preset gaming"
+    } else {
+        "ramzero clean --preset safe"
     });
 
     MemoryHealthReport {
@@ -657,6 +671,44 @@ mod tests {
         // standby P0 (768 MiB) + 50% of higher standby (1152 MiB) + modified (400 MiB)
         // + suspended (300 MiB) + 35% of bg_electron (350 MiB) = 2970 MiB
         assert_eq!(report.estimated_reclaimable_bytes, 2970 * MIB);
+    }
+
+    #[test]
+    fn a_large_cache_is_no_bottleneck_while_memory_is_available() {
+        // 32 GiB RAM, half of it cache.
+        let listed = |ram, commit| -> Vec<String> {
+            let snap = make_snapshot(32, ram, commit, 16 * 1024, 100, 500);
+            let report = analyze_with_snapshot(&snap, &[]);
+            report.bottlenecks.into_iter().map(|b| b.category).collect()
+        };
+        assert!(listed(45.0, 60.0).is_empty());
+        assert_eq!(listed(45.0, 80.0), ["Commit Charge"]);
+        assert_eq!(listed(70.0, 60.0), ["Standby List", "Physical RAM"]);
+    }
+
+    #[test]
+    fn recommended_command_changes_what_is_listed() {
+        const NONE_HELPS: &str =
+            "Close unused apps or restart Windows: a cleanup cannot lower any of these";
+        // Physical RAM %, commit %, standby MiB and modified MiB on a PC with 16 GiB.
+        for (ram, commit, standby, modified, command) in [
+            (40.0, 78.0, 1000, 100, NONE_HELPS),
+            (55.0, 50.0, 6000, 100, "ramzero --elevate clean --preset gaming"),
+            (55.0, 50.0, 6000, 600, "ramzero --elevate clean --regions modified-list,standby-list"),
+            (55.0, 50.0, 1000, 300, "ramzero --elevate clean --regions modified-list,standby-list"),
+            (68.0, 50.0, 1000, 100, "ramzero clean --preset safe"),
+            (85.0, 78.0, 1000, 100, "ramzero --elevate clean --preset full"),
+        ] {
+            let mut snap = make_snapshot(16, ram, commit, standby, modified, 400);
+            if let Some(lists) = snap.page_lists.as_mut() {
+                (lists.zeroed_bytes, lists.free_bytes) = (0, 0);
+            }
+            let report = analyze_with_snapshot(&snap, &[]);
+            assert_eq!(report.recommended_command, command, "{:?}", report.bottlenecks);
+        }
+        let suspended = [make_proc(1, "a.exe", 300, false, true)];
+        let report = analyze_with_snapshot(&make_snapshot(16, 40.0, 50.0, 1000, 100, 400), &suspended);
+        assert_eq!(report.recommended_command, "ramzero clean --preset safe");
     }
 
     #[test]
