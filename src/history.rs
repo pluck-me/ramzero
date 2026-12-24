@@ -1,6 +1,6 @@
 //! Zero-dependency JSONL cleanup history store (`%APPDATA%\ramzero\history.jsonl`).
 
-use crate::config::{write_as_user, write_atomic_if, AppConfig};
+use crate::config::{with_user_rights, write_atomic_if, AppConfig};
 use crate::engine::CleanReport;
 use crate::error::Result;
 use crate::json;
@@ -201,10 +201,10 @@ impl HistoryStore {
 
     pub fn append_entry(&self, entry: &HistoryEntry) -> Result<()> {
         if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            write_as_user(&self.path, || fs::create_dir_all(parent))?;
+            with_user_rights(&self.path, || fs::create_dir_all(parent))?;
         }
         let lock = self.lock();
-        write_as_user(&self.path, || self.append_locked(entry, lock.is_some()))
+        with_user_rights(&self.path, || self.append_locked(entry, lock.is_some()))
     }
 
     fn lock(&self) -> Option<NamedMutexGuard> {
@@ -309,7 +309,7 @@ impl HistoryStore {
 
     pub fn clear(&self) -> Result<()> {
         let _lock = self.lock();
-        match write_as_user(&self.path, || fs::remove_file(&self.path)) {
+        match with_user_rights(&self.path, || fs::remove_file(&self.path)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),

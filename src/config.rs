@@ -241,17 +241,17 @@ pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     write_atomic_if(path, content, || true)
 }
 
-/// Write files at `path` with the rights of a normal user, also as administrator. These files are
-/// the user's, so any program can put a link in their place that leads somewhere else. A portable
-/// RamZero in Program Files needs its rights there.
-pub(crate) fn write_as_user<T, E: From<std::io::Error>>(
+/// Read or write files at `path` with the rights of a normal user, also as administrator. These
+/// files are the user's, so any program can put a link in their place that leads somewhere else. A
+/// portable RamZero in Program Files needs its rights there.
+pub(crate) fn with_user_rights<T, E: From<std::io::Error>>(
     path: &Path,
-    write: impl FnOnce() -> std::result::Result<T, E>,
+    job: impl FnOnce() -> std::result::Result<T, E>,
 ) -> std::result::Result<T, E> {
     if is_in_program_files(path) {
-        write()
+        job()
     } else {
-        as_normal_user(write)
+        as_normal_user(job)
     }
 }
 
@@ -408,7 +408,13 @@ impl AppConfig {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        write_config(path, self.to_toml().as_bytes())
+        let write = || write_config(path, self.to_toml().as_bytes());
+        // Another path was chosen on the command line, and may need administrator rights.
+        if path == Self::resolve_path(None) {
+            with_user_rights(path, write)
+        } else {
+            write()
+        }
     }
 
     /// Put the program `name` on a list in the config file, or take it off, and return that list as
@@ -434,7 +440,7 @@ impl AppConfig {
             if *list.of(&mut Self::from_toml(&text)?) != names {
                 return Err(MemError::Parse("change this list in an editor".into()));
             }
-            write_as_user(path, || write_config(path, &encode_text(text, mark)))?;
+            with_user_rights(path, || write_config(path, &encode_text(text, mark)))?;
         }
         Ok(names)
     }
