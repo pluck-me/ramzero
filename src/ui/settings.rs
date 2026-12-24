@@ -2,9 +2,10 @@
 //! Changes apply immediately. Tab or Up/Down move between rows, Space toggles, Left/Right step,
 //! Enter and Esc close.
 
+use super::access::{self, Access, Part};
 use super::ffi::*;
 use super::menu::IDLE_VALUES;
-use super::paint::{fill, frame, paint_buffered, scale, text, Fonts, Theme};
+use super::paint::{fill, frame, paint_buffered, scale, text, Fonts, Hit, Theme};
 use super::prefs::Prefs;
 use crate::winapi::to_wide;
 use std::cell::Cell;
@@ -250,6 +251,20 @@ fn press(prefs: &mut Prefs, index: usize, key: usize) -> bool {
     }
 }
 
+/// Space or Left/Right on the row with the focus.
+fn on_press(hwnd: Handle, key: usize) {
+    let Some(index) = FOCUS.get() else {
+        return;
+    };
+    if super::with(|app| press(&mut app.prefs, index, key)) == Some(true) {
+        super::prefs_changed();
+        unsafe {
+            InvalidateRect(hwnd, ptr::null(), 0);
+        }
+        tell(if key == VK_SPACE { access::EVENT_STATE } else { access::EVENT_VALUE });
+    }
+}
+
 /// Apply a click to `prefs`; returns whether anything changed.
 fn click(prefs: &mut Prefs, x: i32, y: i32, dpi: u32) -> bool {
     let (rects, _) = item_rects(dpi);
@@ -274,8 +289,68 @@ fn click(prefs: &mut Prefs, x: i32, y: i32, dpi: u32) -> bool {
     }
 }
 
+/// The window in words.
+fn describe(prefs: &mut Prefs, dpi: u32, focus: Option<usize>) -> Vec<Part> {
+    let (rects, _) = item_rects(dpi);
+    let mut parts = Vec::with_capacity(32);
+    for (row, (item, &area)) in ITEMS.iter().zip(&rects).enumerate() {
+        let is_focused = if focus == Some(row) { access::FOCUSED } else { 0 };
+        let mut add = |key, name: &str, value, role, state, action, area| {
+            parts.push(Part { name: name.to_string(), value, role, state, action, area, hit: Hit::Row(row, key) });
+        };
+        let state = access::FOCUSABLE | is_focused;
+        match *item {
+            Item::Section(title) => add(0, title, String::new(), access::TEXT, 0, "", area),
+            Item::Check(flag, label) => {
+                let state = if *flag.get(prefs) { state | access::CHECKED } else { state };
+                add(VK_SPACE, label, String::new(), access::CHECK_BOX, state, "Toggle", area);
+            }
+            Item::Step(number, label) => {
+                let (minus, plus) = step_buttons(area, dpi);
+                add(0, label, number.format(*number.get(prefs)), access::SLIDER, state, "", area);
+                for (key, verb, area) in [(VK_LEFT, "less", minus), (VK_RIGHT, "more", plus)] {
+                    let name = format!("{label}: {verb}");
+                    add(key, &name, String::new(), access::BUTTON, access::FOCUSABLE, "Press", area);
+                }
+            }
+        }
+    }
+    parts
+}
+
+fn parts() -> Option<(Handle, Vec<Part>)> {
+    let (window, mut prefs) = super::with(|app| (app.settings, app.prefs.clone()))?;
+    Some((window, describe(&mut prefs, window_dpi(window), FOCUS.get())))
+}
+
+static ACCESS: Access = Access::new("Settings", parts);
+
+/// Tell screen readers that something happened to the row with the focus.
+fn tell(event: u32) {
+    if let (Some((window, parts)), Some(focus)) = (parts(), FOCUS.get()) {
+        let index = parts.iter().position(|part| matches!(part.hit, Hit::Row(row, _) if row == focus));
+        access::notify(window, event, index);
+    }
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: Handle, msg: u32, w: usize, l: isize) -> isize {
     match msg {
+        WM_SETFOCUS => {
+            tell(access::EVENT_FOCUS);
+            0
+        }
+        WM_GETOBJECT => access::answer(&ACCESS, hwnd, w, l),
+        access::WM_APP_ACT => {
+            if let Some(Hit::Row(row, key)) = parts().and_then(|(_, parts)| Some(parts.get(w)?.hit)) {
+                FOCUS.set(Some(row));
+                tell(access::EVENT_FOCUS);
+                if l != 1 {
+                    on_press(hwnd, key);
+                }
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            0
+        }
         WM_PAINT => {
             let Some(mut prefs) = super::with(|app| app.prefs.clone()) else {
                 return DefWindowProcW(hwnd, msg, w, l);
@@ -308,16 +383,9 @@ unsafe extern "system" fn wnd_proc(hwnd: Handle, msg: u32, w: usize, l: isize) -
                     let forward = w == VK_DOWN || (w == VK_TAB && GetKeyState(VK_SHIFT) >= 0);
                     FOCUS.set(Some(move_focus(FOCUS.get(), forward)));
                     InvalidateRect(hwnd, ptr::null(), 0);
+                    tell(access::EVENT_FOCUS);
                 }
-                VK_SPACE | VK_LEFT | VK_RIGHT => {
-                    let Some(index) = FOCUS.get() else {
-                        return 0;
-                    };
-                    if super::with(|app| press(&mut app.prefs, index, w)) == Some(true) {
-                        super::prefs_changed();
-                        InvalidateRect(hwnd, ptr::null(), 0);
-                    }
-                }
+                VK_SPACE | VK_LEFT | VK_RIGHT => on_press(hwnd, w),
                 _ => {}
             }
             0
@@ -500,6 +568,32 @@ mod tests {
             assert_eq!(prefs.above, 0);
             assert!(!click(&mut prefs, rects[0].left + 1, rects[0].top + 1, dpi));
         }
+    }
+
+    #[test]
+    fn a_screen_reader_can_change_what_the_mouse_changes() {
+        let mut prefs = Prefs::defaults(&crate::config::AppConfig::default());
+        prefs.every = 30;
+        let parts = describe(&mut prefs, 144, None);
+        let controls = ITEMS.iter().filter(|item| !matches!(item, Item::Section(_))).count();
+        assert_eq!(parts.iter().filter(|part| part.role != access::TEXT && part.role != access::BUTTON).count(), controls);
+        for part in &parts {
+            let Hit::Row(row, key) = part.hit else {
+                panic!("no row");
+            };
+            let (mut by_mouse, mut by_key) = (prefs.clone(), prefs.clone());
+            let (x, y) = ((part.area.left + part.area.right) / 2, (part.area.top + part.area.bottom) / 2);
+            if !part.action.is_empty() {
+                assert_eq!(click(&mut by_mouse, x, y, 144), press(&mut by_key, row, key), "{}", part.name);
+                assert_eq!(by_mouse, by_key, "{}", part.name);
+            }
+            let after = describe(&mut by_key, 144, Some(row));
+            let same = after.iter().find(|other| other.name == part.name).unwrap();
+            let is_checked = |part: &Part| part.state & access::CHECKED != 0;
+            assert_eq!(is_checked(same) != is_checked(part), key == VK_SPACE, "{}", part.name);
+        }
+        let value = |name| parts.iter().find(|part| part.name == name).unwrap().value.as_str();
+        assert_eq!((value("Clean every"), value("Clean when above")), ("30 min", "Off"));
     }
 
     #[test]
