@@ -4,7 +4,9 @@ use crate::cli::{
 };
 use crate::config::AppConfig;
 use crate::engine::daemon::{run_daemon, DaemonEvent};
-use crate::engine::{execute_clean, CleanReport, CleanRequest, CleanStepResult, MemoryRegion};
+use crate::engine::{
+    execute_clean, use_smart_working_set, CleanReport, CleanRequest, CleanStepResult,
+};
 use crate::error::{MemError, Result};
 use crate::format::{
     level_ansi, parse_duration_secs, BOLD, CYAN, DIM, GREEN, MAGENTA, RED, RESET, YELLOW,
@@ -815,19 +817,6 @@ pub fn cmd_gui(args: &GuiOptions, config: Option<&Path>) -> Result<()> {
     ui::spawn_gui(&options)
 }
 
-/// Replace the global WorkingSet region, which empties every process, with the per-process
-/// trim that honors exclusions and foreground protection.
-fn use_smart_working_set(regions: &mut Vec<MemoryRegion>) {
-    let mut has_smart = regions.contains(&MemoryRegion::SmartWorkingSet);
-    regions.retain_mut(|region| {
-        if *region != MemoryRegion::WorkingSet {
-            return true;
-        }
-        *region = MemoryRegion::SmartWorkingSet;
-        !std::mem::replace(&mut has_smart, true)
-    });
-}
-
 pub fn cmd_clean(args: &CleanArgs, cfg: &AppConfig, use_color: bool) -> Result<()> {
     let (
         preset_label,
@@ -889,6 +878,8 @@ pub fn cmd_clean(args: &CleanArgs, cfg: &AppConfig, use_color: bool) -> Result<(
     // upgrade WorkingSet -> SmartWorkingSet so those protections are honored.
     if args.protect_foreground || !args.exclude.is_empty() {
         use_smart_working_set(&mut regions);
+    } else if args.regions.is_empty() {
+        regions = cfg.clean.honor_exclusions(regions);
     }
 
     let req = CleanRequest {
@@ -2573,6 +2564,7 @@ fn write_json_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::MemoryRegion;
 
     /// Strict JSON syntax check: consumes one value and returns what follows it.
     fn json_value(s: &str) -> Option<&str> {
@@ -2786,21 +2778,6 @@ mod tests {
             ] {
                 assert!(out.contains(&expected), "missing {expected} in {out}");
             }
-        }
-    }
-
-    #[test]
-    fn exclusions_remove_every_global_working_set_step() {
-        use MemoryRegion::{DnsCache, SmartWorkingSet, WorkingSet};
-        for (mut regions, expected) in [
-            (vec![WorkingSet, DnsCache], vec![SmartWorkingSet, DnsCache]),
-            (vec![WorkingSet, SmartWorkingSet], vec![SmartWorkingSet]),
-            (vec![SmartWorkingSet, WorkingSet], vec![SmartWorkingSet]),
-            (vec![WorkingSet, WorkingSet], vec![SmartWorkingSet]),
-            (vec![DnsCache], vec![DnsCache]),
-        ] {
-            use_smart_working_set(&mut regions);
-            assert_eq!(regions, expected);
         }
     }
 

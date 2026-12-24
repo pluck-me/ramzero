@@ -254,7 +254,7 @@ fn run_inline_clean(preset: CleanPreset, cfg: &AppConfig) -> String {
     let req = CleanRequest {
         source: "watch".to_string(),
         preset_label: preset.name().to_string(),
-        regions: preset.regions(),
+        regions: cfg.clean.honor_exclusions(preset.regions()),
         dry_run: false,
         allow_freeze_regions: preset.allows_freeze(),
         protect_foreground: cfg.clean.protect_foreground,

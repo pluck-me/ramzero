@@ -2,7 +2,7 @@
 //! Kept separate from the TOML config so the GUI never rewrites a hand-edited file.
 
 use crate::config::AppConfig;
-use crate::engine::{CleanPreset, CleanRequest, MemoryRegion};
+use crate::engine::{use_smart_working_set, CleanPreset, CleanRequest, MemoryRegion};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -273,18 +273,11 @@ pub fn build_request(prefs: &Prefs, cfg: &AppConfig, what: CleanWhat) -> CleanRe
         ),
     };
 
-    if prefs.protect_foreground
-        && !matches!(what, CleanWhat::Region(_))
-        && regions.contains(&MemoryRegion::WorkingSet)
-    {
-        if regions.contains(&MemoryRegion::SmartWorkingSet) {
-            regions.retain(|&r| r != MemoryRegion::WorkingSet);
+    if !matches!(what, CleanWhat::Region(_)) {
+        if prefs.protect_foreground {
+            use_smart_working_set(&mut regions);
         } else {
-            for r in &mut regions {
-                if *r == MemoryRegion::WorkingSet {
-                    *r = MemoryRegion::SmartWorkingSet;
-                }
-            }
+            regions = cfg.clean.honor_exclusions(regions);
         }
     }
 
@@ -576,6 +569,25 @@ mod tests {
         assert!(guarded.protect_foreground);
         assert!(!guarded.regions.contains(&MemoryRegion::WorkingSet));
         assert!(guarded.regions.contains(&MemoryRegion::SmartWorkingSet));
+    }
+
+    #[test]
+    fn processes_excluded_in_the_config_survive_every_kind_of_clean() {
+        let cfg = AppConfig::from_toml("[clean]\nexcluded_processes = [\"game.exe\"]\n").unwrap();
+        let mut prefs = Prefs::defaults(&cfg);
+        prefs.protect_foreground = false;
+        for what in [
+            CleanWhat::Selected,
+            CleanWhat::Preset(CleanPreset::Ultra),
+            CleanWhat::Auto(Trigger::Threshold),
+        ] {
+            let regions = build_request(&prefs, &cfg, what).regions;
+            assert!(!regions.contains(&MemoryRegion::WorkingSet), "{what:?}");
+            assert!(regions.contains(&MemoryRegion::SmartWorkingSet), "{what:?}");
+        }
+        // An area picked on its own is still cleaned as picked.
+        let only = CleanWhat::Region(MemoryRegion::WorkingSet);
+        assert_eq!(build_request(&prefs, &cfg, only).regions, [MemoryRegion::WorkingSet]);
     }
 
     #[test]

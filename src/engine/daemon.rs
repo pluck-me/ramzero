@@ -294,7 +294,7 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
             let req = CleanRequest {
                 source: build_daemon_source(&reason),
                 preset_label: preset_label.to_string(),
-                regions,
+                regions: config.clean.honor_exclusions(regions),
                 dry_run: false,
                 allow_freeze_regions,
                 protect_foreground: config.clean.protect_foreground,
