@@ -3,7 +3,9 @@
 
 use crate::engine::{use_smart_working_set, CleanPreset, MemoryRegion};
 use crate::error::{MemError, Result};
+use crate::winapi::privileges::as_normal_user;
 use crate::winapi::processes::is_listed;
+use crate::winapi::protected_copy::is_in_program_files;
 use std::borrow::Cow;
 use std::fmt::Write as FmtWrite;
 use std::fs;
@@ -238,6 +240,20 @@ pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     write_atomic_if(path, content, || true)
 }
 
+/// Write files at `path` with the rights of a normal user, also as administrator. These files are
+/// the user's, so any program can put a link in their place that leads somewhere else. A portable
+/// RamZero in Program Files needs its rights there.
+pub(crate) fn write_as_user<T, E: From<std::io::Error>>(
+    path: &Path,
+    write: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    if is_in_program_files(path) {
+        write()
+    } else {
+        as_normal_user(write)
+    }
+}
+
 /// Try a file operation again for a moment while another program locks the file.
 pub(crate) fn while_locked<T>(mut operation: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     const ACCESS_DENIED: i32 = 5;
@@ -387,7 +403,7 @@ impl AppConfig {
             if *list.of(&mut Self::from_toml(&text)?) != names {
                 return Err(MemError::Parse("change this list in an editor".into()));
             }
-            write_config(path, &encode_text(text, mark))?;
+            write_as_user(path, || write_config(path, &encode_text(text, mark)))?;
         }
         Ok(names)
     }
