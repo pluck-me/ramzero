@@ -1,7 +1,7 @@
 use crate::error::{MemError, Result};
 use crate::winapi::nt::{
-    nt_query_system_information, nt_success, UnicodeString, STATUS_INFO_LENGTH_MISMATCH,
-    SYSTEM_PROCESS_INFORMATION,
+    next_entry, nt_query_system_information, nt_success, unicode_in_buffer, UnicodeString,
+    STATUS_INFO_LENGTH_MISMATCH, SYSTEM_PROCESS_INFORMATION,
 };
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -18,6 +18,7 @@ const SCAN_BUFFER_PADDING: usize = 16 * 1024;
 const MAX_SCAN_BUFFER: usize = 64 * 1024 * 1024;
 const INITIAL_PROCESS_CAPACITY: usize = 256;
 const MIN_RECLAIM_POTENTIAL_BYTES: u64 = 64 * 1024;
+const PROCESS_ENTRY_SIZE: usize = size_of::<SystemProcessInformation>();
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -217,20 +218,15 @@ impl ProcessScanner {
         let fg_pid = get_foreground_pid().unwrap_or(0);
 
         let mut result = Vec::with_capacity(self.last_count.max(INITIAL_PROCESS_CAPACITY));
-        let mut offset: usize = 0;
+        let mut cursor = (valid_len >= PROCESS_ENTRY_SIZE).then_some(0usize);
 
-        while offset.saturating_add(size_of::<SystemProcessInformation>()) <= valid_len {
+        while let Some(offset) = cursor {
+            // SAFETY: `offset + PROCESS_ENTRY_SIZE <= valid_len` (checked above / by `next_entry`).
             let spi = unsafe {
                 std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const SystemProcessInformation)
             };
-
-            let entry_end = if spi.next_entry_offset != 0 {
-                offset
-                    .saturating_add(spi.next_entry_offset as usize)
-                    .min(valid_len)
-            } else {
-                valid_len
-            };
+            cursor = next_entry(offset, spi.next_entry_offset, PROCESS_ENTRY_SIZE, valid_len);
+            let entry_end = cursor.unwrap_or(valid_len);
 
             let pid = spi.unique_process_id as u32;
             if pid > 0 {
@@ -238,7 +234,7 @@ impl ProcessScanner {
 
                 let is_suspended = detect_suspended(
                     buf,
-                    offset + size_of::<SystemProcessInformation>(),
+                    offset + PROCESS_ENTRY_SIZE,
                     entry_end,
                     spi.number_of_threads,
                 );
@@ -262,15 +258,6 @@ impl ProcessScanner {
                     is_suspended,
                 });
             }
-
-            if spi.next_entry_offset == 0 {
-                break;
-            }
-            let next = offset.saturating_add(spi.next_entry_offset as usize);
-            if next <= offset {
-                break;
-            }
-            offset = next;
         }
 
         self.last_count = result.len();
@@ -287,9 +274,10 @@ impl ProcessScanner {
         }
         let valid_len = self.query_raw()?;
         let buf = &self.buf[..valid_len];
-        let mut offset: usize = 0;
+        let mut cursor = (valid_len >= PROCESS_ENTRY_SIZE).then_some(0usize);
 
-        while offset.saturating_add(size_of::<SystemProcessInformation>()) <= valid_len {
+        while let Some(offset) = cursor {
+            // SAFETY: `offset + PROCESS_ENTRY_SIZE <= valid_len` (checked above / by `next_entry`).
             let entry_ptr = unsafe { buf.as_ptr().add(offset) as *const SystemProcessInformation };
             let next_entry_offset =
                 unsafe { std::ptr::addr_of!((*entry_ptr).next_entry_offset).read_unaligned() };
@@ -303,40 +291,12 @@ impl ProcessScanner {
                         as u64;
                 out.push((pid, ws));
             }
-
-            if next_entry_offset == 0 {
-                break;
-            }
-            let next = offset.saturating_add(next_entry_offset as usize);
-            if next <= offset {
-                break;
-            }
-            offset = next;
+            cursor = next_entry(offset, next_entry_offset, PROCESS_ENTRY_SIZE, valid_len);
         }
 
         self.last_count = out.len();
         out.sort_unstable_by_key(|&(pid, _)| pid);
         Ok(())
-    }
-}
-
-#[inline]
-fn image_name_utf16_slice<'a>(us: &UnicodeString, buf: &'a [u8]) -> Option<&'a [u16]> {
-    if us.buffer.is_null() || us.length < 2 {
-        return None;
-    }
-    let byte_len = (us.length as usize) & !1;
-    let buf_start = buf.as_ptr() as usize;
-    let buf_end = buf_start.saturating_add(buf.len());
-    let ptr_addr = us.buffer as usize;
-    if ptr_addr >= buf_start
-        && ptr_addr.saturating_add(byte_len) <= buf_end
-        && (ptr_addr & 1) == 0
-    {
-        // SAFETY: `us.buffer` points within `buf`, is 2-byte aligned, and `byte_len` is even.
-        Some(unsafe { std::slice::from_raw_parts(us.buffer, byte_len / 2) })
-    } else {
-        None
     }
 }
 
@@ -378,7 +338,7 @@ fn decode_utf16_into(slice: &[u16], out: &mut String) {
 
 #[inline]
 fn extract_image_name(us: &UnicodeString, pid: u32, buf: &[u8]) -> String {
-    if let Some(slice) = image_name_utf16_slice(us, buf) {
+    if let Some(slice) = unicode_in_buffer(us, buf) {
         return decode_utf16_fast(slice);
     }
     if pid == 4 {
@@ -446,8 +406,12 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
 
 #[inline]
 fn matches_target_name(proc_name: &str, proc_stem: &str, target: &str) -> bool {
-    strip_exe_suffix_ascii(target).eq_ignore_ascii_case(proc_stem)
-        || contains_ignore_ascii_case(proc_name, target)
+    let target = target.trim();
+    let target_stem = strip_exe_suffix_ascii(target);
+    // Every name contains "", so a blank (or bare ".exe") filter would select all processes.
+    !target_stem.is_empty()
+        && (target_stem.eq_ignore_ascii_case(proc_stem)
+            || contains_ignore_ascii_case(proc_name, target))
 }
 
 #[inline]
@@ -484,9 +448,10 @@ pub fn find_running_matching_with(scanner: &mut ProcessScanner, names: &[String]
     let buf = &scanner.buf[..valid_len];
     let mut found: Vec<String> = Vec::new();
     let mut name_buf = String::with_capacity(64);
-    let mut offset: usize = 0;
+    let mut cursor = (valid_len >= PROCESS_ENTRY_SIZE).then_some(0usize);
 
-    while offset.saturating_add(size_of::<SystemProcessInformation>()) <= valid_len {
+    while let Some(offset) = cursor {
+        // SAFETY: `offset + PROCESS_ENTRY_SIZE <= valid_len` (checked above / by `next_entry`).
         let entry_ptr = unsafe { buf.as_ptr().add(offset) as *const SystemProcessInformation };
         let next_entry_offset =
             unsafe { std::ptr::addr_of!((*entry_ptr).next_entry_offset).read_unaligned() };
@@ -495,7 +460,7 @@ pub fn find_running_matching_with(scanner: &mut ProcessScanner, names: &[String]
 
         if pid > 0 {
             let us = unsafe { std::ptr::addr_of!((*entry_ptr).image_name).read_unaligned() };
-            let proc_name: &str = if let Some(slice) = image_name_utf16_slice(&us, buf) {
+            let proc_name: &str = if let Some(slice) = unicode_in_buffer(&us, buf) {
                 decode_utf16_into(slice, &mut name_buf);
                 name_buf.as_str()
             } else if pid == 4 {
@@ -505,23 +470,17 @@ pub fn find_running_matching_with(scanner: &mut ProcessScanner, names: &[String]
             };
 
             let p_stem = strip_exe_suffix_ascii(proc_name);
-            if names
-                .iter()
-                .any(|target| strip_exe_suffix_ascii(target).eq_ignore_ascii_case(p_stem))
+            // A blank rule must not match processes whose name is unavailable.
+            if !p_stem.is_empty()
+                && names
+                    .iter()
+                    .any(|target| strip_exe_suffix_ascii(target.trim()).eq_ignore_ascii_case(p_stem))
                 && !found.iter().any(|existing| existing == proc_name)
             {
                 found.push(proc_name.to_string());
             }
         }
-
-        if next_entry_offset == 0 {
-            break;
-        }
-        let next = offset.saturating_add(next_entry_offset as usize);
-        if next <= offset {
-            break;
-        }
-        offset = next;
+        cursor = next_entry(offset, next_entry_offset, PROCESS_ENTRY_SIZE, valid_len);
     }
 
     found
@@ -647,7 +606,7 @@ pub fn trim_processes(opts: &TrimOptions) -> Result<ProcessTrimReport> {
             if opts
                 .exclude_names
                 .iter()
-                .any(|ex| strip_exe_suffix_ascii(ex).eq_ignore_ascii_case(p_stem))
+                .any(|ex| strip_exe_suffix_ascii(ex.trim()).eq_ignore_ascii_case(p_stem))
             {
                 report.skipped_count += 1;
                 report.items.push(ProcessTrimItem {
@@ -683,7 +642,7 @@ pub fn trim_processes(opts: &TrimOptions) -> Result<ProcessTrimReport> {
     }
 
     if !opts.dry_run && !eligible.is_empty() {
-        let passes = opts.passes.max(1);
+        let passes = opts.passes.clamp(1, crate::engine::MAX_PASSES);
         let mut results: Vec<std::result::Result<(), u32>> = vec![Err(0); eligible.len()];
         let mut ws_table: Vec<(u32, u64)> = Vec::new();
         let mut ws_table_fresh = false;
@@ -854,16 +813,17 @@ fn trim_pid_once(pid: u32, hard_trim: bool) -> std::result::Result<(), u32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        contains_ignore_ascii_case, decode_utf16_fast, decode_utf16_into, grow_buf_exact,
-        lookup_ws, matches_target_name, should_retrim_next_pass, strip_exe_suffix_ascii,
-        MIN_RECLAIM_POTENTIAL_BYTES,
+        contains_ignore_ascii_case, decode_utf16_fast, decode_utf16_into, detect_suspended,
+        find_running_matching_with, grow_buf_exact, lookup_ws, matches_target_name,
+        should_retrim_next_pass, strip_exe_suffix_ascii, ProcessScanner, SystemThreadInformation,
+        KTHREAD_STATE_WAITING, KWAIT_REASON_SUSPENDED, MIN_RECLAIM_POTENTIAL_BYTES,
     };
+    use std::mem::size_of;
 
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn nt_process_and_thread_struct_sizes_match_x64_abi() {
-        use super::{SystemProcessInformation, SystemThreadInformation};
-        use std::mem::size_of;
+        use super::SystemProcessInformation;
 
         assert_eq!(size_of::<SystemProcessInformation>(), 256);
         assert_eq!(size_of::<SystemThreadInformation>(), 80);
@@ -901,6 +861,57 @@ mod tests {
         assert!(matches_target_name("MsMpEng.EXE", stem, "MSMPENG.exe"));
         assert!(matches_target_name("MsMpEng.EXE", stem, "mpeng"));
         assert!(!matches_target_name("MsMpEng.EXE", stem, "explorer"));
+        assert!(matches_target_name("MsMpEng.EXE", stem, " msmpeng.exe "));
+    }
+
+    #[test]
+    fn blank_name_filters_match_nothing() {
+        for blank in ["", "  ", ".exe", " .EXE "] {
+            assert!(!matches_target_name("chrome.exe", "chrome", blank), "{blank:?}");
+            assert!(!matches_target_name("", "", blank), "{blank:?}");
+        }
+        let mut scanner = ProcessScanner::new();
+        let blanks = [String::new(), " ".into(), ".exe".into()];
+        assert!(find_running_matching_with(&mut scanner, &blanks).is_empty());
+    }
+
+    #[test]
+    fn suspended_detection_respects_bounds_and_requires_every_thread() {
+        const STRIDE: usize = size_of::<SystemThreadInformation>();
+        let state = std::mem::offset_of!(SystemThreadInformation, thread_state);
+        let reason = std::mem::offset_of!(SystemThreadInformation, wait_reason);
+        let mut buf = vec![0u8; 3 * STRIDE];
+        for t in 0..2 {
+            buf[t * STRIDE + state] = KTHREAD_STATE_WAITING as u8;
+            buf[t * STRIDE + reason] = KWAIT_REASON_SUSPENDED as u8;
+        }
+        let end = buf.len();
+        assert!(detect_suspended(&buf, 0, end, 2));
+        assert!(!detect_suspended(&buf, 0, end, 3), "third thread is running");
+        assert!(!detect_suspended(&buf, 0, end, 0));
+        assert!(!detect_suspended(&buf, 0, 2 * STRIDE - 1, 2), "past entry end");
+        assert!(!detect_suspended(&buf, STRIDE, usize::MAX, 3), "past buffer end");
+        assert!(!detect_suspended(&buf, usize::MAX, end, u32::MAX));
+    }
+
+    #[test]
+    fn live_scans_agree_and_find_this_process() {
+        let mut scanner = ProcessScanner::new();
+        let procs = scanner.scan().unwrap();
+        let me = procs
+            .iter()
+            .find(|p| p.pid == std::process::id())
+            .expect("own process listed");
+        assert!(me.working_set_bytes > 0 && me.thread_count > 0 && !me.is_suspended);
+
+        let names = [me.name.to_uppercase()];
+        let found = find_running_matching_with(&mut scanner, &names);
+        assert_eq!(found, std::slice::from_ref(&me.name));
+
+        let mut table = Vec::new();
+        scanner.scan_working_sets_into(&mut table).unwrap();
+        assert!(lookup_ws(&table, std::process::id()).is_some_and(|ws| ws > 0));
+        assert!(table.windows(2).all(|w| w[0].0 < w[1].0));
     }
 
     #[test]

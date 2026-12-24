@@ -330,10 +330,10 @@ pub fn render(hdc: Handle, view: &View, layout: &Layout, fonts: &Fonts) {
     let center = layout.width / 2;
 
     fill(hdc, Rect::new(0, 0, layout.width, layout.height), theme.bg);
-    unsafe {
+    let old = unsafe {
         SetBkMode(hdc, TRANSPARENT);
-        SelectObject(hdc, fonts.text);
-    }
+        SelectObject(hdc, fonts.text)
+    };
 
     for &header in &layout.headers {
         fill(hdc, header, theme.strip);
@@ -456,6 +456,10 @@ pub fn render(hdc: Handle, view: &View, layout: &Layout, fonts: &Fonts) {
         theme.dim,
         DT_CENTER | DT_END_ELLIPSIS,
     );
+    // The caller deletes the fonts, so none may stay selected.
+    unsafe {
+        SelectObject(hdc, old);
+    }
 }
 
 /// Top-down 32bpp DIB section selected into its own memory DC.
@@ -491,6 +495,7 @@ impl Canvas {
             let mut bits = ptr::null_mut();
             let bitmap = CreateDIBSection(dc, &header, 0, &mut bits, ptr::null_mut(), 0);
             if bitmap.is_null() || bits.is_null() {
+                DeleteObject(bitmap);
                 DeleteDC(dc);
                 return None;
             }
@@ -504,6 +509,14 @@ impl Canvas {
                 height,
             })
         }
+    }
+
+    /// Take the bitmap out of the DC so another GDI call may use it. Drawing is over after this.
+    pub fn deselect(&mut self) -> Handle {
+        unsafe {
+            SelectObject(self.dc, self.old);
+        }
+        self.bitmap
     }
 
     /// Pixels as `0xAARRGGBB`, top row first.
@@ -564,10 +577,15 @@ pub fn paint_buffered(hwnd: Handle, draw: impl FnOnce(Handle)) {
         GetClientRect(hwnd, &mut client);
         let mem = CreateCompatibleDC(hdc);
         let bitmap = CreateCompatibleBitmap(hdc, client.right, client.bottom);
-        let old = SelectObject(mem, bitmap);
-        draw(mem);
-        BitBlt(hdc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old);
+        if mem.is_null() || bitmap.is_null() {
+            // Out of GDI memory: flicker beats a black window.
+            draw(hdc);
+        } else {
+            let old = SelectObject(mem, bitmap);
+            draw(mem);
+            BitBlt(hdc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+        }
         DeleteObject(bitmap);
         DeleteDC(mem);
         EndPaint(hwnd, &ps);
@@ -597,6 +615,40 @@ mod tests {
         let hidpi = Layout::new(&[(3, false); 4], 192);
         assert_eq!(hidpi.width, 672);
         assert_eq!(hidpi.height, open.height * 2);
+    }
+
+    #[test]
+    fn rendering_frames_releases_every_gdi_object() {
+        let view = View {
+            dark: true,
+            groups: vec![Group {
+                title: "Physical memory",
+                level: Level::Danger,
+                collapsed: false,
+                rows: vec![Row {
+                    label: "Usage",
+                    value: "93.0%".to_string(),
+                }],
+            }],
+            button: "Clean memory",
+            shield: true,
+            status: "status".to_string(),
+            hover: Hit::Header(0),
+            pressed: Hit::Button,
+        };
+        let frame = |dpi| {
+            let fonts = Fonts::new(dpi);
+            let layout = Layout::for_view(&view, dpi);
+            let canvas = Canvas::new(layout.width, layout.height).unwrap();
+            render(canvas.dc, &view, &layout, &fonts);
+        };
+        frame(96); // Loads the shared shield icon.
+        let before = gui_object_count();
+        for i in 0..100 {
+            frame([96, 144, 192][i % 3]);
+        }
+        // Tests run in parallel, so other tests may hold a few objects of their own.
+        assert!(gui_object_count() < before + 50);
     }
 
     #[test]

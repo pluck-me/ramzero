@@ -33,9 +33,10 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::ptr;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 use tray::Tray;
 
 const CLASS: &str = "RamZeroGuiWindow";
@@ -44,16 +45,21 @@ const MUTEX: &str = "Local\\RamZeroGui";
 const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 
 const WM_APP_CLEAN_DONE: u32 = WM_APP + 2;
-/// Sent by a second launch: bring the running window forward.
+/// Sent by a second launch: bring the running window forward, unless `wParam` is 1.
 const WM_APP_SHOW: u32 = WM_APP + 3;
-/// Sent by an elevated launch: a non-elevated instance exits and replies 1.
+/// Sent by an elevated launch: a non-elevated instance exits and replies `EXITING`.
 const WM_APP_TAKEOVER: u32 = WM_APP + 4;
+const EXITING: usize = 1;
 
 const TIMER_ID: usize = 1;
 const HOTKEY_ID: i32 = 1;
 const TICK_MS: u32 = 1000;
 /// Health analysis walks every process, so it runs less often than the memory counters.
 const HEALTH_EVERY_TICKS: u32 = 5;
+/// Another program may still be releasing Ctrl+F1 when we start.
+const HOTKEY_TRIES: u32 = 5;
+/// How long a hidden window waits for the taskbar (logon, Explorer restart) before reappearing.
+const TRAY_GRACE_TICKS: u32 = 30;
 
 /// Executable name of the windowed front end, installed beside `ramzero.exe`.
 pub const GUI_EXE: &str = "ramzero-gui.exe";
@@ -172,20 +178,24 @@ struct App {
     prefs: Prefs,
     prefs_path: PathBuf,
     admin: bool,
-    fonts: Fonts,
+    /// Shared so a frame can be drawn without keeping the app state borrowed.
+    fonts: Rc<Fonts>,
     readings: Option<Readings>,
     scanner: ProcessScanner,
     ticks: u32,
     auto: AutoClean,
     cleaning: bool,
-    /// A message box or menu owned by us is open; ignore further clean requests.
+    /// A message box of ours is open; ignore further requests from the user.
     modal: bool,
+    /// The UAC prompt is open, or the elevated copy is starting.
+    elevating: bool,
+    /// Ticks spent hidden without a tray icon, when nothing on screen leads back to the window.
+    unreachable_ticks: u32,
     status: String,
     hover: Hit,
     pressed: Hit,
     tray: Tray,
     hotkey: bool,
-    instance: Handle,
     startup_task: Option<bool>,
     settings: Handle,
 }
@@ -196,8 +206,25 @@ thread_local! {
 }
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
-/// Hand-off slot from the cleaning thread; the window message carries no pointer.
-static OUTCOME: Mutex<Option<std::result::Result<CleanReport, String>>> = Mutex::new(None);
+
+type Outcome = std::result::Result<CleanReport, String>;
+
+/// Hand-off from the cleaning thread; the window message carries no pointer.
+struct Handoff {
+    /// Window to notify, 0 once it is gone. The thread holds the lock while it writes the history
+    /// and posts, so it can neither reach a recycled handle nor be killed halfway through a write.
+    window: usize,
+    outcome: Option<Outcome>,
+}
+
+static HANDOFF: Mutex<Handoff> = Mutex::new(Handoff {
+    window: 0,
+    outcome: None,
+});
+
+fn handoff() -> MutexGuard<'static, Handoff> {
+    HANDOFF.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Run `f` on the app state. Returns `None` before creation or during re-entrant messages.
 fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
@@ -394,7 +421,7 @@ impl App {
             return;
         };
         let mut health = self.readings.take().and_then(|r| r.health);
-        let due = force_health || health.is_none() || self.ticks % HEALTH_EVERY_TICKS == 0;
+        let due = force_health || health.is_none() || self.ticks.is_multiple_of(HEALTH_EVERY_TICKS);
         if self.prefs.show_health && due && (force_health || self.visible()) {
             if let Ok(procs) = self.scanner.scan() {
                 health = Some(health_of(&analyze_with_snapshot(&snap, &procs)));
@@ -404,6 +431,10 @@ impl App {
     }
 
     fn update_tray(&mut self) {
+        // A late TaskbarCreated must not add an icon for a window that is being destroyed.
+        if self.hwnd.is_null() {
+            return;
+        }
         let Some(Readings { snap, .. }) = &self.readings else {
             return;
         };
@@ -427,14 +458,13 @@ impl App {
             tip.push_str("\nStandby: ");
             tip.push_str(&format_bytes(pl.standby_total_bytes));
         }
-        const SM_CXSMICON: i32 = 49;
-        let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
         self.tray
-            .update(self.hwnd, size, percent as u32, color, &tip);
+            .update(self.hwnd, tray_icon_size(), percent as u32, color, &tip);
     }
 
     fn auto_trigger(&mut self) -> Option<CleanWhat> {
-        if self.cleaning || self.modal {
+        // An open message box must not silently pause the timer.
+        if self.cleaning || self.elevating {
             return None;
         }
         let snap = &self.readings.as_ref()?.snap;
@@ -458,6 +488,23 @@ impl App {
         }
     }
 
+    fn set_dpi(&mut self, dpi: u32) {
+        if self.fonts.dpi != dpi {
+            self.fonts = Rc::new(Fonts::new(dpi));
+        }
+    }
+
+    /// Whether the window has been hidden without a tray icon for too long.
+    fn stranded(&mut self) -> bool {
+        let reachable = self.tray.added || unsafe { IsWindowVisible(self.hwnd) } != 0;
+        self.unreachable_ticks = if reachable {
+            0
+        } else {
+            self.unreachable_ticks + 1
+        };
+        self.unreachable_ticks >= TRAY_GRACE_TICKS
+    }
+
     fn save_prefs(&mut self) {
         if let Err(e) = self.prefs.save(&self.prefs_path) {
             self.status = format!("Could not save settings: {e}");
@@ -475,16 +522,24 @@ impl App {
 }
 
 fn on_tick() {
-    let auto = with(|app| {
+    let Some((auto, stranded)) = with(|app| {
         app.ticks = app.ticks.wrapping_add(1);
         app.sample(false);
         app.update_tray();
-        if app.ticks <= 5 {
+        if app.ticks <= HOTKEY_TRIES {
             app.register_hotkey();
+            let promised = app.admin && app.status == idle_status(true);
+            if app.ticks == HOTKEY_TRIES && !app.hotkey && promised {
+                app.status = "Administrator \u{b7} Ctrl+F1 is taken by another program".to_string();
+            }
         }
-        app.auto_trigger()
-    })
-    .flatten();
+        (app.auto_trigger(), app.stranded())
+    }) else {
+        return;
+    };
+    if stranded {
+        show_window();
+    }
     if let Some(what) = auto {
         start_clean(what);
     }
@@ -503,36 +558,42 @@ fn start_clean(what: CleanWhat) {
         app.cleaning = true;
         app.status = "Cleaning memory...".to_string();
         let history = (app.prefs.log_results).then_some(app.cfg.general.max_history_entries);
-        Some((
-            app.hwnd as usize,
-            build_request(&app.prefs, &app.cfg, what),
-            history,
-        ))
+        Some((build_request(&app.prefs, &app.cfg, what), history))
     })
     .flatten();
-    let Some((target, request, history)) = job else {
+    let Some((request, history)) = job else {
         return;
     };
     invalidate();
 
-    std::thread::spawn(move || {
+    let worker = std::thread::Builder::new().spawn(move || {
         let outcome = execute_clean(&request).map_err(|e| e.to_string());
+        let mut handoff = handoff();
+        if handoff.window == 0 {
+            return;
+        }
         if let (Ok(report), Some(max_entries)) = (&outcome, history) {
             let _ = HistoryStore::open(max_entries).append(report);
         }
-        if let Ok(mut slot) = OUTCOME.lock() {
-            *slot = Some(outcome);
-        }
+        handoff.outcome = Some(outcome);
         unsafe {
-            PostMessageW(target as Handle, WM_APP_CLEAN_DONE, 0, 0);
+            PostMessageW(handoff.window as Handle, WM_APP_CLEAN_DONE, 0, 0);
         }
     });
+    // Starting a thread can fail when memory is exhausted, which is when people clean it.
+    if let Err(e) = worker {
+        finish_clean(Err(e.to_string()));
+    }
 }
 
 fn on_clean_done() {
-    let Some(outcome) = OUTCOME.lock().ok().and_then(|mut slot| slot.take()) else {
-        return;
-    };
+    let outcome = handoff().outcome.take();
+    if let Some(outcome) = outcome {
+        finish_clean(outcome);
+    }
+}
+
+fn finish_clean(outcome: Outcome) {
     with(|app| {
         app.cleaning = false;
         app.auto.cleaned(Instant::now());
@@ -568,10 +629,13 @@ fn on_clean_done() {
     self_trim_footprint();
 }
 
-/// Show a modal message box without letting a second clean request slip in behind it.
+/// Show a modal message box without letting a second request slip in behind it. Returns 0 if
+/// another one is already open.
 fn ask(message: &str, kind: u32) -> i32 {
     let owner = hwnd();
-    with(|app| app.modal = true);
+    if with(|app| std::mem::replace(&mut app.modal, true)) == Some(true) {
+        return 0;
+    }
     let answer = message_box(owner, message, kind | MB_SETFOREGROUND);
     with(|app| app.modal = false);
     answer
@@ -582,7 +646,7 @@ fn request_clean(what: CleanWhat, may_confirm: bool) {
     let Some((admin, busy, confirm, areas)) = with(|app| {
         (
             app.admin,
-            app.cleaning || app.modal,
+            app.cleaning || app.modal || app.elevating,
             app.prefs.confirm,
             app.prefs.regions.len(),
         )
@@ -620,32 +684,20 @@ fn request_clean(what: CleanWhat, may_confirm: bool) {
     start_clean(what);
 }
 
-/// Relaunch this executable through UAC and close only if the new instance started.
+/// Relaunch this executable through UAC and close only if the new instance started. Until then
+/// this one keeps its hotkey and mutex; `claim_instance` in the new one waits for them.
 fn elevate() {
     let Some((owner, args)) = with(|app| {
-        if app.admin || app.cleaning {
+        if app.admin || app.elevating {
             return None;
         }
         app.remember_position();
         app.save_prefs();
-        // Release the hotkey and single-instance mutex so the elevated copy can claim them.
-        if app.hotkey {
-            unsafe {
-                UnregisterHotKey(app.hwnd, HOTKEY_ID);
-            }
-            app.hotkey = false;
-        }
-        if !app.instance.is_null() {
-            unsafe {
-                CloseHandle(app.instance);
-            }
-            app.instance = ptr::null_mut();
-        }
         let options = GuiOptions {
             config: app.options.config.clone(),
             ..GuiOptions::default()
         };
-        app.modal = true;
+        app.elevating = true;
         Some((app.hwnd, options.to_args()))
     })
     .flatten() else {
@@ -660,9 +712,7 @@ fn elevate() {
         Ok(()) => quit(),
         Err(e) => {
             with(|app| {
-                app.modal = false;
-                app.instance = create_mutex().0;
-                app.register_hotkey();
+                app.elevating = false;
                 app.status = match e {
                     MemError::InsufficientPrivileges { .. } => "Elevation cancelled".to_string(),
                     other => format!("Elevation failed: {other}"),
@@ -682,30 +732,59 @@ fn quit() {
     }
 }
 
-fn show_window() {
+/// Returns `false` if the app state was busy and nothing happened.
+fn show_window() -> bool {
     let Some(owner) = with(|app| {
         app.sample(true);
         app.hwnd
     }) else {
-        return;
+        return false;
     };
     unsafe {
+        // The monitor it was hidden on may be gone by now.
+        let mut rect = Rect::default();
+        if IsIconic(owner) == 0 && GetWindowRect(owner, &mut rect) != 0 {
+            let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+            let (x, y) = initial_position(Some((rect.left, rect.top)), w, h);
+            if (x, y) != (rect.left, rect.top) {
+                move_window(owner, x, y);
+            }
+        }
         ShowWindow(owner, SW_SHOW);
         ShowWindow(owner, SW_RESTORE);
         SetForegroundWindow(owner);
     }
     invalidate();
+    true
+}
+
+fn move_window(window: Handle, x: i32, y: i32) {
+    unsafe {
+        SetWindowPos(
+            window,
+            ptr::null_mut(),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
 }
 
 fn hide_window() {
-    let Some(owner) = with(|app| {
+    let Some((owner, settings)) = with(|app| {
         app.remember_position();
         app.save_prefs();
-        app.hwnd
+        (app.hwnd, app.settings)
     }) else {
         return;
     };
     unsafe {
+        // An owned window stays on screen when its owner is merely hidden.
+        if !settings.is_null() {
+            DestroyWindow(settings);
+        }
         ShowWindow(owner, SW_HIDE);
     }
     self_trim_footprint();
@@ -809,9 +888,9 @@ fn startup_task_installed() -> bool {
     if let Some(known) = with(|app| app.startup_task).flatten() {
         return known;
     }
-    let installed = gui_task_installed().unwrap_or(false);
-    with(|app| app.startup_task = Some(installed));
-    installed
+    let queried = gui_task_installed().ok();
+    with(|app| app.startup_task = queried);
+    queried.unwrap_or(false)
 }
 
 fn toggle_startup_task() {
@@ -843,6 +922,8 @@ fn toggle_startup_task() {
             invalidate();
         }
         Err(e) => {
+            // The task may have been changed elsewhere, so look again next time.
+            with(|app| app.startup_task = None);
             ask(&format!("Startup task: {e}"), MB_OK | MB_ICONERROR);
         }
     }
@@ -926,7 +1007,6 @@ fn command(id: u32) {
                 change(|p| p.above = menu::ABOVE_VALUES[i]);
             } else if let Some(i) = index(menu::EVERY, menu::EVERY_VALUES.len()) {
                 change(|p| p.every = menu::EVERY_VALUES[i]);
-                with(|app| app.auto.reset_interval(Instant::now()));
             } else if let Some(i) = index(menu::ONCE_PRESET, menu::PRESETS.len()) {
                 request_clean(CleanWhat::Preset(menu::PRESETS[i].0), true);
             } else if let Some(i) = index(menu::ONCE_AREA, menu::AREAS.len()) {
@@ -960,17 +1040,13 @@ fn popup(menu_handle: Handle, x: i32, y: i32, flags: u32) {
     }
 }
 
-fn show_tray_menu() {
+fn show_tray_menu(x: i32, y: i32) {
     let Some((admin, prefs)) = with(|app| (app.admin, app.prefs.clone())) else {
         return;
     };
     let handle = menu::tray_menu(admin);
     menu::sync(handle, &prefs, false); // The startup task item is menu-bar only.
-    let mut cursor = Point::default();
-    unsafe {
-        GetCursorPos(&mut cursor);
-    }
-    popup(handle, cursor.x, cursor.y, TPM_BOTTOMALIGN);
+    popup(handle, x, y, TPM_BOTTOMALIGN);
 }
 
 fn show_dropdown() {
@@ -1044,18 +1120,18 @@ fn on_left_down(owner: Handle, l: isize) {
 
 fn on_left_up(l: isize) {
     let (x, y) = mouse_point(l);
+    let clicked = with(|app| {
+        let pressed = std::mem::replace(&mut app.pressed, Hit::None);
+        (pressed == app.layout().hit(x, y)).then_some(pressed)
+    });
+    // Only now: this sends WM_CAPTURECHANGED, which clears `pressed`.
     unsafe {
         ReleaseCapture();
     }
-    let Some(clicked) = with(|app| {
-        let pressed = std::mem::replace(&mut app.pressed, Hit::None);
-        (pressed == app.layout().hit(x, y)).then_some(pressed)
-    })
-    .flatten() else {
-        invalidate();
+    invalidate();
+    let Some(clicked) = clicked.flatten() else {
         return;
     };
-    invalidate();
     match clicked {
         Hit::Button => request_clean(CleanWhat::Selected, true),
         Hit::Header(i) => {
@@ -1164,16 +1240,15 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
     }
     match msg {
         WM_PAINT => {
-            let view = with(|app| {
+            let frame = with(|app| {
                 let view = app.view();
                 let layout = Layout::for_view(&view, app.fonts.dpi);
-                (view, layout, Fonts::new(app.fonts.dpi))
+                (view, layout, app.fonts.clone())
             });
-            paint_buffered(owner, |hdc| {
-                if let Some((view, layout, fonts)) = &view {
-                    render(hdc, view, layout, fonts);
-                }
-            });
+            let Some((view, layout, fonts)) = frame else {
+                return DefWindowProcW(owner, msg, w, l);
+            };
+            paint_buffered(owner, |hdc| render(hdc, &view, &layout, &fonts));
             0
         }
         WM_ERASEBKGND => 1,
@@ -1186,16 +1261,19 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
             0
         }
         WM_APP_SHOW => {
-            show_window();
+            if w == 0 && !show_window() {
+                // Sent while the app state was in use; try again from the message loop.
+                PostMessageW(owner, WM_APP_SHOW, 0, 0);
+            }
             0
         }
         WM_APP_TAKEOVER => {
-            if with(|app| !app.admin) == Some(true) {
-                PostMessageW(owner, WM_COMMAND, menu::EXIT as usize, 0);
-                1
-            } else {
-                show_window();
+            if is_elevated() {
+                PostMessageW(owner, WM_APP_SHOW, w, 0);
                 0
+            } else {
+                PostMessageW(owner, WM_COMMAND, menu::EXIT as usize, 0);
+                EXITING as isize
             }
         }
         WM_COMMAND => {
@@ -1225,11 +1303,30 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
             0
         }
         tray::CALLBACK => {
-            match (l as u32) & 0xFFFF {
-                NIN_SELECT | NIN_KEYSELECT => toggle_window(),
+            let event = (l as u32) & 0xFFFF;
+            if !matches!(
+                event,
+                NIN_SELECT | NIN_KEYSELECT | WM_MBUTTONUP | WM_CONTEXTMENU
+            ) {
+                return 0;
+            }
+            if with(|app| app.modal) == Some(true) {
+                // Answer the open message box first.
+                SetForegroundWindow(GetLastActivePopup(owner));
+                return 0;
+            }
+            match event {
+                NIN_SELECT => toggle_window(),
+                // Explorer sends this twice for Enter, so toggling would undo itself.
+                NIN_KEYSELECT => {
+                    show_window();
+                }
                 WM_MBUTTONUP => request_clean(CleanWhat::Selected, true),
-                WM_CONTEXTMENU => show_tray_menu(),
-                _ => {}
+                _ => {
+                    // The icon position when opened from the keyboard.
+                    let (x, y) = mouse_point(w as isize);
+                    show_tray_menu(x, y);
+                }
             }
             0
         }
@@ -1250,7 +1347,15 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
             on_left_up(l);
             0
         }
+        WM_CAPTURECHANGED => {
+            // A message box took over mid-click; do not leave the button drawn as pressed.
+            with(|app| app.pressed = Hit::None);
+            invalidate();
+            0
+        }
         WM_KEYDOWN => {
+            // A held key must not answer the confirmation it just opened.
+            let repeated = l & (1 << 30) != 0;
             match w {
                 VK_F1 => about(),
                 VK_F2 => open_settings(),
@@ -1259,7 +1364,7 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
                         hide_window();
                     }
                 }
-                VK_RETURN | VK_SPACE => request_clean(CleanWhat::Selected, true),
+                VK_RETURN | VK_SPACE if !repeated => request_clean(CleanWhat::Selected, true),
                 _ => {}
             }
             0
@@ -1286,18 +1391,17 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
             });
             1
         }
+        WM_ENDSESSION => {
+            // The process can be ended as soon as this returns, so clean up now.
+            if w != 0 {
+                DestroyWindow(owner);
+            }
+            0
+        }
         WM_DPICHANGED => {
             let suggested = *(l as *const Rect);
-            with(|app| app.fonts = Fonts::new((w & 0xFFFF) as u32));
-            SetWindowPos(
-                owner,
-                ptr::null_mut(),
-                suggested.left,
-                suggested.top,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            with(|app| app.set_dpi((w & 0xFFFF) as u32));
+            move_window(owner, suggested.left, suggested.top);
             resize_window();
             0
         }
@@ -1311,6 +1415,9 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
             result
         }
         WM_DESTROY => {
+            KillTimer(owner, TIMER_ID);
+            // Waits for a history write in progress; a clean that ends later is dropped.
+            handoff().window = 0;
             with(|app| {
                 app.remember_position();
                 app.save_prefs();
@@ -1319,6 +1426,7 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
                     UnregisterHotKey(app.hwnd, HOTKEY_ID);
                     app.hotkey = false;
                 }
+                app.hwnd = ptr::null_mut();
             });
             PostQuitMessage(0);
             0
@@ -1338,45 +1446,42 @@ fn create_mutex() -> (Handle, bool) {
     }
 }
 
-/// Claim the single-instance mutex, or surface the running window and return `None`.
-fn claim_instance(admin: bool) -> Option<Handle> {
-    let (handle, exists) = create_mutex();
-    if !exists {
-        return Some(handle);
-    }
-    if !handle.is_null() {
-        unsafe {
-            CloseHandle(handle);
-        }
-    }
+/// Claim the single-instance mutex, or surface the running window and return `None`. `quiet`
+/// leaves the running window alone (`--minimized`).
+fn claim_instance(admin: bool, quiet: bool) -> Option<Handle> {
     const SMTO_ABORTIFHUNG: u32 = 2;
+    const ASFW_ANY: u32 = u32::MAX;
     let class = to_wide(CLASS);
-    let mut reply = 0usize;
-    unsafe {
-        let other = FindWindowW(class.as_ptr(), ptr::null());
-        if other.is_null() {
-            return None;
-        }
-        let message = if admin { WM_APP_TAKEOVER } else { WM_APP_SHOW };
-        SendMessageTimeoutW(other, message, 0, 0, SMTO_ABORTIFHUNG, 2000, &mut reply);
-    }
-    if !admin || reply != 1 {
-        return None;
-    }
-    // The non-elevated instance is exiting; wait for its mutex to disappear.
-    for _ in 0..30 {
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    let message = if admin { WM_APP_TAKEOVER } else { WM_APP_SHOW };
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
         let (handle, exists) = create_mutex();
         if !exists {
             return Some(handle);
         }
-        if !handle.is_null() {
-            unsafe {
+        let mut reply = 0usize;
+        unsafe {
+            if !handle.is_null() {
                 CloseHandle(handle);
             }
+            // No window, or one that does not answer: the other instance is starting, exiting or
+            // still waiting for the UAC launch that created this process. Try again.
+            let other = FindWindowW(class.as_ptr(), ptr::null());
+            if !other.is_null() {
+                AllowSetForegroundWindow(ASFW_ANY);
+                let w = usize::from(quiet);
+                let answered =
+                    SendMessageTimeoutW(other, message, w, 0, SMTO_ABORTIFHUNG, 2000, &mut reply);
+                if answered != 0 && reply != EXITING {
+                    return None;
+                }
+            }
         }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
-    None
 }
 
 /// Saved position if it is still on a monitor, else the centre of the primary work area.
@@ -1412,12 +1517,12 @@ fn create_window(instance: Handle, admin: bool, dark: bool) -> Result<Handle> {
         cls_extra: 0,
         wnd_extra: 0,
         instance,
-        icon: tray::app_icon(32),
+        icon: tray::app_icon(unsafe { GetSystemMetrics(SM_CXICON) }.max(32)),
         cursor,
         background: ptr::null_mut(),
         menu_name: ptr::null(),
         class_name: class_name.as_ptr(),
-        icon_sm: tray::app_icon(16),
+        icon_sm: tray::app_icon(unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16)),
     };
     let window = unsafe {
         RegisterClassExW(&class);
@@ -1457,7 +1562,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
     }
     enable_dpi_awareness();
     let admin = is_elevated();
-    let Some(instance_mutex) = claim_instance(admin) else {
+    let Some(instance_mutex) = claim_instance(admin, options.minimized) else {
         return Ok(());
     };
 
@@ -1478,23 +1583,25 @@ pub fn run(options: GuiOptions) -> Result<()> {
         prefs,
         prefs_path,
         admin,
-        fonts: Fonts::new(window_dpi(window)),
+        fonts: Rc::new(Fonts::new(window_dpi(window))),
         readings: None,
         scanner: ProcessScanner::new(),
         ticks: 0,
         auto: AutoClean::new(Instant::now()),
         cleaning: false,
         modal: false,
+        elevating: false,
+        unreachable_ticks: 0,
         status: idle_status(admin).to_string(),
         hover: Hit::None,
         pressed: Hit::None,
         tray: Tray::default(),
         hotkey: false,
-        instance: instance_mutex,
         startup_task: None,
         settings: ptr::null_mut(),
     };
     APP.with(|cell| *cell.borrow_mut() = Some(app));
+    handoff().window = window as usize;
 
     let name = to_wide("TaskbarCreated");
     let taskbar = unsafe { RegisterWindowMessageW(name.as_ptr()) };
@@ -1513,17 +1620,8 @@ pub fn run(options: GuiOptions) -> Result<()> {
         GetWindowRect(window, &mut rect);
     }
     let (x, y) = initial_position(saved_position, rect.right - rect.left, rect.bottom - rect.top);
-    unsafe {
-        SetWindowPos(
-            window,
-            ptr::null_mut(),
-            x,
-            y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
+    move_window(window, x, y);
+    with(|app| app.set_dpi(window_dpi(window)));
     resize_window();
     apply_on_top();
 
@@ -1534,8 +1632,8 @@ pub fn run(options: GuiOptions) -> Result<()> {
     });
     unsafe {
         SetTimer(window, TIMER_ID, TICK_MS, ptr::null());
-        // Without a tray icon a hidden window could never be reached again.
-        if !minimized || with(|app| app.tray.added) != Some(true) {
+        // At logon the taskbar may not exist yet; `App::stranded` covers it never appearing.
+        if !minimized {
             ShowWindow(window, SW_SHOW);
             UpdateWindow(window);
             SetForegroundWindow(window);
@@ -1560,6 +1658,10 @@ pub fn run(options: GuiOptions) -> Result<()> {
         }
     }
     APP.with(|cell| cell.borrow_mut().take());
+    // Last: a waiting elevated copy starts, and reads the saved settings, once this is released.
+    unsafe {
+        CloseHandle(instance_mutex);
+    }
     Ok(())
 }
 
@@ -1608,6 +1710,24 @@ mod tests {
         assert_eq!(opts.to_args(), args(&["--minimized"]));
         assert!(GuiOptions::parse(&args(&["--config"])).is_err());
         assert!(GuiOptions::parse(&args(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn view_matches_layout_and_state_before_the_first_reading() {
+        let mut prefs = Prefs::defaults(&AppConfig::default());
+        prefs.collapsed = [true; 4];
+        for (show_health, groups) in [(true, 4), (false, 3)] {
+            prefs.show_health = show_health;
+            let view = build_view(None, &prefs, false, true, "busy");
+            assert_eq!(view.groups.len(), groups);
+            // Every header index is used to index `prefs.collapsed`.
+            assert!(view.groups.len() <= prefs.collapsed.len());
+            assert!(view.groups.iter().all(|g| g.collapsed && g.level == Level::Normal));
+            assert!(view.shield);
+            assert_eq!((view.button, view.status.as_str()), ("Cleaning...", "busy"));
+            assert_eq!(Layout::for_view(&view, 96).headers.len(), groups);
+        }
+        assert!(!build_view(None, &prefs, true, false, "").shield);
     }
 
     #[test]

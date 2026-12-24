@@ -1,12 +1,12 @@
 //! Zero-dependency JSONL cleanup history store (`%APPDATA%\ramzero\history.jsonl`).
 
-use crate::config::AppConfig;
+use crate::config::{write_atomic, AppConfig};
 use crate::engine::CleanReport;
 use crate::error::Result;
 use crate::json;
 use std::fmt::Write as FmtWrite;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 /// One recorded cleanup event stored in JSONL history.
@@ -134,6 +134,17 @@ pub struct HistoryStats {
     pub last_run: Option<String>,
 }
 
+/// Whether a previous append was cut short, leaving the file without a final newline.
+fn has_torn_tail(file: &mut fs::File) -> std::io::Result<bool> {
+    if file.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    let mut last = [0u8; 1];
+    file.seek(SeekFrom::End(-1))?;
+    file.read_exact(&mut last)?;
+    Ok(last[0] != b'\n')
+}
+
 pub struct HistoryStore {
     path: PathBuf,
     max_entries: usize,
@@ -166,109 +177,73 @@ impl HistoryStore {
 
         let cap = 217 + entry.timestamp.len() + entry.source.len() + entry.preset.len();
         let mut buf = String::with_capacity(cap);
-        entry.write_json_line(&mut buf);
-        buf.push('\n');
 
         let mut file = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(&self.path)?;
+        // Start on a fresh line so a torn record cannot swallow this one.
+        if has_torn_tail(&mut file)? {
+            buf.push('\n');
+        }
+        entry.write_json_line(&mut buf);
+        buf.push('\n');
         file.write_all(buf.as_bytes())?;
         drop(file);
 
-        self.trim_if_needed()?;
+        // The entry is already on disk; a failed trim leaves the log intact and is retried next time.
+        let _ = self.trim_if_needed();
+        Ok(())
+    }
+
+    /// Call `f` with each non-empty trimmed line. Invalid UTF-8 is replaced rather than
+    /// failing the read, so one damaged line cannot hide the rest of the log.
+    fn for_each_line(&self, mut f: impl FnMut(&str)) -> Result<()> {
+        let file = match fs::File::open(&self.path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut reader = BufReader::new(file);
+        let mut raw = Vec::with_capacity(256);
+        while reader.read_until(b'\n', &mut raw)? != 0 {
+            let line = String::from_utf8_lossy(&raw);
+            let line = line.trim();
+            if !line.is_empty() {
+                f(line);
+            }
+            raw.clear();
+        }
         Ok(())
     }
 
     pub fn read_all(&self) -> Result<Vec<HistoryEntry>> {
-        let file = match fs::File::open(&self.path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-        };
-        let est_entries = file
-            .metadata()
-            .map(|m| (m.len() / 220) as usize)
-            .unwrap_or(0);
-        let mut reader = BufReader::new(file);
-        let mut entries = Vec::with_capacity(est_entries);
-        let mut line = String::with_capacity(256);
-        loop {
-            line.clear();
-            if reader.read_line(&mut line)? == 0 {
-                break;
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(entry) = HistoryEntry::from_json_line(trimmed) {
-                entries.push(entry);
-            }
-        }
+        let mut entries = Vec::new();
+        self.for_each_line(|line| entries.extend(HistoryEntry::from_json_line(line)))?;
         Ok(entries)
     }
 
     pub fn stats(&self) -> Result<HistoryStats> {
-        let file = match fs::File::open(&self.path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Ok(HistoryStats {
-                    total_runs: 0,
-                    total_reclaimed_bytes: 0,
-                    avg_reclaimed_bytes: 0,
-                    max_reclaimed_bytes: 0,
-                    avg_duration_ms: 0,
-                    last_run: None,
-                });
-            }
-            Err(e) => return Err(e.into()),
-        };
-
-        let mut reader = BufReader::new(file);
-        let mut line = String::with_capacity(256);
         let mut last_run = String::new();
         let mut total_runs = 0usize;
         let mut total_reclaimed_bytes = 0u64;
         let mut max_reclaimed_bytes = 0u64;
         let mut total_duration_ms = 0u64;
 
-        loop {
-            line.clear();
-            if reader.read_line(&mut line)? == 0 {
-                break;
+        self.for_each_line(|line| {
+            if !is_valid_json_line(line) {
+                return;
             }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let (Some(reclaimed), Some(duration)) = (
-                json::extract_u64(trimmed, "reclaimed_bytes"),
-                json::extract_u64(trimmed, "duration_ms"),
-            ) else {
-                continue;
-            };
-            if !(json::has_str_key(trimmed, "timestamp")
-                && json::has_str_key(trimmed, "source")
-                && json::has_str_key(trimmed, "preset")
-                && json::extract_u64(trimmed, "before_used_bytes").is_some()
-                && json::extract_u64(trimmed, "after_used_bytes").is_some()
-                && json::extract_f64(trimmed, "before_percent").is_some()
-                && json::extract_f64(trimmed, "after_percent").is_some()
-                && json::extract_u64(trimmed, "regions_succeeded").is_some()
-                && json::extract_u64(trimmed, "regions_failed").is_some())
-            {
-                continue;
-            }
+            let reclaimed = json::extract_u64(line, "reclaimed_bytes").unwrap_or(0);
+            let duration = json::extract_u64(line, "duration_ms").unwrap_or(0);
             total_runs += 1;
             total_reclaimed_bytes = total_reclaimed_bytes.saturating_add(reclaimed);
-            if reclaimed > max_reclaimed_bytes {
-                max_reclaimed_bytes = reclaimed;
-            }
+            max_reclaimed_bytes = max_reclaimed_bytes.max(reclaimed);
             total_duration_ms = total_duration_ms.saturating_add(duration);
             last_run.clear();
-            let _ = json::extract_str_into(trimmed, "timestamp", &mut last_run);
-        }
+            let _ = json::extract_str_into(line, "timestamp", &mut last_run);
+        })?;
 
         if total_runs == 0 {
             return Ok(HistoryStats {
@@ -303,11 +278,12 @@ impl HistoryStore {
         if self.max_entries == 0 {
             return Ok(());
         }
-        let raw = match fs::read_to_string(&self.path) {
-            Ok(s) => s,
+        let bytes = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.into()),
         };
+        let raw = String::from_utf8_lossy(&bytes);
 
         // Fast path: if total non-empty lines are already within limit, no parsing or rewrite needed.
         let non_empty_count = raw.lines().filter(|l| !l.trim().is_empty()).count();
@@ -327,13 +303,12 @@ impl HistoryStore {
         }
 
         let keep = &valid_lines[valid_lines.len() - self.max_entries..];
-        let file = fs::File::create(&self.path)?;
-        let mut writer = BufWriter::new(file);
+        let mut out = String::with_capacity(keep.iter().map(|l| l.len() + 1).sum());
         for line in keep {
-            writer.write_all(line.as_bytes())?;
-            writer.write_all(b"\n")?;
+            out.push_str(line);
+            out.push('\n');
         }
-        writer.flush()?;
+        write_atomic(&self.path, out.as_bytes())?;
         Ok(())
     }
 }
@@ -402,5 +377,82 @@ mod tests {
 
         store.clear().expect("clear should succeed");
         assert!(!path.exists());
+    }
+
+    fn sample(n: u64) -> HistoryEntry {
+        HistoryEntry {
+            timestamp: format!("t{n}"),
+            source: "cli".to_string(),
+            preset: "default".to_string(),
+            reclaimed_bytes: n,
+            before_used_bytes: 10,
+            after_used_bytes: 5,
+            before_percent: 50.0,
+            after_percent: 25.0,
+            duration_ms: 1,
+            regions_succeeded: 1,
+            regions_failed: 0,
+        }
+    }
+
+    fn temp_store(tag: &str, max: usize) -> HistoryStore {
+        let name = format!("ramzero_hist_{tag}_{}.jsonl", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = fs::remove_file(&path);
+        HistoryStore::open_at(path, max)
+    }
+
+    #[test]
+    fn torn_last_line_does_not_swallow_the_next_entry() {
+        let store = temp_store("torn", 10);
+        store.append_entry(&sample(1)).unwrap();
+        let torn = sample(2).to_json_line();
+        let mut raw = fs::read(store.path()).unwrap();
+        raw.extend_from_slice(&torn.as_bytes()[..60]);
+        fs::write(store.path(), raw).unwrap();
+
+        store.append_entry(&sample(3)).unwrap();
+        assert_eq!(store.read_all().unwrap(), [sample(1), sample(3)]);
+        store.clear().unwrap();
+    }
+
+    #[test]
+    fn invalid_utf8_line_does_not_hide_or_block_the_log() {
+        let store = temp_store("utf8", 2);
+        store.append_entry(&sample(1)).unwrap();
+        let mut raw = fs::read(store.path()).unwrap();
+        raw.extend_from_slice(b"\xff\xfe garbage\n");
+        fs::write(store.path(), raw).unwrap();
+        assert_eq!(store.read_all().unwrap(), [sample(1)]);
+        assert_eq!(store.stats().unwrap().total_runs, 1);
+
+        // Appending keeps working and trimming still enforces the limit.
+        store.append_entry(&sample(2)).unwrap();
+        store.append_entry(&sample(3)).unwrap();
+        assert_eq!(store.read_all().unwrap(), [sample(2), sample(3)]);
+        assert_eq!(fs::read_to_string(store.path()).unwrap().lines().count(), 2);
+        store.clear().unwrap();
+    }
+
+    #[test]
+    fn failed_trim_keeps_the_log_and_the_new_entry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ_WRITE: u32 = 0x3;
+
+        let store = temp_store("trimfail", 1);
+        store.append_entry(&sample(1)).unwrap();
+        // Denying FILE_SHARE_DELETE makes the final rename fail.
+        let blocker = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .open(store.path())
+            .unwrap();
+        store.append_entry(&sample(2)).unwrap();
+        assert_eq!(store.read_all().unwrap(), [sample(1), sample(2)]);
+
+        drop(blocker);
+        store.append_entry(&sample(3)).unwrap();
+        assert_eq!(store.read_all().unwrap(), [sample(3)]);
+        store.clear().unwrap();
     }
 }

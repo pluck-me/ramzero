@@ -18,6 +18,10 @@ use crate::winapi::volumes::flush_all_volume_caches;
 use std::fmt::{self, Write as _};
 use std::time::{Duration, Instant};
 
+/// Upper bound on reclamation passes, matching the CLI's `--passes` range. Config values are
+/// unchecked, so the engine enforces it too.
+pub(crate) const MAX_PASSES: u32 = 10;
+
 /// Individual memory regions supported by RamZero, ordered in optimal kernel execution order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MemoryRegion {
@@ -395,6 +399,50 @@ impl SnapCursor {
     }
 }
 
+/// `before - after` as a signed value, clamped instead of wrapping.
+#[inline]
+fn signed_delta(before: u64, after: u64) -> i64 {
+    let magnitude = i64::try_from(before.abs_diff(after)).unwrap_or(i64::MAX);
+    if before >= after {
+        magnitude
+    } else {
+        -magnitude
+    }
+}
+
+/// Regions repeated on passes 2..=N. Only regions that pass 1 was asked to touch qualify: emptying
+/// every working set here would bypass the foreground and exclusion rules of a request that chose
+/// `SmartWorkingSet` (or no working-set region at all).
+fn drain_regions(
+    requested: &[MemoryRegion],
+    is_elevated: bool,
+    use_fallback: bool,
+    allow_freeze: bool,
+) -> Vec<MemoryRegion> {
+    let has = |r: MemoryRegion| requested.contains(&r);
+    if !is_elevated {
+        return if use_fallback || has(MemoryRegion::SmartWorkingSet) {
+            vec![MemoryRegion::SmartWorkingSet]
+        } else {
+            Vec::new()
+        };
+    }
+    let working_set = if has(MemoryRegion::WorkingSet) {
+        MemoryRegion::WorkingSet
+    } else {
+        MemoryRegion::SmartWorkingSet
+    };
+    [
+        working_set,
+        MemoryRegion::ModifiedList,
+        MemoryRegion::StandbyList,
+        MemoryRegion::CombineMemoryLists,
+    ]
+    .into_iter()
+    .filter(|&r| has(r) && (allow_freeze || !r.is_freeze_risk()))
+    .collect()
+}
+
 /// Execute a multi-stage memory reclamation run with per-step telemetry.
 pub fn execute_clean(req: &CleanRequest) -> Result<CleanReport> {
     const NON_ADMIN_FALLBACKS: [MemoryRegion; 4] = [
@@ -409,7 +457,7 @@ pub fn execute_clean(req: &CleanRequest) -> Result<CleanReport> {
     let before = query_memory_snapshot()?;
     let mut cursor = SnapCursor::from_snapshot(&before);
     let mut warnings = Vec::new();
-    let effective_passes = req.passes.max(1);
+    let effective_passes = req.passes.clamp(1, MAX_PASSES);
 
     let use_fallback = !privileges.is_elevated && req.non_admin_fallback;
     let fallback_count = if use_fallback {
@@ -425,17 +473,19 @@ pub fn execute_clean(req: &CleanRequest) -> Result<CleanReport> {
         0
     };
 
-    let extra_capacity = if effective_passes >= 2 && !req.dry_run {
-        let per_pass = if privileges.is_elevated {
-            if req.allow_freeze_regions { 4 } else { 2 }
-        } else {
-            1
-        };
-        (effective_passes as usize - 1).saturating_mul(per_pass)
+    let drain = if effective_passes >= 2 && !req.dry_run {
+        drain_regions(
+            &req.regions,
+            privileges.is_elevated,
+            use_fallback,
+            req.allow_freeze_regions,
+        )
     } else {
-        0
+        Vec::new()
     };
-    let mut steps = Vec::with_capacity(req.regions.len() + fallback_count + extra_capacity);
+    let mut steps = Vec::with_capacity(
+        req.regions.len() + fallback_count + drain.len() * (effective_passes as usize - 1),
+    );
 
     // Pass 1: run all requested regions without cloning `req.regions`
     for &region in &req.regions {
@@ -452,81 +502,58 @@ pub fn execute_clean(req: &CleanRequest) -> Result<CleanReport> {
     // Pass 2..=N: wait for Modified page writer drain (or yield), then perform targeted drain passes
     // with adaptive early-stop when diminishing returns are reached.
     let mut executed_passes: u32 = if req.dry_run { effective_passes } else { 1 };
-    if effective_passes >= 2 && !req.dry_run {
+    if !drain.is_empty() {
         const EARLY_STOP_PHYS_BYTES: u64 = 16 * 1024 * 1024;
         const EARLY_STOP_STANDBY_BYTES: u64 = 32 * 1024 * 1024;
-        const ELEVATED_DRAIN_REGIONS: &[MemoryRegion] = &[
-            MemoryRegion::WorkingSet,
-            MemoryRegion::ModifiedList,
-            MemoryRegion::StandbyList,
-            MemoryRegion::CombineMemoryLists,
-        ];
-        const USER_DRAIN_REGIONS: &[MemoryRegion] = &[MemoryRegion::SmartWorkingSet];
 
-        let drain_regions = if privileges.is_elevated {
-            ELEVATED_DRAIN_REGIONS
-        } else {
-            USER_DRAIN_REGIONS
-        };
+        let mut prev_pass_start = SnapCursor::from_snapshot(&before);
 
-        if drain_regions
-            .iter()
-            .any(|r| !r.is_freeze_risk() || req.allow_freeze_regions)
-        {
-            let mut prev_pass_start = SnapCursor::from_snapshot(&before);
+        for pass in 2..=effective_passes {
+            let prev_phys_freed = prev_pass_start
+                .used_bytes
+                .saturating_sub(cursor.used_bytes);
+            let prev_standby_freed = match (prev_pass_start.standby_bytes, cursor.standby_bytes) {
+                (Some(b), Some(a)) => b.saturating_sub(a),
+                _ => 0,
+            };
 
-            for pass in 2..=effective_passes {
-                let prev_phys_freed = prev_pass_start
-                    .used_bytes
-                    .saturating_sub(cursor.used_bytes);
-                let prev_standby_freed = match (prev_pass_start.standby_bytes, cursor.standby_bytes)
-                {
-                    (Some(b), Some(a)) => b.saturating_sub(a),
-                    _ => 0,
-                };
-
-                if prev_phys_freed < EARLY_STOP_PHYS_BYTES
-                    && prev_standby_freed < EARLY_STOP_STANDBY_BYTES
-                {
-                    break;
-                }
-
-                prev_pass_start = cursor;
-
-                if privileges.is_elevated {
-                    if req.adaptive_drain_ms > 0 {
-                        let _ = wait_for_modified_drain(req.adaptive_drain_ms.min(600));
-                    } else {
-                        std::thread::sleep(Duration::from_millis(60));
-                    }
-                } else {
-                    std::thread::sleep(Duration::from_millis(40));
-                }
-
-                for &region in drain_regions {
-                    if region.is_freeze_risk() && !req.allow_freeze_regions {
-                        continue;
-                    }
-                    steps.push(execute_region_step(
-                        pass,
-                        region,
-                        req,
-                        &privileges,
-                        &mut cursor,
-                    ));
-                }
-
-                executed_passes = pass;
+            if prev_phys_freed < EARLY_STOP_PHYS_BYTES
+                && prev_standby_freed < EARLY_STOP_STANDBY_BYTES
+            {
+                break;
             }
+
+            prev_pass_start = cursor;
+
+            if privileges.is_elevated {
+                if req.adaptive_drain_ms > 0 {
+                    let _ = wait_for_modified_drain(req.adaptive_drain_ms.min(600));
+                } else {
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+
+            for &region in &drain {
+                steps.push(execute_region_step(
+                    pass,
+                    region,
+                    req,
+                    &privileges,
+                    &mut cursor,
+                ));
+            }
+
+            executed_passes = pass;
         }
     }
-
-    // Trim RamZero's own working set before capturing the post-clean snapshot
-    crate::winapi::self_trim_footprint();
 
     let after = if req.dry_run {
         before.clone()
     } else {
+        // Trim RamZero's own working set before capturing the post-clean snapshot
+        crate::winapi::self_trim_footprint();
         query_memory_snapshot()?
     };
 
@@ -545,7 +572,7 @@ pub fn execute_clean(req: &CleanRequest) -> Result<CleanReport> {
     } else {
         match (&before.page_lists, &after.page_lists) {
             (Some(b), Some(a)) => {
-                Some(b.standby_total_bytes as i64 - a.standby_total_bytes as i64)
+                Some(signed_delta(b.standby_total_bytes, a.standby_total_bytes))
             }
             _ => None,
         }
@@ -665,7 +692,7 @@ fn execute_region_step(
         cursor.update_from(&snap_after);
     }
     let after_used = cursor.used_bytes;
-    let delta = before_used as i64 - after_used as i64;
+    let delta = signed_delta(before_used, after_used);
 
     let (succeeded, detail) = match exec_res {
         Ok(detail) => (true, detail),
@@ -931,5 +958,68 @@ mod tests {
         assert!(!CleanPreset::Default.allows_freeze());
         assert!(CleanPreset::Gaming.allows_freeze());
         assert!(CleanPreset::Full.allows_freeze());
+    }
+
+    #[test]
+    fn signed_delta_clamps_instead_of_wrapping() {
+        assert_eq!(signed_delta(10, 4), 6);
+        assert_eq!(signed_delta(4, 10), -6);
+        assert_eq!(signed_delta(7, 7), 0);
+        assert_eq!(signed_delta(u64::MAX, 0), i64::MAX);
+        assert_eq!(signed_delta(0, u64::MAX), -i64::MAX);
+    }
+
+    #[test]
+    fn extra_passes_only_repeat_requested_regions() {
+        use MemoryRegion::*;
+        let elevated = |regions: &[MemoryRegion], freeze| drain_regions(regions, true, false, freeze);
+
+        // Presets that request everything keep the full drain.
+        let full = [WorkingSet, ModifiedList, StandbyList, CombineMemoryLists];
+        for preset in [CleanPreset::Full, CleanPreset::Max, CleanPreset::Ultra] {
+            assert_eq!(elevated(&preset.regions(), true), full, "{preset}");
+            assert_eq!(elevated(&preset.regions(), false), [WorkingSet, CombineMemoryLists]);
+        }
+        // Presets and custom requests that avoid the global working-set flush never get one.
+        assert_eq!(
+            elevated(&CleanPreset::Gaming.regions(), true),
+            [StandbyList, CombineMemoryLists]
+        );
+        assert_eq!(
+            elevated(&CleanPreset::Safe.regions(), false),
+            [SmartWorkingSet, CombineMemoryLists]
+        );
+        assert_eq!(elevated(&[SmartWorkingSet], true), [SmartWorkingSet]);
+        assert!(elevated(&[DnsCache, StandbyPriority0], true).is_empty());
+
+        assert_eq!(drain_regions(&[DnsCache], false, true, true), [SmartWorkingSet]);
+        assert!(drain_regions(&[DnsCache, WorkingSet], false, false, true).is_empty());
+    }
+
+    #[test]
+    fn dry_run_reports_every_region_as_skipped_and_bounds_passes() {
+        let req = CleanRequest {
+            source: "test".into(),
+            preset_label: "ultra".into(),
+            regions: CleanPreset::Ultra.regions(),
+            dry_run: true,
+            allow_freeze_regions: true,
+            protect_foreground: true,
+            excluded_processes: Vec::new(),
+            trim_min_mb: u64::MAX,
+            hard_trim: true,
+            passes: u32::MAX,
+            non_admin_fallback: true,
+            adaptive_drain_ms: u64::MAX,
+        };
+        let report = execute_clean(&req).unwrap();
+        assert_eq!(report.passes, MAX_PASSES);
+        assert_eq!(report.steps.len(), 12);
+        assert!(report
+            .steps
+            .iter()
+            .all(|s| s.skipped && s.pass == 1 && s.delta_reclaimed_bytes == 0));
+        assert_eq!(report.physical_reclaimed_bytes, 0);
+        assert_eq!(report.standby_reclaimed_bytes, Some(0));
     }
 }

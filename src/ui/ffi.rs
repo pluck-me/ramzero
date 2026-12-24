@@ -14,6 +14,7 @@ pub const WM_DESTROY: u32 = 0x0002;
 pub const WM_PAINT: u32 = 0x000F;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_QUERYENDSESSION: u32 = 0x0011;
+pub const WM_ENDSESSION: u32 = 0x0016;
 pub const WM_ERASEBKGND: u32 = 0x0014;
 pub const WM_NCPAINT: u32 = 0x0085;
 pub const WM_NCACTIVATE: u32 = 0x0086;
@@ -29,6 +30,7 @@ pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
 pub const WM_MBUTTONUP: u32 = 0x0208;
 pub const WM_CONTEXTMENU: u32 = 0x007B;
+pub const WM_CAPTURECHANGED: u32 = 0x0215;
 pub const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_DPICHANGED: u32 = 0x02E0;
 pub const WM_HOTKEY: u32 = 0x0312;
@@ -110,11 +112,20 @@ pub const NOTIFYICON_VERSION_4: u32 = 4;
 
 pub const MOD_CONTROL: u32 = 0x0002;
 pub const MOD_NOREPEAT: u32 = 0x4000;
+pub const VK_TAB: usize = 0x09;
 pub const VK_RETURN: usize = 0x0D;
+pub const VK_SHIFT: i32 = 0x10;
 pub const VK_ESCAPE: usize = 0x1B;
 pub const VK_SPACE: usize = 0x20;
+pub const VK_LEFT: usize = 0x25;
+pub const VK_UP: usize = 0x26;
+pub const VK_RIGHT: usize = 0x27;
+pub const VK_DOWN: usize = 0x28;
 pub const VK_F1: usize = 0x70;
 pub const VK_F2: usize = 0x71;
+
+pub const SM_CXICON: i32 = 11;
+pub const SM_CXSMICON: i32 = 49;
 
 pub const SRCCOPY: u32 = 0x00CC_0020;
 pub const TRANSPARENT: i32 = 1;
@@ -240,6 +251,14 @@ pub struct NotifyIconDataW {
 }
 
 #[repr(C)]
+pub struct MonitorInfo {
+    pub cb_size: u32,
+    pub monitor: Rect,
+    pub work: Rect,
+    pub flags: u32,
+}
+
+#[repr(C)]
 pub struct MenuBarInfo {
     pub cb_size: u32,
     pub bar: Rect,
@@ -326,6 +345,12 @@ extern "system" {
         flags: u32,
     ) -> i32;
     pub fn SetTimer(hwnd: Handle, id: usize, ms: u32, proc_: *const c_void) -> usize;
+    pub fn KillTimer(hwnd: Handle, id: usize) -> i32;
+    pub fn GetKeyState(key: i32) -> i16;
+    pub fn AllowSetForegroundWindow(process_id: u32) -> i32;
+    pub fn GetLastActivePopup(hwnd: Handle) -> Handle;
+    pub fn AdjustWindowRectEx(rect: *mut Rect, style: u32, menu: i32, ex_style: u32) -> i32;
+    pub fn GetMonitorInfoW(monitor: Handle, info: *mut MonitorInfo) -> i32;
     pub fn LoadCursorW(instance: Handle, name: usize) -> Handle;
     pub fn LoadImageW(
         instance: Handle,
@@ -357,7 +382,6 @@ extern "system" {
         rect: *const Rect,
     ) -> i32;
     pub fn SetForegroundWindow(hwnd: Handle) -> i32;
-    pub fn GetCursorPos(point: *mut Point) -> i32;
     pub fn ClientToScreen(hwnd: Handle, point: *mut Point) -> i32;
     pub fn MapWindowPoints(from: Handle, to: Handle, points: *mut Point, count: u32) -> i32;
     pub fn RegisterHotKey(hwnd: Handle, id: i32, modifiers: u32, vk: u32) -> i32;
@@ -461,7 +485,7 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     pub fn GetModuleHandleW(name: *const u16) -> Handle;
-    pub fn LoadLibraryW(name: *const u16) -> Handle;
+    fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
     pub fn GetProcAddress(module: Handle, name: *const u8) -> *const c_void;
     pub fn CreateMutexW(attributes: *const c_void, owner: i32, name: *const u16) -> Handle;
     pub fn CloseHandle(handle: Handle) -> i32;
@@ -483,9 +507,18 @@ pub fn stop_inheriting_std_handles() {
 
 /// Resolve `symbol` (NUL-terminated, or an ordinal cast to a pointer) from a system DLL.
 fn proc_address(dll: &str, symbol: *const u8) -> Option<*const c_void> {
+    // System32 only: an elevated GUI must never pick up a DLL planted beside the executable.
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
     let name = crate::winapi::to_wide(dll);
     // The handle is intentionally never freed: these DLLs stay loaded for the process lifetime.
-    let module = unsafe { LoadLibraryW(name.as_ptr()) };
+    let module = unsafe {
+        let loaded = GetModuleHandleW(name.as_ptr());
+        if loaded.is_null() {
+            LoadLibraryExW(name.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+        } else {
+            loaded
+        }
+    };
     if module.is_null() {
         return None;
     }
@@ -496,7 +529,7 @@ fn proc_address(dll: &str, symbol: *const u8) -> Option<*const c_void> {
 /// Opt into per-monitor-v2 DPI awareness (Windows 10 1703+).
 pub fn enable_dpi_awareness() {
     type Set = unsafe extern "system" fn(isize) -> i32;
-    if let Some(p) = proc_address("user32.dll", b"SetProcessDpiAwarenessContext\0".as_ptr()) {
+    if let Some(p) = proc_address("user32.dll", c"SetProcessDpiAwarenessContext".as_ptr().cast()) {
         unsafe {
             transmute::<*const c_void, Set>(p)(-4);
         }
@@ -505,7 +538,7 @@ pub fn enable_dpi_awareness() {
 
 pub fn system_dpi() -> u32 {
     type Get = unsafe extern "system" fn() -> u32;
-    proc_address("user32.dll", b"GetDpiForSystem\0".as_ptr())
+    proc_address("user32.dll", c"GetDpiForSystem".as_ptr().cast())
         .map(|p| unsafe { transmute::<*const c_void, Get>(p)() })
         .filter(|&d| d > 0)
         .unwrap_or(96)
@@ -513,19 +546,54 @@ pub fn system_dpi() -> u32 {
 
 pub fn window_dpi(hwnd: Handle) -> u32 {
     type Get = unsafe extern "system" fn(Handle) -> u32;
-    proc_address("user32.dll", b"GetDpiForWindow\0".as_ptr())
+    proc_address("user32.dll", c"GetDpiForWindow".as_ptr().cast())
         .map(|p| unsafe { transmute::<*const c_void, Get>(p)(hwnd) })
         .filter(|&d| d > 0)
         .unwrap_or_else(system_dpi)
+}
+
+/// Notification-area icon size on the monitor that hosts the taskbar. `SM_CXSMICON` alone is
+/// frozen at the DPI the user logged on with.
+pub fn tray_icon_size() -> i32 {
+    type Metrics = unsafe extern "system" fn(i32, u32) -> i32;
+    let class = crate::winapi::to_wide("Shell_TrayWnd");
+    let taskbar = unsafe { FindWindowW(class.as_ptr(), ptr::null()) };
+    let per_dpi = proc_address("user32.dll", c"GetSystemMetricsForDpi".as_ptr().cast())
+        .filter(|_| !taskbar.is_null())
+        .map(|p| unsafe {
+            transmute::<*const c_void, Metrics>(p)(SM_CXSMICON, window_dpi(taskbar))
+        });
+    per_dpi
+        .unwrap_or_else(|| unsafe { GetSystemMetrics(SM_CXSMICON) })
+        .max(16)
+}
+
+/// Work area (without the taskbar) of the monitor nearest to `rect`.
+pub fn work_area(rect: &Rect) -> Option<Rect> {
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    let mut info = MonitorInfo {
+        cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+        monitor: Rect::default(),
+        work: Rect::default(),
+        flags: 0,
+    };
+    let found =
+        unsafe { GetMonitorInfoW(MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST), &mut info) };
+    (found != 0).then_some(info.work)
 }
 
 /// Outer window size needed for a client area of `width` x `height`, optionally with a menu bar.
 pub fn outer_size(width: i32, height: i32, style: u32, menu: bool, dpi: u32) -> (i32, i32) {
     type Adjust = unsafe extern "system" fn(*mut Rect, u32, i32, u32, u32) -> i32;
     let mut rect = Rect::new(0, 0, width, height);
-    if let Some(p) = proc_address("user32.dll", b"AdjustWindowRectExForDpi\0".as_ptr()) {
+    if let Some(p) = proc_address("user32.dll", c"AdjustWindowRectExForDpi".as_ptr().cast()) {
         unsafe {
             transmute::<*const c_void, Adjust>(p)(&mut rect, style, i32::from(menu), 0, dpi);
+        }
+    } else {
+        // Before Windows 10 1607 every monitor shares the system DPI.
+        unsafe {
+            AdjustWindowRectEx(&mut rect, style, i32::from(menu), 0);
         }
     }
     (rect.right - rect.left, rect.bottom - rect.top)
@@ -535,15 +603,19 @@ pub fn outer_size(width: i32, height: i32, style: u32, menu: bool, dpi: u32) -> 
 pub fn set_dark_title_bar(hwnd: Handle, dark: bool) {
     type Set = unsafe extern "system" fn(Handle, u32, *const c_void, u32) -> i32;
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
-    if let Some(p) = proc_address("dwmapi.dll", b"DwmSetWindowAttribute\0".as_ptr()) {
+    const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
+    if let Some(p) = proc_address("dwmapi.dll", c"DwmSetWindowAttribute".as_ptr().cast()) {
         let value: i32 = i32::from(dark);
-        unsafe {
-            transmute::<*const c_void, Set>(p)(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                ptr::addr_of!(value).cast(),
-                4,
-            );
+        for attribute in [
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+        ] {
+            let result = unsafe {
+                transmute::<*const c_void, Set>(p)(hwnd, attribute, ptr::addr_of!(value).cast(), 4)
+            };
+            if result >= 0 {
+                break;
+            }
         }
     }
 }
@@ -554,9 +626,16 @@ pub fn set_menu_theme(dark: bool) {
     type Flush = unsafe extern "system" fn();
     const FORCE_DARK: i32 = 2;
     const FORCE_LIGHT: i32 = 3;
+    // Before 1809 these ordinals are absent or unrelated; in 1809 ordinal 135 takes a plain BOOL.
+    let mode = match crate::winapi::nt::get_os_version_cached().build {
+        0..=17762 => return,
+        17763..=18361 => i32::from(dark),
+        _ if dark => FORCE_DARK,
+        _ => FORCE_LIGHT,
+    };
     if let Some(p) = proc_address("uxtheme.dll", 135usize as *const u8) {
         unsafe {
-            transmute::<*const c_void, SetMode>(p)(if dark { FORCE_DARK } else { FORCE_LIGHT });
+            transmute::<*const c_void, SetMode>(p)(mode);
         }
     }
     if let Some(p) = proc_address("uxtheme.dll", 136usize as *const u8) {
@@ -564,6 +643,17 @@ pub fn set_menu_theme(dark: bool) {
             transmute::<*const c_void, Flush>(p)();
         }
     }
+}
+
+/// GDI plus USER objects currently owned by this process.
+#[cfg(test)]
+pub fn gui_object_count() -> u32 {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetGuiResources(process: Handle, kind: u32) -> u32;
+    }
+    const CURRENT_PROCESS: Handle = -1isize as Handle;
+    unsafe { GetGuiResources(CURRENT_PROCESS, 0) + GetGuiResources(CURRENT_PROCESS, 1) }
 }
 
 #[cfg(test)]
@@ -577,6 +667,7 @@ mod tests {
         assert_eq!(size_of::<super::PaintStruct>(), 72);
         assert_eq!(size_of::<super::Msg>(), 48);
         assert_eq!(size_of::<super::MenuBarInfo>(), 48);
+        assert_eq!(size_of::<super::MonitorInfo>(), 40);
         assert_eq!(size_of::<super::BitmapInfoHeader>(), 40);
         assert_eq!(size_of::<super::DrawItemStruct>(), 64);
     }

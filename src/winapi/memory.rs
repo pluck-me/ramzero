@@ -1,8 +1,9 @@
 use crate::error::{MemError, Result};
 use crate::winapi::nt::{
-    nt_query_system_information, nt_success, SystemFilecacheInformation,
-    SystemMemoryListInformation, SystemPagefileInformation, STATUS_INFO_LENGTH_MISMATCH,
-    SYSTEM_FILECACHE_INFORMATION, SYSTEM_MEMORY_LIST_INFORMATION, SYSTEM_PAGEFILE_INFORMATION,
+    next_entry, nt_query_system_information, nt_success, unicode_in_buffer,
+    SystemFilecacheInformation, SystemMemoryListInformation, SystemPagefileInformation,
+    STATUS_INFO_LENGTH_MISMATCH, SYSTEM_FILECACHE_INFORMATION, SYSTEM_MEMORY_LIST_INFORMATION,
+    SYSTEM_PAGEFILE_INFORMATION,
 };
 use std::ffi::c_void;
 use std::mem::{size_of, MaybeUninit};
@@ -373,7 +374,7 @@ fn query_pagefiles(page_size: u64) -> Vec<PagefileEntry> {
     const STACK_U64S: usize = 2048 / size_of::<u64>();
     const STACK_BYTES: usize = STACK_U64S * size_of::<u64>();
 
-    let mut stack_buf = [MaybeUninit::<u64>::uninit(); STACK_U64S];
+    let mut stack_buf = [0u64; STACK_U64S];
     let mut ret_len: u32 = 0;
 
     let status = match unsafe {
@@ -393,7 +394,9 @@ fn query_pagefiles(page_size: u64) -> Vec<PagefileEntry> {
         if valid_len == 0 {
             return Vec::new();
         }
-        return unsafe { parse_pagefiles(stack_buf.as_ptr() as *const u8, valid_len, page_size) };
+        // SAFETY: `valid_len` is within the initialized `stack_buf`.
+        let buf = unsafe { std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), valid_len) };
+        return parse_pagefiles(buf, page_size);
     }
 
     if status == STATUS_INFO_LENGTH_MISMATCH {
@@ -414,14 +417,9 @@ fn query_pagefiles_heap(initial_hint: usize, page_size: u64) -> Vec<PagefileEntr
         return Vec::new();
     }
 
-    let mut heap_buf: Vec<MaybeUninit<u64>> = Vec::new();
-
     loop {
-        let needed_u64s = (buf_bytes + (size_of::<u64>() - 1)) >> 3;
-        if heap_buf.capacity() < needed_u64s {
-            heap_buf.reserve_exact(needed_u64s);
-        }
-        let call_bytes = (heap_buf.capacity() * size_of::<u64>()).min(MAX_BUF_BYTES);
+        let mut heap_buf = vec![0u64; buf_bytes.div_ceil(size_of::<u64>())];
+        let call_bytes = (heap_buf.len() * size_of::<u64>()).min(MAX_BUF_BYTES);
         let mut ret_len: u32 = 0;
 
         let status = match unsafe {
@@ -452,39 +450,39 @@ fn query_pagefiles_heap(initial_hint: usize, page_size: u64) -> Vec<PagefileEntr
         }
 
         let valid_len = (ret_len as usize).min(call_bytes);
-        return unsafe { parse_pagefiles(heap_buf.as_ptr() as *const u8, valid_len, page_size) };
+        // SAFETY: `valid_len` is within the initialized `heap_buf`.
+        let buf = unsafe { std::slice::from_raw_parts(heap_buf.as_ptr().cast::<u8>(), valid_len) };
+        return parse_pagefiles(buf, page_size);
     }
 }
 
-unsafe fn parse_pagefiles(ptr: *const u8, valid_len: usize, page_size: u64) -> Vec<PagefileEntry> {
+fn parse_pagefiles(buf: &[u8], page_size: u64) -> Vec<PagefileEntry> {
     const ENTRY_SIZE: usize = size_of::<SystemPagefileInformation>();
     const NT_PREFIX: [u16; 4] = [b'\\' as u16, b'?' as u16, b'?' as u16, b'\\' as u16];
 
-    if valid_len < ENTRY_SIZE {
-        return Vec::new();
-    }
-
-    let limit = valid_len - ENTRY_SIZE;
     let mut entries = Vec::with_capacity(1);
-    let mut offset: usize = 0;
+    let mut cursor = (buf.len() >= ENTRY_SIZE).then_some(0usize);
 
-    while offset <= limit {
-        let item = ptr::read_unaligned(ptr.add(offset) as *const SystemPagefileInformation);
-
-        let path = if !item.page_file_name.buffer.is_null() && item.page_file_name.length > 0 {
-            let char_count = (item.page_file_name.length as usize) >> 1;
-            let mut slice = std::slice::from_raw_parts(item.page_file_name.buffer, char_count);
-            while let Some(rest) = slice.strip_prefix(&NT_PREFIX) {
-                slice = rest;
-            }
-            String::from_utf16_lossy(slice)
-        } else {
-            String::from("<unknown>")
+    while let Some(offset) = cursor {
+        // SAFETY: `offset + ENTRY_SIZE <= buf.len()` for the first entry (checked above) and for
+        // every later one (guaranteed by `next_entry`).
+        let item = unsafe {
+            ptr::read_unaligned(buf.as_ptr().add(offset).cast::<SystemPagefileInformation>())
         };
 
-        let total_bytes = (item.total_size as u64).saturating_mul(page_size);
-        let used_bytes = (item.total_in_use as u64).saturating_mul(page_size);
-        let peak_bytes = (item.peak_usage as u64).saturating_mul(page_size);
+        let path = match unicode_in_buffer(&item.page_file_name, buf) {
+            Some(mut name) => {
+                while let Some(rest) = name.strip_prefix(&NT_PREFIX) {
+                    name = rest;
+                }
+                String::from_utf16_lossy(name)
+            }
+            None => String::from("<unknown>"),
+        };
+
+        let total_bytes = u64::from(item.total_size).saturating_mul(page_size);
+        let used_bytes = u64::from(item.total_in_use).saturating_mul(page_size);
+        let peak_bytes = u64::from(item.peak_usage).saturating_mul(page_size);
 
         entries.push(PagefileEntry {
             path,
@@ -494,15 +492,85 @@ unsafe fn parse_pagefiles(ptr: *const u8, valid_len: usize, page_size: u64) -> V
             percent: pct(used_bytes, total_bytes),
         });
 
-        if item.next_entry_offset == 0 {
-            break;
-        }
-        let next = offset.saturating_add(item.next_entry_offset as usize);
-        if next <= offset {
-            break;
-        }
-        offset = next;
+        cursor = next_entry(offset, item.next_entry_offset, ENTRY_SIZE, buf.len());
     }
 
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::winapi::nt::UnicodeString;
+
+    const ENTRY: usize = size_of::<SystemPagefileInformation>();
+
+    /// Two entries laid out as the kernel does: header, name, header, name.
+    fn build(names: [&str; 2], links: [u32; 2]) -> Vec<u64> {
+        let mut buf = vec![0u64; 32];
+        let base = buf.as_mut_ptr().cast::<u8>();
+        for (i, (name, link)) in names.iter().zip(links).enumerate() {
+            let wide: Vec<u16> = name.encode_utf16().collect();
+            assert!(wide.len() * 2 <= 128 - ENTRY);
+            unsafe {
+                let entry = base.add(i * 128);
+                let text = entry.add(ENTRY).cast::<u16>();
+                ptr::copy_nonoverlapping(wide.as_ptr(), text, wide.len());
+                entry
+                    .cast::<SystemPagefileInformation>()
+                    .write(SystemPagefileInformation {
+                        next_entry_offset: link,
+                        total_size: 1000,
+                        total_in_use: 250,
+                        peak_usage: u32::MAX,
+                        page_file_name: UnicodeString {
+                            length: (wide.len() * 2) as u16,
+                            maximum_length: (wide.len() * 2) as u16,
+                            buffer: text,
+                        },
+                    });
+            }
+        }
+        buf
+    }
+
+    fn bytes(buf: &[u64]) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len() * 8) }
+    }
+
+    #[test]
+    fn parses_linked_pagefiles_and_strips_nt_prefix() {
+        let buf = build([r"\??\C:\pagefile.sys", r"D:\swap.sys"], [128, 0]);
+        let files = parse_pagefiles(bytes(&buf), 4096);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].path, r"C:\pagefile.sys");
+        assert_eq!(files[1].path, r"D:\swap.sys");
+        assert_eq!(files[0].total_bytes, 4_096_000);
+        assert_eq!(files[0].percent, 25.0);
+        assert_eq!(parse_pagefiles(bytes(&buf), u64::MAX)[0].peak_bytes, u64::MAX);
+    }
+
+    #[test]
+    fn corrupt_pagefile_buffers_are_not_followed() {
+        // Self-overlapping, out-of-range and maximal links end the walk after the first entry.
+        for link in [4, 16, 250, u32::MAX] {
+            let buf = build(["a", "b"], [link, 0]);
+            assert_eq!(parse_pagefiles(bytes(&buf), 4096).len(), 1, "link {link}");
+        }
+        // A name pointing outside the returned bytes is never dereferenced.
+        let buf = build(["a", "b"], [0, 0]);
+        assert_eq!(parse_pagefiles(&bytes(&buf)[..ENTRY], 4096)[0].path, "<unknown>");
+        assert!(parse_pagefiles(&bytes(&buf)[..ENTRY - 1], 4096).is_empty());
+        assert!(parse_pagefiles(&[], 4096).is_empty());
+    }
+
+    #[test]
+    fn live_snapshot_is_internally_consistent() {
+        let snap = query_memory_snapshot().unwrap();
+        assert!(snap.physical.total_bytes > 0);
+        assert!(snap.physical.used_bytes <= snap.physical.total_bytes);
+        assert!((0.0..=100.0).contains(&snap.physical.percent));
+        assert!(snap.pagefiles.iter().all(|p| p.path != "<unknown>"));
+        assert_eq!(pct(5, 0), 0.0);
+    }
 }

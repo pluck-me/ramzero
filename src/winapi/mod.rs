@@ -202,6 +202,8 @@ pub mod console {
 
     const KEY_EVENT: u16 = 0x0001;
     const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const RIGHT_ALT_PRESSED: u32 = 0x0001;
+    const LEFT_ALT_PRESSED: u32 = 0x0002;
     const RIGHT_CTRL_PRESSED: u32 = 0x0004;
     const LEFT_CTRL_PRESSED: u32 = 0x0008;
 
@@ -348,7 +350,10 @@ pub mod console {
             return None;
         }
 
-        let ctrl = (rec.dw_control_key_state & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0;
+        // AltGr is reported as LeftCtrl+RightAlt, so AltGr+C (`ć`, `©`, ...) is text, not Ctrl+C.
+        let state = rec.dw_control_key_state;
+        let ctrl = (state & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0
+            && (state & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) == 0;
         if rec.u_char == 0x03
             || (ctrl
                 && (rec.w_virtual_key_code == 0x43
@@ -367,25 +372,35 @@ pub mod console {
     }
 
     /// Wait up to `timeout_ms` for a console key-down event.
+    ///
+    /// Always blocks for the full timeout when no key arrives, including when stdin is missing or
+    /// redirected (`< NUL`, a pipe), so callers may use it to pace a loop.
     pub fn poll_key(timeout_ms: u32) -> Option<Key> {
+        let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+        let key = poll_console_key(deadline);
+        if key.is_none() {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        }
+        key
+    }
+
+    /// Returns `None` early when stdin is not a readable console.
+    fn poll_console_key(deadline: Instant) -> Option<Key> {
         let stdin = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
         if !is_valid_handle(stdin) {
             return None;
         }
-
-        let deadline = (timeout_ms != 0)
-            .then(|| Instant::now() + Duration::from_millis(u64::from(timeout_ms)));
-        let mut wait_ms = timeout_ms;
-        // Zero once before the loop (sound even for smaller union variants/padding) with zero heap allocations.
         let mut rec = InputRecord::ZEROED;
 
         loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait_ms = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX);
             if unsafe { WaitForSingleObject(stdin, wait_ms) } != WAIT_OBJECT_0 {
                 return None;
             }
 
             let mut count: u32 = 0;
-            if unsafe { GetNumberOfConsoleInputEvents(stdin, &mut count) } == 0 || count == 0 {
+            if unsafe { GetNumberOfConsoleInputEvents(stdin, &mut count) } == 0 {
                 return None;
             }
 
@@ -399,21 +414,17 @@ pub mod console {
                 }
             }
 
-            let Some(deadline) = deadline else {
-                return None;
-            };
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            if Instant::now() >= deadline {
                 return None;
             }
-            wait_ms = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX);
         }
     }
 
     #[cfg(test)]
     mod tests {
         use super::{
-            decode_key_event, InputRecord, Key, KEY_EVENT, LEFT_CTRL_PRESSED, RIGHT_CTRL_PRESSED,
+            decode_key_event, poll_key, InputRecord, Key, KEY_EVENT, LEFT_CTRL_PRESSED,
+            RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED,
         };
         use std::mem::size_of;
 
@@ -459,6 +470,24 @@ pub mod console {
             );
             assert_eq!(decode_key_event(&key_rec(0x0D, 0x0D, 0, true)), None);
             assert_eq!(decode_key_event(&key_rec(0, 0xD800, 0, true)), None);
+        }
+
+        #[test]
+        fn altgr_c_is_text_not_ctrl_c() {
+            let altgr = LEFT_CTRL_PRESSED | RIGHT_ALT_PRESSED;
+            assert_eq!(
+                decode_key_event(&key_rec(0x43, 0x0107, altgr, true)),
+                Some(Key::Char('ć'))
+            );
+        }
+
+        #[test]
+        fn poll_key_without_input_waits_out_the_timeout() {
+            // Holds for a console, a pipe, NUL or no stdin at all; a busy loop would return at once.
+            let start = std::time::Instant::now();
+            if poll_key(60).is_none() {
+                assert!(start.elapsed() >= std::time::Duration::from_millis(59));
+            }
         }
     }
 }

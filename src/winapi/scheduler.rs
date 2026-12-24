@@ -1,11 +1,31 @@
 use crate::error::{MemError, Result};
-use crate::winapi::elevate::push_quoted_win_arg;
+use crate::winapi::elevate::{absolutize_path_args, join_win_args};
+use std::borrow::Cow;
+use std::ffi::OsString;
 use std::io;
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::ptr;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CP_OEMCP: u32 = 1;
+const E_ACCESSDENIED: i32 = 0x8007_0005_u32 as i32;
+const HRESULT_FILE_NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    fn MultiByteToWideChar(
+        code_page: u32,
+        dw_flags: u32,
+        lp_multi_byte_str: *const u8,
+        cb_multi_byte: i32,
+        lp_wide_char_str: *mut u16,
+        cch_wide_char: i32,
+    ) -> i32;
+}
 
 /// Windows Task Scheduler task name for Skip-UAC elevated execution.
 pub const TASK_NAME: &str = "RamZeroElevated";
@@ -26,17 +46,48 @@ pub struct TaskStatus {
     pub raw_info: String,
 }
 
+/// Full path of `schtasks.exe`. A bare name would be searched next to our own executable
+/// first, letting anything dropped there run elevated.
+fn schtasks_path() -> Result<PathBuf> {
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len >= buf.len() {
+        return Err(MemError::Io(io::Error::last_os_error()));
+    }
+    Ok(PathBuf::from(OsString::from_wide(&buf[..len])).join("schtasks.exe"))
+}
+
 fn run_schtasks(args: &[&str]) -> Result<Output> {
-    Command::new("schtasks.exe")
+    Command::new(schtasks_path()?)
         .args(args)
+        // Exit codes become HRESULTs, so errors are recognized in every display language.
+        .arg("/HRESULT")
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(MemError::Io)
 }
 
+/// Decode `schtasks.exe` output, which is written in the OEM code page.
+fn decode_console(bytes: &[u8]) -> Cow<'_, str> {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Cow::Borrowed(text);
+    }
+    let Ok(len) = i32::try_from(bytes.len()) else {
+        return String::from_utf8_lossy(bytes);
+    };
+    unsafe {
+        let needed = MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, ptr::null_mut(), 0);
+        let mut wide = vec![0u16; usize::try_from(needed).unwrap_or(0)];
+        if MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), needed) <= 0 {
+            return String::from_utf8_lossy(bytes);
+        }
+        Cow::Owned(String::from_utf16_lossy(&wide))
+    }
+}
+
 fn combine_output(output: &Output) -> String {
-    let stdout_cow = String::from_utf8_lossy(&output.stdout);
-    let stderr_cow = String::from_utf8_lossy(&output.stderr);
+    let stdout_cow = decode_console(&output.stdout);
+    let stderr_cow = decode_console(&output.stderr);
     let stdout = stdout_cow.trim();
     let stderr = stderr_cow.trim();
 
@@ -64,10 +115,14 @@ fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
 }
 
 fn is_access_denied(output: &Output, combined: &str) -> bool {
-    output.status.code() == Some(5)
+    matches!(output.status.code(), Some(5 | E_ACCESSDENIED))
         || contains_ascii_ignore_case(combined, "access is denied")
         || contains_ascii_ignore_case(combined, "0x80070005")
         || contains_ascii_ignore_case(combined, "requires elevation")
+}
+
+fn is_not_found(output: &Output) -> bool {
+    output.status.code() == Some(HRESULT_FILE_NOT_FOUND)
 }
 
 fn check_schtasks_success(
@@ -84,9 +139,14 @@ fn check_schtasks_success(
                 required,
             });
         }
+        if is_not_found(output) && subcommand != "/Create" {
+            return Err(MemError::InvalidInput(
+                "the scheduled task is not installed".into(),
+            ));
+        }
         let msg = if combined.is_empty() {
             match output.status.code() {
-                Some(code) => format!("schtasks.exe {subcommand} failed with exit code {code}"),
+                Some(code) => format!("schtasks.exe {subcommand} failed with code 0x{code:08X}"),
                 None => format!("schtasks.exe {subcommand} terminated without an exit code"),
             }
         } else {
@@ -97,80 +157,43 @@ fn check_schtasks_success(
     Ok(combined)
 }
 
-fn build_task_command(exe_path: &Path, mode: TaskMode, extra_args: &[String]) -> String {
-    let exe_str = exe_path.to_string_lossy();
-    let extra_len: usize = extra_args.iter().map(|a| a.len() + 3).sum();
-    let mut cmd = String::with_capacity(exe_str.len() + 24 + extra_len);
-    push_quoted_win_arg(&mut cmd, &exe_str);
-
-    match mode {
-        TaskMode::LogonDaemon => {
-            cmd.push_str(" daemon");
-            for arg in extra_args {
-                cmd.push(' ');
-                push_quoted_win_arg(&mut cmd, arg);
+/// Arguments the scheduled task passes to `ramzero.exe`. In clean mode, extra args that start
+/// with a subcommand replace the default command.
+pub(crate) fn build_task_args(mode: TaskMode, extra_args: &[String]) -> Vec<String> {
+    let prefix: &[&str] = match mode {
+        TaskMode::LogonDaemon => &["daemon"],
+        TaskMode::OnDemandClean => {
+            let has_preset = extra_args.iter().any(|a| {
+                matches!(a.split_once('=').map_or(a.as_str(), |(f, _)| f), "--preset" | "-p")
+            });
+            if extra_args.first().is_some_and(|a| !a.starts_with('-')) {
+                &[]
+            } else if has_preset {
+                &["clean"]
+            } else {
+                &["clean", "--preset", "max"]
             }
         }
-        TaskMode::OnDemandClean => match extra_args.first() {
-            None => {
-                cmd.push_str(" clean --preset max");
-            }
-            Some(first) if first.starts_with('-') => {
-                let has_preset = extra_args
-                    .iter()
-                    .any(|a| a == "--preset" || a == "-p" || a.starts_with("--preset="));
-                if has_preset {
-                    cmd.push_str(" clean");
-                } else {
-                    cmd.push_str(" clean --preset max");
-                }
-                for arg in extra_args {
-                    cmd.push(' ');
-                    push_quoted_win_arg(&mut cmd, arg);
-                }
-            }
-            Some(_) => {
-                for arg in extra_args {
-                    cmd.push(' ');
-                    push_quoted_win_arg(&mut cmd, arg);
-                }
-            }
-        },
-    }
-
-    cmd
+    };
+    let mut args: Vec<String> = prefix.iter().map(|s| s.to_string()).collect();
+    // The task starts in system32, so relative paths would not resolve there.
+    args.extend(absolutize_path_args(extra_args));
+    args
 }
 
 /// Install or overwrite the Skip-UAC scheduled task (`RamZeroElevated`) running with highest privileges.
 pub fn install_task(mode: TaskMode, extra_args: &[String]) -> Result<String> {
     let exe_path = std::env::current_exe()?;
-    let task_cmd = build_task_command(&exe_path, mode, extra_args);
-
-    let output = match mode {
-        TaskMode::LogonDaemon => run_schtasks(&[
-            "/Create", "/TN", TASK_NAME, "/TR", &task_cmd, "/SC", "ONLOGON", "/RL", "HIGHEST", "/F",
-        ])?,
-        TaskMode::OnDemandClean => run_schtasks(&[
-            "/Create",
-            "/TN",
-            TASK_NAME,
-            "/TR",
-            &task_cmd,
-            "/SC",
-            "ONCE",
-            "/ST",
-            "00:00",
-            "/SD",
-            "01/01/2099",
-            "/RL",
-            "HIGHEST",
-            "/F",
-        ])?,
-    };
-
-    let combined = check_schtasks_success(
-        &output,
-        "/Create",
+    let arguments = join_win_args(&build_task_args(mode, extra_args));
+    let xml = build_task_xml(
+        &exe_path,
+        &arguments,
+        &current_user()?,
+        mode == TaskMode::LogonDaemon,
+    );
+    let combined = register_task(
+        TASK_NAME,
+        &xml,
         "Install Elevated Task",
         "Administrator privileges (try `ramzero --elevate task install`)",
     )?;
@@ -204,33 +227,31 @@ pub fn uninstall_task() -> Result<String> {
 }
 
 /// Parse `schtasks.exe /Query /FO LIST /V` output into a structured [`TaskStatus`].
+///
+/// Field names are translated on non-English Windows but their order is fixed: the task name is
+/// followed by next run, status, logon mode and last run. Position is the fallback.
 fn parse_schtasks_list(output: &str) -> TaskStatus {
-    let mut state: Option<&str> = None;
-    let mut next_run: Option<&str> = None;
-    let mut last_run: Option<&str> = None;
-
-    for raw_line in output.lines() {
-        let Some((raw_key, raw_val)) = raw_line.split_once(':') else {
-            continue;
-        };
-        let val = raw_val.trim();
-        if val.is_empty() {
-            continue;
-        }
-        let key = raw_key.trim();
-
-        if state.is_none() && key.eq_ignore_ascii_case("status") {
-            state = Some(val);
-        } else if next_run.is_none() && key.eq_ignore_ascii_case("next run time") {
-            next_run = Some(val);
-        } else if last_run.is_none() && key.eq_ignore_ascii_case("last run time") {
-            last_run = Some(val);
-        }
-
-        if state.is_some() && next_run.is_some() && last_run.is_some() {
-            break;
-        }
-    }
+    let fields: Vec<(&str, &str)> = output
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .map(|(key, val)| (key.trim(), val.trim()))
+        .collect();
+    let after_name = fields
+        .iter()
+        .position(|(_, val)| val.strip_prefix('\\') == Some(TASK_NAME))
+        .map(|idx| &fields[idx + 1..])
+        .filter(|rest| rest.len() >= 4);
+    let field = |name: &str, position: usize| {
+        fields
+            .iter()
+            .find(|(key, val)| key.eq_ignore_ascii_case(name) && !val.is_empty())
+            .or_else(|| after_name.map(|rest| &rest[position]))
+            .map(|(_, val)| *val)
+            .filter(|val| !val.is_empty())
+    };
+    let next_run = field("next run time", 0);
+    let state = field("status", 1);
+    let last_run = field("last run time", 3);
 
     TaskStatus {
         installed: true,
@@ -254,6 +275,9 @@ pub fn query_task_status() -> Result<TaskStatus> {
                 required: "Administrator privileges (try `ramzero --elevate task status`)",
             });
         }
+        if !is_not_found(&output) {
+            return Err(MemError::Io(io::Error::other(combined)));
+        }
         return Ok(TaskStatus {
             installed: false,
             task_name: TASK_NAME.to_string(),
@@ -264,8 +288,7 @@ pub fn query_task_status() -> Result<TaskStatus> {
         });
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_schtasks_list(&stdout))
+    Ok(parse_schtasks_list(&decode_console(&output.stdout)))
 }
 
 /// Trigger the `RamZeroElevated` scheduled task immediately.
@@ -302,22 +325,32 @@ fn push_xml_escaped(out: &mut String, value: &str) {
     }
 }
 
-/// Task definition XML. `schtasks /Create /SC ONLOGON` alone would kill the tray app after
-/// three days and skip it on battery power, so the settings are spelled out here.
-fn build_gui_task_xml(exe_path: &Path, user: &str) -> String {
+/// Task definition XML. `schtasks /Create /SC ONLOGON` alone would kill the daemon or tray app
+/// after three days and skip it on battery power, so the settings are spelled out here. XML also
+/// avoids the 261-character `/TR` limit and the locale-dependent `/SD` date format.
+fn build_task_xml(exe_path: &Path, arguments: &str, user: &str, at_logon: bool) -> String {
     let mut user_xml = String::new();
     push_xml_escaped(&mut user_xml, user);
     let mut exe_xml = String::new();
     push_xml_escaped(&mut exe_xml, &exe_path.to_string_lossy());
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <Triggers>
+    let mut args_xml = String::new();
+    push_xml_escaped(&mut args_xml, arguments);
+    let triggers = if at_logon {
+        format!(
+            "<Triggers>
     <LogonTrigger>
       <Enabled>true</Enabled>
       <UserId>{user_xml}</UserId>
     </LogonTrigger>
-  </Triggers>
+  </Triggers>"
+        )
+    } else {
+        "<Triggers />".to_string()
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  {triggers}
   <Principals>
     <Principal id="Author">
       <UserId>{user_xml}</UserId>
@@ -334,7 +367,7 @@ fn build_gui_task_xml(exe_path: &Path, user: &str) -> String {
   <Actions Context="Author">
     <Exec>
       <Command>{exe_xml}</Command>
-      <Arguments>--minimized</Arguments>
+      <Arguments>{args_xml}</Arguments>
     </Exec>
   </Actions>
 </Task>
@@ -345,26 +378,45 @@ fn build_gui_task_xml(exe_path: &Path, user: &str) -> String {
 /// Whether the GUI logon task is registered.
 pub fn gui_task_installed() -> Result<bool> {
     let output = run_schtasks(&["/Query", "/TN", GUI_TASK_NAME])?;
-    Ok(output.status.success())
+    // Access is only denied for a task that exists.
+    Ok(output.status.success() || is_access_denied(&output, &combine_output(&output)))
+}
+
+fn current_user() -> Result<String> {
+    match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+        (Ok(domain), Ok(name)) => Ok(format!("{domain}\\{name}")),
+        (_, Ok(name)) => Ok(name),
+        _ => Err(MemError::InvalidInput(
+            "Cannot determine the current user name".into(),
+        )),
+    }
 }
 
 /// Register the GUI logon task for the current user (requires Administrator).
 pub fn install_gui_task(exe_path: &Path) -> Result<()> {
+    let xml = build_task_xml(exe_path, "--minimized", &current_user()?, true);
+    register_task(
+        GUI_TASK_NAME,
+        &xml,
+        "Install GUI startup task",
+        "Administrator privileges",
+    )
+    .map(|_| ())
+}
+
+/// Create or overwrite task `name` from its XML definition.
+fn register_task(
+    name: &str,
+    xml: &str,
+    operation: &'static str,
+    required: &'static str,
+) -> Result<String> {
     use std::io::Write;
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_SHARE_READ: u32 = 1;
 
-    let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
-        (Ok(domain), Ok(name)) => format!("{domain}\\{name}"),
-        (_, Ok(name)) => name,
-        _ => {
-            return Err(MemError::InvalidInput(
-                "Cannot determine the current user name".into(),
-            ))
-        }
-    };
     let mut bytes = vec![0xFF, 0xFE];
-    for unit in build_gui_task_xml(exe_path, &user).encode_utf16() {
+    for unit in xml.encode_utf16() {
         bytes.extend_from_slice(&unit.to_le_bytes());
     }
 
@@ -388,19 +440,12 @@ pub fn install_gui_task(exe_path: &Path) -> Result<()> {
         .map_err(MemError::Io)
         .and_then(|()| {
             let path = xml_path.to_string_lossy();
-            run_schtasks(&["/Create", "/TN", GUI_TASK_NAME, "/XML", &path, "/F"])
+            run_schtasks(&["/Create", "/TN", name, "/XML", &path, "/F"])
         })
-        .and_then(|output| {
-            check_schtasks_success(
-                &output,
-                "/Create",
-                "Install GUI startup task",
-                "Administrator privileges",
-            )
-        });
+        .and_then(|output| check_schtasks_success(&output, "/Create", operation, required));
     drop(file);
     let _ = std::fs::remove_file(&xml_path);
-    result.map(|_| ())
+    result
 }
 
 /// Remove the GUI logon task (requires Administrator).
@@ -418,14 +463,88 @@ pub fn uninstall_gui_task() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_gui_task_xml, build_task_command, contains_ascii_ignore_case, parse_schtasks_list,
-        TaskMode, TASK_NAME,
+        build_task_args, build_task_xml, check_schtasks_success, contains_ascii_ignore_case,
+        decode_console, parse_schtasks_list, schtasks_path, TaskMode, E_ACCESSDENIED,
+        HRESULT_FILE_NOT_FOUND, TASK_NAME,
     };
+    use crate::error::MemError;
+    use crate::winapi::elevate::join_win_args;
+    use std::os::windows::process::ExitStatusExt;
     use std::path::Path;
+    use std::process::{ExitStatus, Output};
+
+    fn failed(code: i32, stderr: &[u8]) -> Output {
+        Output {
+            status: ExitStatus::from_raw(code as u32),
+            stdout: Vec::new(),
+            stderr: stderr.to_vec(),
+        }
+    }
+
+    #[test]
+    fn schtasks_is_run_from_the_system_directory() {
+        let path = schtasks_path().unwrap();
+        assert!(path.is_absolute() && path.is_file(), "{}", path.display());
+    }
+
+    #[test]
+    fn errors_are_recognized_by_code_in_any_language() {
+        let check = |output: &Output| check_schtasks_success(output, "/Delete", "op", "admin");
+        assert!(matches!(
+            check(&failed(E_ACCESSDENIED, b"FEHLER: Zugriff verweigert")),
+            Err(MemError::InsufficientPrivileges { .. })
+        ));
+        assert!(matches!(
+            check(&failed(HRESULT_FILE_NOT_FOUND, b"FEHLER: nicht gefunden")),
+            Err(MemError::InvalidInput(_))
+        ));
+        assert!(matches!(check(&failed(1, b"other")), Err(MemError::Io(_))));
+        assert!(check(&failed(0, b"")).is_ok());
+    }
+
+    #[test]
+    fn console_output_decodes_utf8_and_oem_bytes() {
+        assert_eq!(decode_console(b"Ready"), "Ready");
+        assert_eq!(decode_console("é".as_bytes()), "é");
+        assert_eq!(decode_console(b""), "");
+        // A lone 0x81 is invalid UTF-8, so the OEM path has to handle it.
+        assert_eq!(decode_console(b"L\x81ft").chars().count(), 4);
+    }
+
+    #[test]
+    fn parse_schtasks_list_reads_translated_fields_by_position() {
+        let status = parse_schtasks_list(
+            "Ordner: \\\r\nHostname: PC\r\nAufgabenname: \\RamZeroElevated\r\n\
+             Nächste Laufzeit: 01.01.2027 08:30:00\r\nStatus: Bereit\r\n\
+             Anmeldemodus: Nur interaktiv\r\nLetzte Laufzeit: 22.12.2026 21:15:30\r\n",
+        );
+        assert_eq!(status.next_run, "01.01.2027 08:30:00");
+        assert_eq!(status.state, "Bereit");
+        assert_eq!(status.last_run, "22.12.2026 21:15:30");
+    }
+
+    #[test]
+    fn cli_task_xml_has_no_time_limit_and_escapes_arguments() {
+        let exe = Path::new(r"C:\Program Files\RamZero\ramzero.exe");
+        let extra = ["--pause-when-running".to_string(), "a b.exe".to_string()];
+        let arguments = join_win_args(&build_task_args(TaskMode::LogonDaemon, &extra));
+        let daemon = build_task_xml(exe, &arguments, r"PC\me", true);
+        assert!(daemon.contains(
+            "<Arguments>daemon --pause-when-running &quot;a b.exe&quot;</Arguments>"
+        ));
+        assert!(daemon.contains("<LogonTrigger>"));
+        assert!(daemon.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(daemon.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+
+        let clean = build_task_xml(exe, "clean --preset max", r"PC\me", false);
+        assert!(clean.contains("<Triggers />"));
+        assert!(!clean.contains("LogonTrigger"));
+    }
 
     #[test]
     fn gui_task_xml_escapes_and_disables_time_limit() {
-        let xml = build_gui_task_xml(Path::new(r"C:\Tools & <Apps>\ramzero-gui.exe"), r"PC\me");
+        let exe = Path::new(r"C:\Tools & <Apps>\ramzero-gui.exe");
+        let xml = build_task_xml(exe, "--minimized", r"PC\me", true);
         assert!(xml.contains(r"<Command>C:\Tools &amp; &lt;Apps&gt;\ramzero-gui.exe</Command>"));
         assert!(xml.contains("<Arguments>--minimized</Arguments>"));
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
@@ -501,74 +620,29 @@ Task To Run:                          \"C:\\Program Files\\ramzero\\ramzero.exe\
     }
 
     #[test]
-    fn build_task_command_formats_modes_and_quotes_exe() {
-        let exe = Path::new(r"C:\Program Files\RamZero\ramzero.exe");
+    fn build_task_args_formats_modes() {
+        use TaskMode::{LogonDaemon, OnDemandClean};
+        for (mode, extra, expected) in [
+            (LogonDaemon, &["--interval", "300"][..], "daemon --interval 300"),
+            (OnDemandClean, &[], "clean --preset max"),
+            (OnDemandClean, &["--quiet"], "clean --preset max --quiet"),
+            (OnDemandClean, &["--preset", "full"], "clean --preset full"),
+            (OnDemandClean, &["-p", "ultra"], "clean -p ultra"),
+            (OnDemandClean, &["--preset=gaming"], "clean --preset=gaming"),
+            (OnDemandClean, &["-p=safe"], "clean -p=safe"),
+            (OnDemandClean, &["clean", "-p", "safe"], "clean -p safe"),
+        ] {
+            let extra: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
+            assert_eq!(join_win_args(&build_task_args(mode, &extra)), expected);
+        }
+    }
 
-        let logon = build_task_command(
-            exe,
+    #[test]
+    fn scheduled_config_path_is_absolute() {
+        let args = build_task_args(
             TaskMode::LogonDaemon,
-            &["--interval".to_string(), "300".to_string()],
+            &["--config".to_string(), "my.toml".to_string()],
         );
-        assert_eq!(
-            logon,
-            r#""C:\Program Files\RamZero\ramzero.exe" daemon --interval 300"#
-        );
-
-        let default_clean = build_task_command(exe, TaskMode::OnDemandClean, &[]);
-        assert_eq!(
-            default_clean,
-            r#""C:\Program Files\RamZero\ramzero.exe" clean --preset max"#
-        );
-
-        let extra_flags =
-            build_task_command(exe, TaskMode::OnDemandClean, &["--quiet".to_string()]);
-        assert_eq!(
-            extra_flags,
-            r#""C:\Program Files\RamZero\ramzero.exe" clean --preset max --quiet"#
-        );
-
-        let override_preset = build_task_command(
-            exe,
-            TaskMode::OnDemandClean,
-            &["--preset".to_string(), "deep".to_string()],
-        );
-        assert_eq!(
-            override_preset,
-            r#""C:\Program Files\RamZero\ramzero.exe" clean --preset deep"#
-        );
-
-        let short_preset = build_task_command(
-            exe,
-            TaskMode::OnDemandClean,
-            &["-p".to_string(), "ultra".to_string()],
-        );
-        assert_eq!(
-            short_preset,
-            r#""C:\Program Files\RamZero\ramzero.exe" clean -p ultra"#
-        );
-
-        let eq_preset = build_task_command(
-            exe,
-            TaskMode::OnDemandClean,
-            &["--preset=gaming".to_string()],
-        );
-        assert_eq!(
-            eq_preset,
-            r#""C:\Program Files\RamZero\ramzero.exe" clean --preset=gaming"#
-        );
-
-        let custom_cmd = build_task_command(
-            exe,
-            TaskMode::OnDemandClean,
-            &[
-                "clean".to_string(),
-                "--preset".to_string(),
-                "balanced".to_string(),
-            ],
-        );
-        assert_eq!(
-            custom_cmd,
-            r#""C:\Program Files\RamZero\ramzero.exe" clean --preset balanced"#
-        );
+        assert!(Path::new(&args[2]).is_absolute(), "{}", args[2]);
     }
 }

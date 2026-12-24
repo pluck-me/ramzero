@@ -1,10 +1,9 @@
 use ramzero::cli::commands::{
     cmd_analyze, cmd_bench, cmd_clean, cmd_config, cmd_daemon, cmd_doctor, cmd_gui, cmd_history,
-    cmd_status,
-    cmd_task, cmd_top, cmd_trim,
+    cmd_status, cmd_task, cmd_top, cmd_trim,
 };
 use ramzero::cli::watch::cmd_watch;
-use ramzero::cli::{Cli, Commands, ParseOutcome, StatusArgs};
+use ramzero::cli::{Cli, Commands, ConfigAction, ParseOutcome, StatusArgs};
 use ramzero::config::AppConfig;
 use ramzero::ui;
 use ramzero::winapi::elevate::{
@@ -15,7 +14,7 @@ use ramzero::winapi::privileges::is_elevated;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::Write;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::IntoRawHandle;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -27,52 +26,74 @@ extern "system" {
     fn SetStdHandle(n_std_handle: u32, h_handle: *mut c_void) -> i32;
 }
 
-fn redirect_stdio_to_file(path: &Path) -> std::io::Result<File> {
-    let file = File::create(path)?;
-    let raw = file.as_raw_handle();
-    unsafe {
-        SetStdHandle(STD_OUTPUT_HANDLE, raw);
-        SetStdHandle(STD_ERROR_HANDLE, raw);
+/// Send stdout and stderr to `path`. The handle is deliberately never closed: the standard
+/// library still flushes stdout through it after `main` returns.
+fn redirect_stdio_to_file(path: &Path) -> std::io::Result<()> {
+    let raw = File::create(path)?.into_raw_handle();
+    for std_handle in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        if unsafe { SetStdHandle(std_handle, raw) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
     }
-    Ok(file)
+    Ok(())
+}
+
+/// Print without panicking when the reader is gone (`ramzero --help | more`, then quit).
+fn print_text(text: &str) -> ExitCode {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{text}").and_then(|()| out.flush());
+    ExitCode::SUCCESS
+}
+
+fn exit_code(result: ramzero::error::Result<()>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Commands that keep running until stopped. Waiting for their output would hang forever.
+fn runs_until_stopped(command: Option<&Commands>) -> bool {
+    matches!(command, Some(Commands::Watch(_) | Commands::Daemon(_)))
+}
+
+/// `config path|init|reset` must work on a broken file: they are how the user repairs it.
+fn tolerates_broken_config(command: Option<&Commands>) -> bool {
+    matches!(command, Some(Commands::Config(args)) if !matches!(args.action, ConfigAction::Show))
+}
+
+/// Arguments for the elevated copy. `--no-color` goes first: appended, it would land behind
+/// the `--` separator of `task install` and become part of the scheduled command.
+fn elevated_args(mut args: Vec<String>, no_color: bool) -> Vec<String> {
+    if no_color {
+        args.insert(0, "--no-color".to_string());
+    }
+    args
 }
 
 fn main() -> ExitCode {
     let vt_ok = enable_vt_mode();
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let parsed = Cli::env_args().and_then(|args| Ok((Cli::parse_slice(&args)?, args)));
+    let (cli, raw_args) = match parsed {
+        Ok((ParseOutcome::Run(cli), args)) => (cli, args),
+        Ok((ParseOutcome::Help(text) | ParseOutcome::Version(text), _)) => return print_text(&text),
+        Err(e) => return exit_code(Err(e)),
+    };
 
-    let cli = match Cli::parse_slice(&raw_args) {
-        Ok(ParseOutcome::Run(cli)) => cli,
-        Ok(ParseOutcome::Help(text)) => {
-            println!("{}", text);
-            return ExitCode::SUCCESS;
-        }
-        Ok(ParseOutcome::Version(ver)) => {
-            println!("{}", ver);
-            return ExitCode::SUCCESS;
-        }
-        Err(e) => {
-            eprintln!("Error: {}", e);
+    // The elevated child of `--elevate` hands its output back through `--out-file`.
+    if let Some(path) = cli.out_file.as_deref() {
+        if let Err(e) = redirect_stdio_to_file(path) {
+            eprintln!(
+                "Error: failed to open output capture file '{}': {}",
+                path.display(),
+                e
+            );
             return ExitCode::FAILURE;
         }
-    };
-
-    // When running as the elevated child of `--elevate`, redirect stdout & stderr into `--out-file`.
-    // Keep `_out_file_guard` alive until after flushing before exit.
-    let _out_file_guard = match cli.out_file.as_deref() {
-        Some(path) => match redirect_stdio_to_file(path) {
-            Ok(f) => Some(f),
-            Err(e) => {
-                eprintln!(
-                    "Error: failed to open output capture file '{}': {}",
-                    path.display(),
-                    e
-                );
-                return ExitCode::FAILURE;
-            }
-        },
-        None => None,
-    };
+    }
 
     // `-E gui` elevates the windowless GUI executable itself; no console child is involved.
     if let Some(Commands::Gui(ref args)) = cli.command {
@@ -87,50 +108,36 @@ fn main() -> ExitCode {
                     SW_SHOWNORMAL,
                 )
             });
-            return match launched {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("Error: {}", e);
-                    ExitCode::FAILURE
-                }
-            };
+            return exit_code(launched);
         }
     }
 
     // Seamless UAC elevation: relaunch elevated when `-E` / `--elevate` is set and not yet Admin.
     if cli.elevate && !is_elevated() {
-        let mut elev_args: Vec<String> = raw_args
-            .into_iter()
-            .filter(|a| a != "--elevate" && a != "-E")
-            .collect();
+        let detached = runs_until_stopped(cli.command.as_ref());
+        // The elevated copy gets a fresh environment, so NO_COLOR has to travel as a flag.
+        let plain = std::env::var_os("NO_COLOR").is_some() || (!detached && !vt_ok);
+        let args = elevated_args(raw_args, plain);
 
-        let is_detached = matches!(cli.command, Some(Commands::Daemon(_)));
-
-        return if is_detached {
-            match relaunch_elevated_detached(&elev_args) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("Error: {}", e);
-                    ExitCode::FAILURE
-                }
-            }
-        } else {
-            if !vt_ok && !cli.no_color {
-                elev_args.push("--no-color".to_string());
-            }
-            match relaunch_elevated(&elev_args) {
-                Ok(0) => ExitCode::SUCCESS,
-                Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(u8::MAX)),
-                Err(e) => {
-                    eprintln!("Error: {}", e);
-                    ExitCode::FAILURE
-                }
-            }
+        if detached {
+            // The new process cannot report a bad config in this terminal, so check it first.
+            return exit_code(
+                AppConfig::load(cli.config.as_deref())
+                    .and_then(|_| relaunch_elevated_detached(&args)),
+            );
+        }
+        return match relaunch_elevated(&args) {
+            Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(u8::MAX)),
+            Err(e) => exit_code(Err(e)),
         };
     }
 
     let (cfg, cfg_path) = match AppConfig::load(cli.config.as_deref()) {
         Ok(res) => res,
+        Err(_) if tolerates_broken_config(cli.command.as_ref()) => (
+            AppConfig::default(),
+            AppConfig::resolve_path(cli.config.as_deref()),
+        ),
         Err(e) => {
             eprintln!("Configuration error: {}", e);
             let _ = std::io::stdout().flush();
@@ -161,15 +168,53 @@ fn main() -> ExitCode {
         Some(Commands::Gui(ref args)) => cmd_gui(args, cli.config.as_deref()),
     };
 
-    let code = match res {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            ExitCode::FAILURE
-        }
-    };
-
+    let code = exit_code(res);
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{elevated_args, runs_until_stopped, tolerates_broken_config};
+    use ramzero::cli::{Cli, Commands, ParseOutcome};
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn command(items: &[&str]) -> Option<Commands> {
+        match Cli::parse_slice(&args(items)).unwrap() {
+            ParseOutcome::Run(cli) => cli.command,
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn watch_and_daemon_are_never_waited_for() {
+        for detached in [&["-E", "watch"][..], &["w", "-E"], &["-E", "mon"], &["-E", "d"]] {
+            assert!(runs_until_stopped(command(detached).as_ref()), "{detached:?}");
+        }
+        for waited in [&["-E"][..], &["-E", "clean"], &["-E", "status"], &["-E", "bench"]] {
+            assert!(!runs_until_stopped(command(waited).as_ref()), "{waited:?}");
+        }
+    }
+
+    #[test]
+    fn no_color_stays_out_of_task_passthrough_args() {
+        let raw = args(&["-E", "task", "install", "--", "--threshold", "85"]);
+        assert_eq!(elevated_args(raw.clone(), false), raw);
+        let plain = elevated_args(raw, true);
+        assert_eq!(plain[0], "--no-color");
+        assert_eq!(plain.last().map(String::as_str), Some("85"));
+    }
+
+    #[test]
+    fn broken_config_only_blocks_commands_that_need_it() {
+        for repair in ["path", "init", "reset"] {
+            assert!(tolerates_broken_config(command(&["config", repair]).as_ref()));
+        }
+        assert!(!tolerates_broken_config(command(&["config", "show"]).as_ref()));
+        assert!(!tolerates_broken_config(command(&["clean"]).as_ref()));
+    }
 }

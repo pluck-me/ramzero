@@ -10,7 +10,12 @@ const OPEN_EXISTING: u32 = 3;
 const DRIVE_REMOVABLE_TYPE: u32 = 2;
 const DRIVE_FIXED_TYPE: u32 = 3;
 const DRIVE_RAMDISK_TYPE: u32 = 6;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_WRITE_PROTECT: u32 = 19;
+const ERROR_NOT_READY: u32 = 21;
+const ERROR_SHARING_VIOLATION: u32 = 32;
 const ERROR_MORE_DATA: u32 = 234;
+const ERROR_NO_MEDIA_IN_DRIVE: u32 = 1112;
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -80,6 +85,29 @@ pub struct VolumeFlushReport {
     pub items: Vec<VolumeFlushItem>,
 }
 
+/// The volume has nothing to flush right now (read-only, empty reader, locked): skip, don't fail.
+fn is_unavailable(err: u32) -> bool {
+    matches!(
+        err,
+        ERROR_WRITE_PROTECT | ERROR_NOT_READY | ERROR_SHARING_VIOLATION | ERROR_NO_MEDIA_IN_DRIVE
+    )
+}
+
+/// Error for a run in which no volume could be flushed; only a real access denial blames elevation.
+fn all_failed_error(first_failure: u32) -> MemError {
+    if first_failure == ERROR_ACCESS_DENIED {
+        MemError::InsufficientPrivileges {
+            operation: "Flush Volume Cache",
+            required: "Administrator access to raw volume handles",
+        }
+    } else {
+        MemError::Win32 {
+            operation: "Flush Volume Cache",
+            code: first_failure,
+        }
+    }
+}
+
 /// Enumerate all mounted fixed/removable/ramdisk volumes and flush their modified file cache buffers.
 pub fn flush_all_volume_caches() -> Result<VolumeFlushReport> {
     let mut volume_buf = [0u16; 1024];
@@ -99,6 +127,8 @@ pub fn flush_all_volume_caches() -> Result<VolumeFlushReport> {
         failed_count: 0,
         items: Vec::with_capacity(8),
     };
+
+    let mut first_failure: Option<u32> = None;
 
     // Reusable stack buffer for GetVolumePathNamesForVolumeNameW (avoids heap alloc per volume)
     let mut mount_buf = [0u16; 512];
@@ -149,11 +179,11 @@ pub fn flush_all_volume_caches() -> Result<VolumeFlushReport> {
 
             if hvol == INVALID_HANDLE_VALUE || hvol.is_null() {
                 let err = unsafe { GetLastError() };
-                // Error 5 = Access Denied, 21 = Device Not Ready, 19 = Write Protected, 32 = Sharing Violation
-                if matches!(err, 19 | 21 | 32) {
+                if is_unavailable(err) {
                     report.skipped_count += 1;
                 } else {
                     report.failed_count += 1;
+                    first_failure.get_or_insert(err);
                 }
                 report.items.push(VolumeFlushItem {
                     volume_guid: vol_with_slash,
@@ -180,7 +210,12 @@ pub fn flush_all_volume_caches() -> Result<VolumeFlushReport> {
                         skipped_reason: None,
                     });
                 } else {
-                    report.failed_count += 1;
+                    if is_unavailable(err) {
+                        report.skipped_count += 1;
+                    } else {
+                        report.failed_count += 1;
+                        first_failure.get_or_insert(err);
+                    }
                     report.items.push(VolumeFlushItem {
                         volume_guid: vol_with_slash,
                         mount_points,
@@ -201,14 +236,10 @@ pub fn flush_all_volume_caches() -> Result<VolumeFlushReport> {
 
     drop(find_guard);
 
-    if report.flushed_count == 0 && report.failed_count > 0 {
-        return Err(MemError::InsufficientPrivileges {
-            operation: "Flush Volume Cache",
-            required: "Administrator access to raw volume handles",
-        });
+    match first_failure {
+        Some(err) if report.flushed_count == 0 => Err(all_failed_error(err)),
+        _ => Ok(report),
     }
-
-    Ok(report)
 }
 
 fn get_mount_points(volume_name_wide: &[u16], buf: &mut [u16; 512]) -> Vec<String> {
@@ -268,4 +299,32 @@ fn parse_mount_points(slice: &[u16]) -> Vec<String> {
         mounts.push(String::from_utf16_lossy(part));
     }
     mounts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mount_point_multi_sz_parsing_is_bounded() {
+        let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert_eq!(parse_mount_points(&wide("C:\\\0D:\\m\\\0\0junk")), ["C:\\", "D:\\m\\"]);
+        assert_eq!(parse_mount_points(&wide("C:\\")), ["C:\\"]);
+        assert!(parse_mount_points(&[]).is_empty());
+        assert!(parse_mount_points(&[0, 0]).is_empty());
+    }
+
+    #[test]
+    fn failures_are_classified_by_their_real_cause() {
+        for code in [19, 21, 32, 1112] {
+            assert!(is_unavailable(code), "{code}");
+        }
+        assert!(!is_unavailable(ERROR_ACCESS_DENIED));
+        assert!(matches!(
+            all_failed_error(ERROR_ACCESS_DENIED),
+            MemError::InsufficientPrivileges { .. }
+        ));
+        // ERROR_IO_DEVICE must surface instead of being reported as a missing-admin problem.
+        assert!(matches!(all_failed_error(1117), MemError::Win32 { code: 1117, .. }));
+    }
 }

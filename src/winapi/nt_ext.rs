@@ -153,7 +153,7 @@ fn resolve_set_process_information() -> Result<SetProcessInformationFn> {
         if hmod.is_null() {
             return None;
         }
-        let proc_ptr = GetProcAddress(hmod, b"SetProcessInformation\0".as_ptr());
+        let proc_ptr = GetProcAddress(hmod, c"SetProcessInformation".as_ptr().cast());
         if proc_ptr.is_null() {
             None
         } else {

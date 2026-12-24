@@ -23,6 +23,8 @@ fn write_escaped_tail(out: &mut String, s: &str, mut last: usize) {
                 b'\n' => out.push_str("\\n"),
                 b'\r' => out.push_str("\\r"),
                 b'\t' => out.push_str("\\t"),
+                0x08 => out.push_str("\\b"),
+                0x0c => out.push_str("\\f"),
                 _ => {
                     out.push_str("\\u00");
                     out.push(HEX[(b >> 4) as usize]);
@@ -105,8 +107,8 @@ pub fn opt_u32(v: Option<u32>) -> String {
     }
 }
 
-/// Locate `"<key>":` in `line` without heap-allocating a search needle,
-/// returning the slice immediately following `:`.
+/// Locate `"<key>":` (whitespace before `:` allowed) in `line` without heap-allocating
+/// a search needle, returning the slice immediately following `:`.
 fn find_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let bytes = line.as_bytes();
     let klen = key.len();
@@ -118,12 +120,10 @@ fn find_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
         let rel = line[offset..].find(key)?;
         let pos = offset + rel;
         let after = pos + klen;
-        if pos > 0
-            && bytes[pos - 1] == b'"'
-            && after + 1 < bytes.len()
-            && bytes[after] == b'"'
-            && bytes[after + 1] == b':'
-        {
+        let value = line[after..]
+            .strip_prefix('"')
+            .and_then(|s| s.trim_start().strip_prefix(':'));
+        if let (true, Some(value)) = (pos > 0 && bytes[pos - 1] == b'"', value) {
             // Ensure the opening quote is not escaped (e.g. `\"key\":` inside a string value).
             let mut bs = 0usize;
             let mut p = pos - 1;
@@ -132,7 +132,7 @@ fn find_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
                 p -= 1;
             }
             if (bs & 1) == 0 {
-                return Some(&line[after + 2..]);
+                return Some(value);
             }
         }
         offset = pos + 1;
@@ -141,6 +141,28 @@ fn find_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
         }
     }
     None
+}
+
+/// Four hex digits of a `\uXXXX` escape starting at `at`.
+fn hex4(s: &str, at: usize) -> Option<u32> {
+    let digits = s.as_bytes().get(at..at + 4)?;
+    if !digits.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    u32::from_str_radix(&s[at..at + 4], 16).ok()
+}
+
+/// Decode the `\uXXXX` escape (or surrogate pair) at `at`, returning the char and bytes consumed.
+/// Unpaired surrogates become U+FFFD.
+fn decode_unicode_escape(s: &str, at: usize) -> Option<(char, usize)> {
+    let hi = hex4(s, at + 2)?;
+    if (0xD800..0xDC00).contains(&hi) && s.as_bytes().get(at + 6..at + 8) == Some(b"\\u") {
+        if let Some(lo) = hex4(s, at + 8).filter(|lo| (0xDC00..0xE000).contains(lo)) {
+            let code = 0x1_0000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+            return char::from_u32(code).map(|ch| (ch, 12));
+        }
+    }
+    Some((char::from_u32(hi).unwrap_or(char::REPLACEMENT_CHARACTER), 6))
 }
 
 fn decode_str_body(rest: &str, out: &mut String) -> bool {
@@ -183,15 +205,18 @@ fn decode_str_body(rest: &str, out: &mut String) -> bool {
                     out.push('\t');
                     i += 2;
                 }
-                b'u' if i + 5 < bytes.len()
-                    && bytes[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit) =>
-                {
-                    if let Some(ch) = u32::from_str_radix(&rest[i + 2..i + 6], 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                    {
+                b'b' => {
+                    out.push('\u{8}');
+                    i += 2;
+                }
+                b'f' => {
+                    out.push('\u{c}');
+                    i += 2;
+                }
+                b'u' => {
+                    if let Some((ch, used)) = decode_unicode_escape(rest, i) {
                         out.push(ch);
-                        i += 6;
+                        i += used;
                     } else {
                         out.push('u');
                         i += 2;
@@ -276,28 +301,33 @@ pub fn extract_str(line: &str, key: &str) -> Option<String> {
     }
 }
 
+/// Bare JSON token (number, `true`, `null`, ...) up to the next delimiter.
 #[inline]
-pub fn extract_u64(line: &str, key: &str) -> Option<u64> {
-    let rest = find_value(line, key)?.trim_start();
+fn bare_token(rest: &str) -> &str {
+    let rest = rest.trim_start();
     let end = rest
-        .as_bytes()
-        .iter()
-        .position(|&b| !b.is_ascii_digit())
+        .find(|c: char| matches!(c, ',' | '}' | ']') || c.is_ascii_whitespace())
         .unwrap_or(rest.len());
-    rest[..end].parse().ok()
+    &rest[..end]
 }
 
+/// Parse an unsigned integer value; anything else in the token (`-5`, `1.5`, `12abc`) is `None`.
+#[inline]
+pub fn extract_u64(line: &str, key: &str) -> Option<u64> {
+    let token = bare_token(find_value(line, key)?);
+    if !token.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    token.parse().ok()
+}
+
+/// Parse a finite number; `NaN`, `inf` and overflowing literals are not JSON numbers and yield `None`.
 #[inline]
 pub fn extract_f64(line: &str, key: &str) -> Option<f64> {
-    let rest = find_value(line, key)?.trim_start();
-    let end = rest
-        .as_bytes()
-        .iter()
-        .position(|&b| {
-            !(b.is_ascii_digit() || b == b'.' || b == b'-' || b == b'+' || b == b'e' || b == b'E')
-        })
-        .unwrap_or(rest.len());
-    rest[..end].parse().ok()
+    bare_token(find_value(line, key)?)
+        .parse()
+        .ok()
+        .filter(|v: &f64| v.is_finite())
 }
 
 #[cfg(test)]
@@ -330,5 +360,57 @@ mod tests {
         assert_eq!(opt_u64(None), "null");
         assert_eq!(opt_i64(Some(-3)), "-3");
         assert_eq!(opt_u32(None), "null");
+    }
+
+    #[test]
+    fn every_control_char_is_escaped_and_roundtrips() {
+        for b in 0u8..0x20 {
+            let raw = format!("a{}z", b as char);
+            let line = format!("{{\"k\":{}}}", escape(&raw));
+            assert!(line.bytes().all(|c| c >= 0x20), "raw control byte {b:#x}");
+            assert_eq!(extract_str(&line, "k").as_deref(), Some(raw.as_str()));
+        }
+        assert_eq!(escape("\u{8}\u{c}\u{1f}"), r#""\b\f\u001f""#);
+    }
+
+    #[test]
+    fn decodes_surrogate_pairs_and_replaces_lone_surrogates() {
+        let decode = |s: &str| extract_str(&format!("{{\"k\":\"{s}\"}}"), "k").unwrap();
+        assert_eq!(decode(r"x\ud83e\udd80y"), "x🦀y");
+        assert_eq!(decode(r"\ud83ez"), "\u{FFFD}z");
+        assert_eq!(decode(r"\ud83e\u0041"), "\u{FFFD}A");
+        assert_eq!(decode(r"\udd80"), "\u{FFFD}");
+        assert_eq!(decode(r"\/\u00e9"), "/é");
+    }
+
+    #[test]
+    fn whitespace_around_colon_is_accepted() {
+        let line = "{ \"s\" : \"v\" , \"n\" :\t7 , \"f\"\t: 1.5 }";
+        assert_eq!(extract_str(line, "s").as_deref(), Some("v"));
+        assert_eq!(extract_u64(line, "n"), Some(7));
+        assert_eq!(extract_f64(line, "f"), Some(1.5));
+    }
+
+    #[test]
+    fn malformed_numbers_are_rejected() {
+        let line = r#"{"a":-5,"b":1.5,"c":12abc,"d":99999999999999999999999,"e":"7","f":1e999,"g":inf,"h":NaN,"i":}"#;
+        for key in ["a", "b", "c", "d", "e", "f", "g", "h", "i"] {
+            assert_eq!(extract_u64(line, key), None, "{key}");
+        }
+        for key in ["c", "e", "f", "g", "h", "i"] {
+            assert_eq!(extract_f64(line, key), None, "{key}");
+        }
+    }
+
+    #[test]
+    fn truncated_input_never_panics() {
+        let full = r#"{"ké":"a\"\\\ud83e\udd80é","k":"日\u00e9","n":12}"#;
+        for (end, _) in full.char_indices() {
+            let part = &full[..end];
+            for key in ["ké", "k", "n", ""] {
+                let _ = (extract_str(part, key), extract_u64(part, key));
+                let _ = (extract_f64(part, key), has_str_key(part, key));
+            }
+        }
     }
 }

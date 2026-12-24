@@ -7,6 +7,8 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+const MAX_GUARD_MB: u32 = 1_048_576;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prefs {
     pub dark: bool,
@@ -54,7 +56,7 @@ impl Prefs {
             standby_guard_mb: cfg
                 .daemon
                 .standby_threshold_mb
-                .map_or(0, |v| v.min(u64::from(u32::MAX)) as u32),
+                .map_or(0, |v| v.min(MAX_GUARD_MB.into()) as u32),
             cooldown_secs: cfg.daemon.cooldown_secs.min(3600) as u32,
             warning: percent(cfg.display.warning_percent),
             danger: percent(cfg.display.danger_percent),
@@ -75,17 +77,28 @@ impl Prefs {
 
     pub fn load(path: &Path, cfg: &AppConfig) -> Self {
         let mut prefs = Self::defaults(cfg);
-        if let Ok(raw) = std::fs::read_to_string(path) {
-            prefs.restore(&raw, cfg);
+        // Lossy, so one stray byte from an ANSI editor cannot discard every other setting.
+        if let Ok(raw) = std::fs::read(path) {
+            prefs.restore(&String::from_utf8_lossy(&raw), cfg);
         }
         prefs
     }
 
+    /// Replace the file in one step: the last save happens while Windows is shutting down, and
+    /// a half-written file would lose every setting.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, self.serialize())
+        let text = self.serialize();
+        let staged = path.with_extension("ini.tmp");
+        let replaced = std::fs::write(&staged, &text).and_then(|()| std::fs::rename(&staged, path));
+        if replaced.is_err() {
+            // A scanner or sync client may hold the old file open without delete sharing.
+            let _ = std::fs::remove_file(&staged);
+            return std::fs::write(path, text);
+        }
+        Ok(())
     }
 
     /// Layer a saved `gui.ini` over the defaults. A `daemon.interval_secs` that changed in the
@@ -102,7 +115,9 @@ impl Prefs {
 
     /// Unknown keys and malformed values are ignored so a damaged file never blocks startup.
     pub fn apply(&mut self, raw: &str) {
-        for line in raw.lines() {
+        let mut listed_regions = false;
+        let mut named_preset = false;
+        for line in raw.trim_start_matches('\u{feff}').lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
@@ -115,14 +130,23 @@ impl Prefs {
                 "show_health" => self.show_health = flag(self.show_health),
                 "confirm" => self.confirm = flag(self.confirm),
                 "regions" => {
-                    self.regions = value.split(',').filter_map(MemoryRegion::from_slug).collect();
+                    let listed: Vec<MemoryRegion> =
+                        value.split(',').filter_map(MemoryRegion::from_slug).collect();
+                    // An empty list is a valid choice; an unreadable one is not.
+                    if value.is_empty() || !listed.is_empty() {
+                        self.regions = in_kernel_order(|r| listed.contains(&r));
+                        listed_regions = true;
+                    }
                 }
-                "preset" => self.preset = CleanPreset::from_name(value),
+                "preset" => {
+                    self.preset = CleanPreset::from_name(value);
+                    named_preset = true;
+                }
                 "above" => self.above = number(self.above, 99),
                 "every" => self.every = number(self.every, 1440),
                 "config_every" => self.config_every = number(self.config_every, 1440),
                 "standby_guard_mb" => {
-                    self.standby_guard_mb = number(self.standby_guard_mb, 1_048_576);
+                    self.standby_guard_mb = number(self.standby_guard_mb, MAX_GUARD_MB);
                 }
                 "cooldown_secs" => self.cooldown_secs = number(self.cooldown_secs, 3600),
                 "warning" => self.warning = number(self.warning, 100),
@@ -141,10 +165,16 @@ impl Prefs {
                 "position" => {
                     self.position = value
                         .split_once(',')
-                        .and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)));
+                        .and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?)));
                 }
                 _ => {}
             }
+        }
+        // A preset label must always describe the checked areas.
+        match self.preset {
+            Some(preset) if named_preset => self.regions = preset.regions(),
+            Some(_) if listed_regions => self.preset = None,
+            _ => {}
         }
     }
 
@@ -190,19 +220,20 @@ impl Prefs {
     /// Check or uncheck one area, keeping kernel execution order.
     pub fn toggle_region(&mut self, region: MemoryRegion) {
         let checked = self.regions.contains(&region);
-        self.regions = MemoryRegion::all_variants()
-            .iter()
-            .copied()
-            .filter(|r| {
-                if *r == region {
-                    !checked
-                } else {
-                    self.regions.contains(r)
-                }
-            })
-            .collect();
+        self.regions = in_kernel_order(|r| {
+            if r == region {
+                !checked
+            } else {
+                self.regions.contains(&r)
+            }
+        });
         self.preset = None;
     }
+}
+
+fn in_kernel_order(keep: impl Fn(MemoryRegion) -> bool) -> Vec<MemoryRegion> {
+    let all = MemoryRegion::all_variants().iter().copied();
+    all.filter(|&r| keep(r)).collect()
 }
 
 /// The config's `daemon.interval_secs` as whole minutes (rounded up), 0 when unset.
@@ -309,6 +340,8 @@ pub struct AutoClean {
     armed: bool,
     last: Option<Instant>,
     interval_anchor: Instant,
+    /// Interval the anchor belongs to; a different setting restarts the countdown.
+    every: Option<u32>,
 }
 
 impl AutoClean {
@@ -317,17 +350,13 @@ impl AutoClean {
             armed: true,
             last: None,
             interval_anchor: now,
+            every: None,
         }
     }
 
     /// Record any cleanup (manual or automatic) so automatic runs back off.
     pub fn cleaned(&mut self, now: Instant) {
         self.last = Some(now);
-        self.interval_anchor = now;
-    }
-
-    /// Restart the interval countdown after the interval setting changes.
-    pub fn reset_interval(&mut self, now: Instant) {
         self.interval_anchor = now;
     }
 
@@ -339,6 +368,11 @@ impl AutoClean {
         ram_percent: f64,
         standby_bytes: Option<u64>,
     ) -> Option<Trigger> {
+        if self.every.replace(prefs.every).is_some_and(|old| old != prefs.every) {
+            self.interval_anchor = now;
+        }
+        // With no area checked these runs would only report "0 B released" over and over.
+        let has_areas = !prefs.regions.is_empty();
         let above = f64::from(prefs.above);
         if ram_percent < (above - hysteresis).max(0.0) {
             self.armed = true;
@@ -349,7 +383,7 @@ impl AutoClean {
             elapsed.is_none_or(|e| e >= Duration::from_secs(prefs.cooldown_secs.max(1).into()));
 
         if cooled {
-            if prefs.above > 0 && ram_percent >= above && (self.armed || retrigger) {
+            if has_areas && prefs.above > 0 && ram_percent >= above && (self.armed || retrigger) {
                 self.armed = false;
                 return Some(Trigger::Threshold);
             }
@@ -359,7 +393,7 @@ impl AutoClean {
             }
         }
         let every = Duration::from_secs(u64::from(prefs.every) * 60);
-        (prefs.every > 0 && now.saturating_duration_since(self.interval_anchor) >= every)
+        (has_areas && prefs.every > 0 && now.saturating_duration_since(self.interval_anchor) >= every)
             .then_some(Trigger::Interval)
     }
 }
@@ -416,6 +450,90 @@ mod tests {
             auto.decide(&Prefs::defaults(&cfg), 5.0, later, 10.0, None),
             Some(Trigger::Interval)
         );
+    }
+
+    #[test]
+    fn enabling_or_changing_the_interval_starts_a_fresh_countdown() {
+        let mut prefs = Prefs::defaults(&AppConfig::default());
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut auto = AutoClean::new(start);
+        assert_eq!(auto.decide(&prefs, 5.0, at(3600), 10.0, None), None);
+
+        prefs.every = 1;
+        assert_eq!(auto.decide(&prefs, 5.0, at(3601), 10.0, None), None);
+        assert_eq!(auto.decide(&prefs, 5.0, at(3660), 10.0, None), None);
+        assert_eq!(
+            auto.decide(&prefs, 5.0, at(3661), 10.0, None),
+            Some(Trigger::Interval)
+        );
+
+        prefs.regions.clear();
+        prefs.above = 50;
+        assert_eq!(auto.decide(&prefs, 5.0, at(9999), 99.0, None), None);
+    }
+
+    #[test]
+    fn one_minute_interval_repeats_even_with_a_longer_cooldown() {
+        let cfg =
+            AppConfig::from_toml("[daemon]\ninterval_secs = 60\ncooldown_secs = 300\n").unwrap();
+        let prefs = Prefs::defaults(&cfg);
+        let start = Instant::now();
+        let mut auto = AutoClean::new(start);
+        for minute in 1..=5 {
+            let now = start + Duration::from_secs(60 * minute);
+            assert_eq!(
+                auto.decide(&prefs, 5.0, now, 10.0, None),
+                Some(Trigger::Interval)
+            );
+            auto.cleaned(now);
+        }
+    }
+
+    #[test]
+    fn saving_replaces_the_file_and_leaves_no_temporary_behind() {
+        let dir = std::env::temp_dir().join(format!("ramzero-prefs-{}", std::process::id()));
+        let path = dir.join("gui.ini");
+        let cfg = AppConfig::from_toml("[daemon]\ninterval_secs = 60\n").unwrap();
+        let mut prefs = Prefs::defaults(&cfg);
+        prefs.save(&path).unwrap();
+        // Switching the configured timer off in the GUI must survive a restart.
+        prefs.every = 0;
+        prefs.warning = 55;
+        prefs.save(&path).unwrap();
+        assert_eq!(Prefs::load(&path, &cfg), prefs);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        // A byte order mark and a stray ANSI byte only affect the line they are on.
+        let mut raw = b"\xEF\xBB\xBFdark=false\nnote=\xE9\n".to_vec();
+        raw.extend_from_slice(b"every=15\nconfig_every=1\n");
+        std::fs::write(&path, raw).unwrap();
+        let loaded = Prefs::load(&path, &cfg);
+        assert_eq!((loaded.dark, loaded.every), (false, 15));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn restored_areas_always_match_the_preset_label() {
+        let fresh = || Prefs::defaults(&AppConfig::default());
+
+        let mut prefs = fresh();
+        prefs.apply("preset=full\n");
+        assert_eq!(prefs.regions, CleanPreset::Full.regions());
+
+        let mut prefs = fresh();
+        prefs.apply("regions=standby-list,dns-cache,standby-list\npreset=custom\n");
+        assert_eq!(prefs.preset, None);
+        assert_eq!(
+            prefs.regions,
+            vec![MemoryRegion::DnsCache, MemoryRegion::StandbyList]
+        );
+
+        let mut prefs = fresh();
+        prefs.apply("regions=???\n");
+        assert_eq!(prefs, fresh());
+        prefs.apply("regions=\npreset=custom\n");
+        assert!(prefs.regions.is_empty());
     }
 
     #[test]
@@ -490,6 +608,7 @@ mod tests {
 
         prefs.standby_guard_mb = 0;
         prefs.every = 5;
+        auto.decide(&prefs, 5.0, at(100), 10.0, None);
         assert_eq!(auto.decide(&prefs, 5.0, at(399), 10.0, None), None);
         assert_eq!(
             auto.decide(&prefs, 5.0, at(400), 10.0, None),

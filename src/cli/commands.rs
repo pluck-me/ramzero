@@ -128,18 +128,21 @@ impl fmt::Display for DisplayDuration {
     }
 }
 
-struct DisplayTrunc<'a>(&'a str, usize);
+/// Text cut to at most `.1` characters. Control characters are replaced, so a process name
+/// cannot inject terminal escape sequences.
+pub(super) struct DisplayTrunc<'a>(pub(super) &'a str, pub(super) usize);
 
 impl fmt::Display for DisplayTrunc<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.0.len() <= self.1 || self.0.chars().count() <= self.1 {
-            return f.pad(self.0);
-        }
+        let cut = self.0.chars().count() > self.1;
+        let keep = self.1.saturating_sub(usize::from(cut));
         let mut sb = StackBuf::<160>::new();
-        for c in self.0.chars().take(self.1.saturating_sub(1)) {
-            let _ = sb.write_char(c);
+        for c in self.0.chars().take(keep) {
+            let _ = sb.write_char(if c.is_control() { '?' } else { c });
         }
-        let _ = sb.write_char('…');
+        if cut && self.1 > 0 {
+            let _ = sb.write_char('…');
+        }
         f.pad(sb.as_str())
     }
 }
@@ -811,6 +814,19 @@ pub fn cmd_gui(args: &GuiOptions, config: Option<&Path>) -> Result<()> {
     ui::spawn_gui(&options)
 }
 
+/// Replace the global WorkingSet region, which empties every process, with the per-process
+/// trim that honors exclusions and foreground protection.
+fn use_smart_working_set(regions: &mut Vec<MemoryRegion>) {
+    let mut has_smart = regions.contains(&MemoryRegion::SmartWorkingSet);
+    regions.retain_mut(|region| {
+        if *region != MemoryRegion::WorkingSet {
+            return true;
+        }
+        *region = MemoryRegion::SmartWorkingSet;
+        !std::mem::replace(&mut has_smart, true)
+    });
+}
+
 pub fn cmd_clean(args: &CleanArgs, cfg: &AppConfig, use_color: bool) -> Result<()> {
     let (
         preset_label,
@@ -870,15 +886,8 @@ pub fn cmd_clean(args: &CleanArgs, cfg: &AppConfig, use_color: bool) -> Result<(
 
     // If user explicitly asked for foreground protection or exclusions alongside global WorkingSet,
     // upgrade WorkingSet -> SmartWorkingSet so those protections are honored.
-    if (args.protect_foreground || !args.exclude.is_empty())
-        && regions.contains(&MemoryRegion::WorkingSet)
-        && !regions.contains(&MemoryRegion::SmartWorkingSet)
-    {
-        for r in &mut regions {
-            if *r == MemoryRegion::WorkingSet {
-                *r = MemoryRegion::SmartWorkingSet;
-            }
-        }
+    if args.protect_foreground || !args.exclude.is_empty() {
+        use_smart_working_set(&mut regions);
     }
 
     let req = CleanRequest {
@@ -891,7 +900,8 @@ pub fn cmd_clean(args: &CleanArgs, cfg: &AppConfig, use_color: bool) -> Result<(
         excluded_processes: excluded,
         trim_min_mb: args.min_mb.unwrap_or(cfg.clean.trim_min_mb),
         hard_trim: args.hard_trim || default_hard_trim,
-        passes: args.passes.unwrap_or(default_passes).max(1),
+        // Same range as `--passes`; the configured value is not range-checked on load.
+        passes: args.passes.unwrap_or(default_passes).clamp(1, 10),
         non_admin_fallback: !args.no_fallback,
         adaptive_drain_ms: args.adaptive_drain_ms.unwrap_or(default_adaptive_drain_ms),
     };
@@ -1193,8 +1203,10 @@ pub fn cmd_trim(args: &TrimArgs, cfg: &AppConfig, use_color: bool) -> Result<()>
         out.push('\n');
     }
 
-    if shown == 0 {
+    if shown == 0 && report.items.is_empty() {
         out.push_str("  (No matching processes met the criteria)\n");
+    } else if shown == 0 {
+        out.push_str("  (Nothing trimmed; use --all to list skipped and denied processes)\n");
     }
 
     write_rule(&mut out, 88, use_color);
@@ -1519,7 +1531,11 @@ pub fn cmd_history(args: &HistoryArgs, cfg: &AppConfig, use_color: bool) -> Resu
     if args.clear {
         store.clear()?;
         let mut out = String::with_capacity(128);
-        let _ = writeln!(out, "Cleared cleanup history ({}).", store.path().display());
+        if args.json {
+            write_json_history_cleared(&mut out, store.path());
+        } else {
+            let _ = writeln!(out, "Cleared cleanup history ({}).", store.path().display());
+        }
         return flush_stdout(&out);
     }
 
@@ -1566,7 +1582,7 @@ pub fn cmd_history(args: &HistoryArgs, cfg: &AppConfig, use_color: bool) -> Resu
     out.push(' ');
     write_styled(&mut out, BOLD, use_color, format_args!("{:>12}", "Reclaimed"));
     out.push(' ');
-    write_styled(&mut out, BOLD, use_color, format_args!("{:>15}", "RAM % Change"));
+    write_styled(&mut out, BOLD, use_color, format_args!("{:>16}", "RAM % Change"));
     out.push(' ');
     write_styled(&mut out, BOLD, use_color, format_args!("{:>8}", "Time"));
     out.push_str("  ");
@@ -1979,21 +1995,7 @@ fn write_indent(out: &mut String, mut spaces: usize) {
 }
 
 fn write_json_str(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+    crate::json::write_escaped(out, s);
 }
 
 #[inline]
@@ -2466,6 +2468,12 @@ fn write_json_process_list(out: &mut String, procs: &[ProcessMemoryInfo]) {
     out.push(']');
 }
 
+fn write_json_history_cleared(out: &mut String, path: &Path) {
+    out.push_str("{\n  \"cleared\": true,\n  \"path\": ");
+    write_json_str(out, &path.to_string_lossy());
+    out.push_str("\n}\n");
+}
+
 fn write_json_history(
     out: &mut String,
     stats: &HistoryStats,
@@ -2523,4 +2531,212 @@ fn write_json_history(
         out.push('\n');
     }
     out.push_str("  ]\n}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Strict JSON syntax check: consumes one value and returns what follows it.
+    fn json_value(s: &str) -> Option<&str> {
+        let s = s.trim_start();
+        let rest = match s.chars().next()? {
+            '{' => json_items(&s[1..], '}', |item| {
+                let rest = json_string(item.trim_start())?.trim_start();
+                json_value(rest.strip_prefix(':')?)
+            })?,
+            '[' => json_items(&s[1..], ']', json_value)?,
+            '"' => json_string(s)?,
+            '-' | '0'..='9' => {
+                let end = s
+                    .find(|c: char| !matches!(c, '-' | '+' | '.' | 'e' | 'E' | '0'..='9'))
+                    .unwrap_or(s.len());
+                s[..end].parse::<f64>().ok()?;
+                &s[end..]
+            }
+            _ => ["true", "false", "null"]
+                .iter()
+                .find_map(|word| s.strip_prefix(word))?,
+        };
+        Some(rest)
+    }
+
+    fn json_items<'a>(
+        s: &'a str,
+        close: char,
+        item: impl Fn(&'a str) -> Option<&'a str>,
+    ) -> Option<&'a str> {
+        let mut rest = s.trim_start();
+        if let Some(done) = rest.strip_prefix(close) {
+            return Some(done);
+        }
+        loop {
+            rest = item(rest)?.trim_start();
+            match rest.strip_prefix(',') {
+                Some(next) => rest = next,
+                None => return rest.strip_prefix(close),
+            }
+        }
+    }
+
+    fn json_string(s: &str) -> Option<&str> {
+        let body = s.strip_prefix('"')?;
+        let mut chars = body.char_indices();
+        while let Some((idx, c)) = chars.next() {
+            match c {
+                '"' => return Some(&body[idx + 1..]),
+                '\\' => match chars.next()?.1 {
+                    '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {}
+                    'u' => {
+                        for _ in 0..4 {
+                            chars.next().filter(|(_, h)| h.is_ascii_hexdigit())?;
+                        }
+                    }
+                    _ => return None,
+                },
+                c if u32::from(c) < 0x20 => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    #[track_caller]
+    fn assert_json(text: &str) {
+        assert_eq!(json_value(text).map(str::trim), Some(""), "invalid JSON:\n{text}");
+    }
+
+    const WEIRD: &str = "a\"b\\c\n\t\u{1}\u{7f}é\u{202e}.exe";
+
+    #[test]
+    fn json_checker_rejects_broken_documents() {
+        for bad in ["[1,]", "{\"a\":1,}", "{\"a\" 1}", "[NaN]", "\"\n\"", "{\"a\":+}", "[", "\"\\x\""] {
+            assert_ne!(json_value(bad).map(str::trim), Some(""), "{bad}");
+        }
+    }
+
+    #[test]
+    fn process_and_trim_json_survive_empty_lists_and_weird_names() {
+        let mut out = String::new();
+        write_json_process_list(&mut out, &[]);
+        assert_json(&out);
+
+        let mut procs = ProcessScanner::new().scan().unwrap();
+        procs.truncate(3);
+        procs[0].name = WEIRD.to_string();
+        out.clear();
+        write_json_process_list(&mut out, &procs);
+        assert_json(&out);
+
+        let mut report = trim_processes(&TrimOptions {
+            pids: Vec::new(),
+            names: Vec::new(),
+            exclude_names: Vec::new(),
+            protect_foreground: true,
+            suspended_only: false,
+            hard_trim: false,
+            passes: 1,
+            min_ws_bytes: 0,
+            dry_run: true,
+        })
+        .unwrap();
+        report.items[0].name = WEIRD.to_string();
+        report.items[0].skipped_reason = Some(WEIRD.to_string());
+        out.clear();
+        write_json_trim_report(&mut out, &report);
+        assert_json(&out);
+
+        report.items.clear();
+        report.foreground_pid = None;
+        out.clear();
+        write_json_trim_report(&mut out, &report);
+        assert_json(&out);
+    }
+
+    #[test]
+    fn clean_health_and_history_json_survive_extreme_values() {
+        let mut report = execute_clean(&CleanRequest {
+            source: WEIRD.to_string(),
+            preset_label: WEIRD.to_string(),
+            regions: vec![MemoryRegion::DnsCache],
+            dry_run: true,
+            allow_freeze_regions: false,
+            protect_foreground: true,
+            excluded_processes: Vec::new(),
+            trim_min_mb: 32,
+            hard_trim: false,
+            passes: 1,
+            non_admin_fallback: false,
+            adaptive_drain_ms: 0,
+        })
+        .unwrap();
+        report.steps[0].delta_reclaimed_bytes = i64::MIN;
+        report.steps[0].detail = WEIRD.to_string();
+        report.standby_reclaimed_bytes = Some(-4096);
+        report.warnings = vec![WEIRD.to_string()];
+        report.before.physical.percent = f64::NAN;
+        report.after.physical.percent = f64::INFINITY;
+        report.before.pagefiles.clear();
+        report.before.page_lists = None;
+
+        let mut out = String::new();
+        write_json_clean_report(&mut out, &report);
+        assert_json(&out);
+        assert!(out.contains("\"delta_reclaimed_bytes\": -9223372036854775808"));
+
+        let entry = HistoryEntry::from_report(&report);
+        let missing = std::env::temp_dir().join("ramzero-no-such-dir").join("h.jsonl");
+        let stats = HistoryStore::open_at(missing.clone(), 1).stats().unwrap();
+        for (entries, count) in [(&[][..], 0), (&[entry.clone(), entry][..], 2)] {
+            out.clear();
+            write_json_history(&mut out, &stats, entries, count);
+            assert_json(&out);
+        }
+        out.clear();
+        write_json_history_cleared(&mut out, &missing);
+        assert_json(&out);
+
+        report.steps.clear();
+        report.warnings.clear();
+        out.clear();
+        write_json_clean_report(&mut out, &report);
+        assert_json(&out);
+
+        let snap = query_memory_snapshot().unwrap();
+        out.clear();
+        write_json_health_report(&mut out, &analyze_with_snapshot(&snap, &[]), false);
+        assert_json(&out);
+    }
+
+    #[test]
+    fn exclusions_remove_every_global_working_set_step() {
+        use MemoryRegion::{DnsCache, SmartWorkingSet, WorkingSet};
+        for (mut regions, expected) in [
+            (vec![WorkingSet, DnsCache], vec![SmartWorkingSet, DnsCache]),
+            (vec![WorkingSet, SmartWorkingSet], vec![SmartWorkingSet]),
+            (vec![SmartWorkingSet, WorkingSet], vec![SmartWorkingSet]),
+            (vec![WorkingSet, WorkingSet], vec![SmartWorkingSet]),
+            (vec![DnsCache], vec![DnsCache]),
+        ] {
+            use_smart_working_set(&mut regions);
+            assert_eq!(regions, expected);
+        }
+    }
+
+    #[test]
+    fn truncated_names_fit_and_cannot_emit_escapes() {
+        assert_eq!(DisplayTrunc("abc", 3).to_string(), "abc");
+        assert_eq!(DisplayTrunc("abcd", 3).to_string(), "ab…");
+        assert_eq!(DisplayTrunc("ééééé", 3).to_string(), "éé…");
+        assert_eq!(DisplayTrunc("abcd", 0).to_string(), "");
+        assert_eq!(DisplayTrunc("a\x1b[2J\u{9b}", 9).to_string(), "a?[2J?");
+        assert_eq!(format!("{:<5}|", DisplayTrunc("ab", 3)), "ab   |");
+    }
+
+    #[test]
+    fn signed_bytes_handle_extremes() {
+        assert_eq!(DisplayBytesSigned(0).to_string(), "0 B");
+        assert_eq!(DisplayBytesSigned(-2048).to_string(), "-2.0 KiB");
+        assert_eq!(DisplayBytesSigned(i64::MIN).to_string(), "-8388608.00 TiB");
+    }
 }

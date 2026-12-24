@@ -202,6 +202,9 @@ pub fn parse_duration_secs(input: &str) -> Result<u64, String> {
 
 #[inline]
 pub fn truncate(s: &str, max_len: usize) -> String {
+    if max_len == 0 {
+        return String::new();
+    }
     // Byte length is always >= char count, so short/ASCII strings return in O(1).
     if s.len() <= max_len {
         return s.to_owned();
@@ -289,5 +292,29 @@ mod tests {
         assert_eq!(truncate("日本語a", 3), "日本…");
         assert_eq!(progress_bar(50.0, 4, 70.0, 90.0, false), "[██░░]");
         assert_eq!(repeat_char('─', 4), "────");
+    }
+
+    #[test]
+    fn truncate_never_exceeds_the_requested_width() {
+        assert_eq!(truncate("abc", 0), "");
+        assert_eq!(truncate("", 0), "");
+        assert_eq!(truncate("abc", 1), "…");
+        for max in 0..8 {
+            assert!(truncate("a🦀日é본x", max).chars().count() <= max);
+        }
+    }
+
+    #[test]
+    fn numeric_extremes_do_not_panic() {
+        assert_eq!(format_bytes(u64::MAX), "16777216.00 TiB");
+        assert_eq!(format_bytes_signed(i64::MIN), "-8388608.00 TiB");
+        assert_eq!(format_bytes_signed(i64::MAX), "+8388608.00 TiB");
+        assert_eq!(progress_bar(f64::NAN, 2, 70.0, 90.0, false), "[░░]");
+        assert_eq!(progress_bar(f64::INFINITY, 2, 70.0, 90.0, false), "[██]");
+        assert_eq!(sparkline(&[f64::NAN, f64::NEG_INFINITY, f64::INFINITY]), "▁▁█");
+        assert_eq!(parse_duration_secs(&format!("{}h", u64::MAX)), Ok(u64::MAX));
+        for bad in ["", "ms", "s", "é", "5é", "-1s", "1.5m"] {
+            assert!(parse_duration_secs(bad).is_err(), "{bad}");
+        }
     }
 }

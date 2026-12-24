@@ -6,8 +6,9 @@ use crate::error::{MemError, Result};
 use std::borrow::Cow;
 use std::fmt::Write as FmtWrite;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Persistent configuration for RamZero (TOML format).
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -155,13 +156,40 @@ fn portable_exe_dir() -> Option<PathBuf> {
 }
 
 fn env_data_dir() -> PathBuf {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        return PathBuf::from(appdata).join("ramzero");
+    let dir = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(appdata) = dir("APPDATA") {
+        return appdata.join("ramzero");
     }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        return PathBuf::from(profile).join(".ramzero");
+    if let Some(profile) = dir("USERPROFILE") {
+        return profile.join(".ramzero");
     }
     PathBuf::from(".")
+}
+
+/// Replace `path` with `content` via a sibling temp file and rename, so a crash or full disk
+/// mid-write leaves the previous file intact. Symlinks are followed, not replaced.
+pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    static NEXT_ID: AtomicU32 = AtomicU32::new(0);
+
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut name = target
+        .file_name()
+        .ok_or_else(|| std::io::Error::from(ErrorKind::InvalidInput))?
+        .to_os_string();
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    name.push(format!(".{}.{id}.tmp", std::process::id()));
+    let tmp = target.with_file_name(name);
+
+    let result = fs::File::create(&tmp)
+        .and_then(|mut file| {
+            file.write_all(content)?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&tmp, &target));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 impl AppConfig {
@@ -199,7 +227,7 @@ impl AppConfig {
             fs::create_dir_all(parent)?;
         }
         let content = self.to_toml();
-        fs::write(path, content)?;
+        write_atomic(path, content.as_bytes())?;
         Ok(())
     }
 
@@ -260,10 +288,11 @@ impl AppConfig {
             "poll_interval_secs = {}",
             self.daemon.poll_interval_secs
         );
-        match self.daemon.ram_threshold_percent {
+        let defaults = Self::default();
+        match self.daemon.ram_threshold_percent.filter(|v| v.is_finite()) {
             Some(v) => {
                 out.push_str("ram_threshold_percent = ");
-                write_f64(&mut out, v);
+                write_f64(&mut out, v, v);
                 out.push('\n');
             }
             None => {
@@ -296,7 +325,11 @@ impl AppConfig {
         }
         let _ = writeln!(out, "cooldown_secs = {}", self.daemon.cooldown_secs);
         out.push_str("hysteresis_percent = ");
-        write_f64(&mut out, self.daemon.hysteresis_percent);
+        write_f64(
+            &mut out,
+            self.daemon.hysteresis_percent,
+            defaults.daemon.hysteresis_percent,
+        );
         out.push('\n');
         out.push_str("preset = ");
         write_toml_quoted(&mut out, self.daemon.preset.name());
@@ -318,10 +351,18 @@ impl AppConfig {
 
         out.push_str("[display]\n");
         out.push_str("warning_percent = ");
-        write_f64(&mut out, self.display.warning_percent);
+        write_f64(
+            &mut out,
+            self.display.warning_percent,
+            defaults.display.warning_percent,
+        );
         out.push('\n');
         out.push_str("danger_percent = ");
-        write_f64(&mut out, self.display.danger_percent);
+        write_f64(
+            &mut out,
+            self.display.danger_percent,
+            defaults.display.danger_percent,
+        );
         out.push('\n');
         let _ = writeln!(out, "color = {}", self.display.color);
 
@@ -721,29 +762,32 @@ fn parse_preset(val: &str, key: &str, line_no: usize) -> Result<CleanPreset> {
 
 fn parse_string_cow<'a>(val: &'a str, key: &str, line_no: usize) -> Result<Cow<'a, str>> {
     let t = val.trim();
-    if t.starts_with('"') {
-        if t.len() < 2 || !t.ends_with('"') {
-            return Err(MemError::Parse(format!(
-                "Line {}: unclosed string '{}' for '{}'",
-                line_no, t, key
-            )));
-        }
-        let inner = &t[1..t.len() - 1];
-        if !inner.as_bytes().contains(&b'\\') {
-            return Ok(Cow::Borrowed(inner));
-        }
-        return unescape_toml_string(inner, key, line_no).map(Cow::Owned);
+    let Some(quote) = t.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+        return Ok(Cow::Borrowed(t));
+    };
+    let body = &t[1..];
+    let bytes = body.as_bytes();
+    let mut end = 0usize;
+    while end < bytes.len() && bytes[end] != quote as u8 {
+        // Only basic strings have escapes; literal strings keep backslashes verbatim.
+        end += if quote == '"' && bytes[end] == b'\\' { 2 } else { 1 };
     }
-    if t.starts_with('\'') {
-        if t.len() < 2 || !t.ends_with('\'') {
-            return Err(MemError::Parse(format!(
-                "Line {}: unclosed literal string '{}' for '{}'",
-                line_no, t, key
-            )));
-        }
-        return Ok(Cow::Borrowed(&t[1..t.len() - 1]));
+    if end >= bytes.len() {
+        return Err(MemError::Parse(format!(
+            "Line {line_no}: unclosed string {t} for '{key}'"
+        )));
     }
-    Ok(Cow::Borrowed(t))
+    if end + 1 != bytes.len() {
+        return Err(MemError::Parse(format!(
+            "Line {line_no}: unexpected text after closing quote in {t} for '{key}'"
+        )));
+    }
+    let inner = &body[..end];
+    if quote == '"' && inner.contains('\\') {
+        unescape_toml_string(inner, key, line_no).map(Cow::Owned)
+    } else {
+        Ok(Cow::Borrowed(inner))
+    }
 }
 
 #[inline]
@@ -777,6 +821,26 @@ fn unescape_toml_string(inner: &str, key: &str, line_no: usize) -> Result<String
                 b'n' => out.push('\n'),
                 b'r' => out.push('\r'),
                 b't' => out.push('\t'),
+                b'b' => out.push('\u{8}'),
+                b'f' => out.push('\u{c}'),
+                kind @ (b'u' | b'U') => {
+                    let end = i + 2 + if kind == b'u' { 4 } else { 8 };
+                    let ch = inner
+                        .get(i + 2..end)
+                        .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                        .and_then(char::from_u32)
+                        .ok_or_else(|| {
+                            MemError::Parse(format!(
+                                "Line {}: invalid unicode escape in '{}'",
+                                line_no, key
+                            ))
+                        })?;
+                    out.push(ch);
+                    i = end;
+                    last = i;
+                    continue;
+                }
                 _ => {
                     let other = inner[i + 1..].chars().next().unwrap_or('?');
                     return Err(MemError::Parse(format!(
@@ -859,7 +923,7 @@ fn parse_str_array(val: &str, key: &str, line_no: usize) -> Result<Vec<String>> 
 
 #[inline]
 const fn is_toml_special(b: u8) -> bool {
-    matches!(b, b'"' | b'\\' | b'\n' | b'\r' | b'\t')
+    matches!(b, b'"' | b'\\' | 0x00..=0x1f | 0x7f)
 }
 
 fn write_toml_quoted(out: &mut String, s: &str) {
@@ -883,7 +947,9 @@ fn write_toml_quoted(out: &mut String, s: &str) {
                         b'\n' => out.push_str("\\n"),
                         b'\r' => out.push_str("\\r"),
                         b'\t' => out.push_str("\\t"),
-                        _ => {}
+                        _ => {
+                            let _ = write!(out, "\\u{b:04x}");
+                        }
                     }
                     last = i + 1;
                 }
@@ -912,8 +978,11 @@ fn write_toml_str_array(out: &mut String, items: &[String]) {
     out.push(']');
 }
 
+/// Write a float, substituting `fallback` for NaN/infinity, which the parser rejects
+/// (one such value would make the whole saved file unloadable).
 #[inline]
-fn write_f64(out: &mut String, v: f64) {
+fn write_f64(out: &mut String, v: f64, fallback: f64) {
+    let v = if v.is_finite() { v } else { fallback };
     if v.fract() == 0.0 {
         let _ = write!(out, "{:.1}", v);
     } else {
@@ -1035,5 +1104,81 @@ modified_threshold_mb = "none"
 "#;
         let parsed = AppConfig::from_toml(sample).expect("none sentinel should parse");
         assert_eq!(parsed.daemon.modified_threshold_mb, None);
+    }
+
+    #[test]
+    fn hash_and_brackets_inside_strings_are_not_syntax() {
+        let sample = "[clean]\r\nexcluded_processes = [\"a#1.exe\", 'b]#2.exe', \"q\\\"#,x\"] # real\r\n\
+                      passes = 2 # two\r\n[daemon]\r\npause_when_running = [ ]\r\n";
+        let cfg = AppConfig::from_toml(sample).unwrap();
+        assert_eq!(cfg.clean.excluded_processes, ["a#1.exe", "b]#2.exe", "q\"#,x"]);
+        assert_eq!(cfg.clean.passes, 2);
+        assert!(cfg.daemon.pause_when_running.is_empty());
+    }
+
+    #[test]
+    fn text_after_a_closing_quote_is_an_error() {
+        for bad in [
+            r#"["a" "b"]"#,
+            r#"["a"b"]"#,
+            r#"['a' 'b']"#,
+            r#"["a\"]"#,
+            r#"["""a"""]"#,
+            r#"["]"#,
+        ] {
+            let toml = format!("[clean]\nexcluded_processes = {bad}\n");
+            assert!(AppConfig::from_toml(&toml).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn control_and_unicode_escapes_roundtrip() {
+        let mut cfg = AppConfig::default();
+        cfg.clean.excluded_processes = vec!["\u{0}\u{8}\u{b}\u{c}\u{1b}\u{7f}é🦀.exe".into()];
+        let toml = cfg.to_toml();
+        assert!(toml.chars().all(|c| c == '\n' || !c.is_control()));
+        assert_eq!(AppConfig::from_toml(&toml).unwrap(), cfg);
+
+        let parsed =
+            AppConfig::from_toml("[clean]\nexcluded_processes = [\"\\u00e9\\U0001F980\\b\"]").unwrap();
+        assert_eq!(parsed.clean.excluded_processes, ["é🦀\u{8}"]);
+        for bad in ["\\u12", "\\uD800", "\\U00110000", "\\u+123", "\\u12é"] {
+            let toml = format!("[clean]\nexcluded_processes = [\"{bad}\"]");
+            assert!(AppConfig::from_toml(&toml).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn non_finite_floats_still_produce_a_loadable_file() {
+        let mut cfg = AppConfig::default();
+        cfg.daemon.ram_threshold_percent = Some(f64::NAN);
+        cfg.daemon.hysteresis_percent = f64::INFINITY;
+        cfg.display.warning_percent = f64::NAN;
+        cfg.display.danger_percent = f64::NEG_INFINITY;
+        let parsed = AppConfig::from_toml(&cfg.to_toml()).unwrap();
+        assert_eq!(parsed.daemon.ram_threshold_percent, None);
+        assert_eq!(parsed.daemon.hysteresis_percent, 5.0);
+        assert_eq!(parsed.display, DisplayConfig::default());
+    }
+
+    #[test]
+    fn save_replaces_atomically_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!("ramzero_cfg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("nested").join("config.toml");
+        let mut cfg = AppConfig::default();
+        cfg.save(&path).unwrap();
+        cfg.clean.passes = 4;
+        cfg.save(&path).unwrap();
+        assert_eq!(AppConfig::load(Some(&path)).unwrap().0, cfg);
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+
+        // A failed replacement (target is a directory) cleans up after itself.
+        let blocked = dir.join("blocked");
+        fs::create_dir_all(&blocked).unwrap();
+        assert!(cfg.save(&blocked).is_err());
+        assert!(blocked.is_dir());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -15,6 +15,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+// Events are moved once into the callback, never stored in bulk; boxing would only add allocations.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum DaemonEvent {
     Started {
@@ -51,6 +53,14 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
 ) -> Result<()> {
     let privs = enable_all_memory_privileges();
     let dcfg = &config.daemon;
+    // Zero (or a non-finite percentage) means "disabled", as in the GUI. Taken literally, a zero
+    // threshold is always exceeded and would clean on every cooldown expiry.
+    let ram_threshold = dcfg
+        .ram_threshold_percent
+        .filter(|th| th.is_finite() && *th > 0.0);
+    let standby_threshold_mb = dcfg.standby_threshold_mb.filter(|&mb| mb > 0);
+    let modified_threshold_mb = dcfg.modified_threshold_mb.filter(|&mb| mb > 0);
+    let interval_secs = dcfg.interval_secs.filter(|&iv| iv > 0);
     let history = if config.general.log_history {
         Some(HistoryStore::open(config.general.max_history_entries))
     } else {
@@ -66,9 +76,9 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
 
     on_event(DaemonEvent::Started {
         is_elevated: privs.is_elevated,
-        ram_threshold: dcfg.ram_threshold_percent,
-        standby_threshold_mb: dcfg.standby_threshold_mb,
-        interval_secs: dcfg.interval_secs,
+        ram_threshold,
+        standby_threshold_mb,
+        interval_secs,
         cooldown_secs: dcfg.cooldown_secs,
         self_ws_bytes: startup_ws,
     });
@@ -89,19 +99,10 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
     let poll = Duration::from_secs(dcfg.poll_interval_secs.max(1));
     let cooldown_dur = Duration::from_secs(dcfg.cooldown_secs);
     let retrigger_dur = Duration::from_secs(dcfg.cooldown_secs.max(1));
-    let rearm_threshold = dcfg
-        .ram_threshold_percent
-        .map(|th| (th - dcfg.hysteresis_percent).max(0.0));
-    let standby_threshold = dcfg
-        .standby_threshold_mb
-        .map(|mb| (mb, mb.saturating_mul(MIB)));
-    let modified_threshold = dcfg
-        .modified_threshold_mb
-        .map(|mb| (mb, mb.saturating_mul(MIB)));
-    let interval_cfg = dcfg
-        .interval_secs
-        .filter(|&iv| iv > 0)
-        .map(|iv| (iv, Duration::from_secs(iv)));
+    let rearm_threshold = ram_threshold.map(|th| (th - dcfg.hysteresis_percent).max(0.0));
+    let standby_threshold = standby_threshold_mb.map(|mb| (mb, mb.saturating_mul(MIB)));
+    let modified_threshold = modified_threshold_mb.map(|mb| (mb, mb.saturating_mul(MIB)));
+    let interval_cfg = interval_secs.map(|iv| (iv, Duration::from_secs(iv)));
     let has_pause_rules = !dcfg.pause_when_running.is_empty();
     let modified_drain_ms = dcfg.adaptive_drain_ms.max(500);
 
@@ -173,7 +174,7 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
 
         // 1. RAM % threshold trigger (respects cooldown and hysteresis)
         if cooldown_ok {
-            if let Some(th) = dcfg.ram_threshold_percent {
+            if let Some(th) = ram_threshold {
                 if phys_percent >= th && (threshold_armed || retrigger_fallback_ok) {
                     trigger_reason = Some(format!(
                         "Physical RAM {:.1}% >= threshold {:.1}%",
@@ -217,10 +218,12 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
         }
 
         // 4. Periodic interval trigger
+        let mut interval_due: Option<Duration> = None;
         if trigger_reason.is_none() {
             if let (Some((iv_secs, iv_dur)), Some(now)) = (interval_cfg, now) {
                 if now.saturating_duration_since(last_interval_clean) >= iv_dur {
                     trigger_reason = Some(format!("Scheduled interval ({}s) elapsed", iv_secs));
+                    interval_due = Some(iv_dur);
                 }
             }
         }
@@ -243,10 +246,15 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
                         reason.push(']');
                     }
 
+                    let (regions, allow_freeze) = escalated_regions(
+                        escalated_preset,
+                        dcfg.allow_freeze_regions,
+                        custom_trigger.map_or(&[], |(_, targeted, _)| targeted),
+                    );
                     (
                         escalated_preset.name(),
-                        escalated_preset.regions(),
-                        dcfg.allow_freeze_regions,
+                        regions,
+                        allow_freeze,
                         config.clean.hard_trim || escalated_preset.default_hard_trim(),
                         config.clean.passes.max(escalated_preset.default_passes()),
                         dcfg.adaptive_drain_ms
@@ -293,14 +301,20 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
                 adaptive_drain_ms,
             };
 
-            match execute_clean(&req) {
+            let result = execute_clean(&req);
+            // Back off after a failure too, or a persistent error would retry on every poll.
+            let done_at = Instant::now();
+            last_clean = Some(done_at);
+            last_interval_clean = match interval_due {
+                Some(every) => advance_interval(last_interval_clean, every, done_at),
+                None => done_at,
+            };
+
+            match result {
                 Ok(report) => {
                     if let Some(ref store) = history {
                         let _ = store.append(&report);
                     }
-                    let done_at = Instant::now();
-                    last_clean = Some(done_at);
-                    last_interval_clean = done_at;
                     self_trim_footprint();
                     let (post_ws, _) = get_self_memory_bytes();
                     on_event(DaemonEvent::Triggered {
@@ -324,6 +338,39 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
     Ok(())
 }
 
+/// New interval anchor after a scheduled run that was due at `anchor + every` finished at `now`.
+///
+/// Stays on the fixed `anchor + n * every` grid so poll granularity and cleanup time don't
+/// accumulate as drift. Missed slots are skipped, and a run ending in the second half of a slot
+/// (long pause, sleep) restarts the grid so the next one is never less than `every / 2` away.
+fn advance_interval(anchor: Instant, every: Duration, now: Instant) -> Instant {
+    let elapsed = now.saturating_duration_since(anchor);
+    if every.is_zero() || elapsed < every {
+        return now;
+    }
+    let past_slot = elapsed.as_nanos() % every.as_nanos();
+    match u64::try_from(past_slot) {
+        Ok(nanos) if past_slot < every.as_nanos() / 2 => now - Duration::from_nanos(nanos),
+        _ => now,
+    }
+}
+
+/// Regions for a critical-RAM escalation, plus whether freeze-risk regions may run. The regions of
+/// a targeted trigger (standby / modified guard) stay enabled even without the global freeze
+/// opt-in; otherwise escalating would skip the very list that fired the trigger.
+fn escalated_regions(
+    preset: CleanPreset,
+    allow_freeze: bool,
+    targeted: &[MemoryRegion],
+) -> (Vec<MemoryRegion>, bool) {
+    let mut regions = preset.regions();
+    if allow_freeze || targeted.is_empty() {
+        return (regions, allow_freeze);
+    }
+    regions.retain(|r| !r.is_freeze_risk() || targeted.contains(r));
+    (regions, true)
+}
+
 fn build_daemon_source(reason: &str) -> String {
     let mut source = String::with_capacity(reason.len() + 9);
     source.push_str("daemon (");
@@ -340,5 +387,80 @@ fn sleep_interruptible(total: Duration, running: &AtomicBool) {
         let s = remaining.min(STEP);
         thread::sleep(s);
         elapsed += s;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interval_stays_on_its_grid_and_skips_missed_slots() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let every = Duration::from_secs(10);
+
+        // Each run finishes late, but the schedule does not slide.
+        let mut anchor = start;
+        for n in 1..=50u64 {
+            anchor = advance_interval(anchor, every, at(n * 10_000 + 1_900));
+            assert_eq!(anchor, at(n * 10_000));
+        }
+        // A long pause fires once and resumes on the grid, unless the next slot is imminent.
+        assert_eq!(advance_interval(start, every, at(92_000)), at(90_000));
+        assert_eq!(advance_interval(start, every, at(99_000)), at(99_000));
+        assert_eq!(advance_interval(start, every, at(10_000)), at(10_000));
+        assert_eq!(advance_interval(start, Duration::ZERO, at(5)), at(5));
+        assert_eq!(advance_interval(at(9), every, start), start);
+        assert_eq!(advance_interval(start, Duration::from_secs(u64::MAX), at(7)), at(7));
+    }
+
+    #[test]
+    fn escalation_keeps_the_list_that_triggered_it() {
+        use MemoryRegion::{ModifiedList, StandbyList, StandbyPriority0};
+
+        let guard = [StandbyPriority0, StandbyList];
+        let (regions, allow) = escalated_regions(CleanPreset::Max, false, &guard);
+        assert!(allow && regions.contains(&StandbyList));
+        assert!(!regions.contains(&ModifiedList), "not opted into");
+
+        // Without a targeted trigger the global opt-in alone decides.
+        let max = CleanPreset::Max.regions();
+        assert_eq!(escalated_regions(CleanPreset::Max, false, &[]), (max.clone(), false));
+        assert_eq!(escalated_regions(CleanPreset::Max, true, &guard), (max, true));
+    }
+
+    #[test]
+    fn stopped_daemon_never_cleans_and_reports_zero_thresholds_as_disabled() {
+        let mut cfg = AppConfig::default();
+        cfg.general.log_history = false;
+        cfg.daemon.ram_threshold_percent = Some(0.0);
+        cfg.daemon.standby_threshold_mb = Some(0);
+        cfg.daemon.interval_secs = Some(0);
+
+        let mut events = Vec::new();
+        let stopped = Arc::new(AtomicBool::new(false));
+        run_daemon(&cfg, stopped, |ev| events.push(ev)).unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                DaemonEvent::Started {
+                    ram_threshold: None,
+                    standby_threshold_mb: None,
+                    interval_secs: None,
+                    ..
+                },
+                DaemonEvent::Stopped
+            ]
+        ));
+    }
+
+    #[test]
+    fn sleep_is_cut_short_when_stopped() {
+        let start = Instant::now();
+        sleep_interruptible(Duration::from_secs(u64::MAX), &AtomicBool::new(false));
+        sleep_interruptible(Duration::from_millis(20), &AtomicBool::new(true));
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(20) && elapsed < Duration::from_secs(5));
     }
 }

@@ -3,8 +3,9 @@ pub mod watch;
 
 use crate::engine::{CleanPreset, MemoryRegion};
 use crate::error::{MemError, Result};
+use crate::format::parse_duration_secs;
 use crate::ui::GuiOptions;
-use crate::winapi::scheduler::TaskMode;
+use crate::winapi::scheduler::{build_task_args, TaskMode};
 use std::fmt::Write as FmtWrite;
 use std::path::PathBuf;
 
@@ -237,10 +238,22 @@ struct GlobalOpts {
 }
 
 impl Cli {
-    /// Parse arguments from `std::env::args()`.
+    /// Command-line arguments without the program name. Unlike `std::env::args()`, arguments
+    /// that are not valid Unicode are an error instead of a panic.
+    pub fn env_args() -> Result<Vec<String>> {
+        std::env::args_os()
+            .skip(1)
+            .map(|arg| {
+                arg.into_string().map_err(|bad| {
+                    MemError::InvalidInput(format!("Argument {bad:?} is not valid Unicode"))
+                })
+            })
+            .collect()
+    }
+
+    /// Parse the arguments of the current process.
     pub fn parse_env() -> Result<ParseOutcome> {
-        let args: Vec<String> = std::env::args().skip(1).collect();
-        Self::parse_slice(&args)
+        Self::parse_slice(&Self::env_args()?)
     }
 
     /// Parse arguments from a slice of strings (excluding program name).
@@ -353,28 +366,56 @@ fn split_flag(arg: &str) -> (&str, Option<&str>) {
 }
 
 /// Take a flag's value from either `inline` (`--flag=val`) or the next slice item (`--flag val`).
+/// A following option is never taken as the value: `clean --exclude --dry-run` would otherwise
+/// exclude a process named `--dry-run` and clean for real.
 fn take_value<'a>(
     flag: &str,
     inline: Option<&'a str>,
     args: &'a [String],
     idx: &mut usize,
 ) -> Result<&'a str> {
-    if let Some(v) = inline {
-        if v.is_empty() {
-            return Err(MemError::InvalidInput(format!(
-                "Missing value for '{}'",
-                flag
-            )));
-        }
-        *idx += 1;
-        Ok(v)
-    } else {
-        let v = args
-            .get(*idx + 1)
-            .ok_or_else(|| MemError::InvalidInput(format!("Missing value for '{}'", flag)))?;
-        *idx += 2;
-        Ok(v.as_str())
+    let (value, consumed) = match inline {
+        Some(v) => (v, 1),
+        None => (args.get(*idx + 1).map_or("", String::as_str), 2),
+    };
+    if value.is_empty() {
+        return Err(MemError::InvalidInput(format!(
+            "Missing value for '{}'",
+            flag
+        )));
     }
+    if inline.is_none() && value.len() > 1 && value.starts_with('-') {
+        return Err(MemError::InvalidInput(format!(
+            "Missing value for '{flag}' (write '{flag}={value}' if '{value}' is the value)"
+        )));
+    }
+    *idx += consumed;
+    Ok(value)
+}
+
+/// Reject lists such as `","`. An empty filter would widen the command to every process or to
+/// the default preset.
+fn ensure_not_empty<T>(flag: &str, items: &[T]) -> Result<()> {
+    if items.is_empty() {
+        return Err(MemError::InvalidInput(format!(
+            "'{flag}' needs at least one value"
+        )));
+    }
+    Ok(())
+}
+
+/// Parse the command line a scheduled task would run, so that a typo is reported at install
+/// time rather than failing unseen at every logon.
+fn validate_task_args(mode: TaskMode, extra_args: &[String]) -> Result<()> {
+    let reason = match Cli::parse_slice(&build_task_args(mode, extra_args)) {
+        Ok(ParseOutcome::Run(_)) => return Ok(()),
+        Ok(_) => "it would only print help".to_string(),
+        Err(MemError::InvalidInput(msg)) => msg,
+        Err(e) => e.to_string(),
+    };
+    Err(MemError::InvalidInput(format!(
+        "The scheduled command would fail: {reason}"
+    )))
 }
 
 #[inline]
@@ -548,6 +589,7 @@ fn parse_clean(args: &[String], globals: &mut GlobalOpts) -> Result<CleanArgs> {
                     })?;
                     out.regions.push(region);
                 }
+                ensure_not_empty("--regions", &out.regions)?;
             }
             "--allow-freeze" => {
                 ensure_no_inline_value(flag, inline)?;
@@ -651,10 +693,12 @@ fn parse_trim(args: &[String], globals: &mut GlobalOpts) -> Result<TrimArgs> {
                         out.pid.push(parse_u32_arg(flag, s)?);
                     }
                 }
+                ensure_not_empty(flag, &out.pid)?;
             }
             "-n" | "--name" => {
                 let v = take_value(flag, inline, args, &mut idx)?;
                 parse_csv_strings(v, &mut out.name);
+                ensure_not_empty(flag, &out.name)?;
             }
             "-x" | "--exclude" => {
                 let v = take_value(flag, inline, args, &mut idx)?;
@@ -865,6 +909,15 @@ fn parse_daemon(args: &[String], globals: &mut GlobalOpts) -> Result<DaemonArgs>
             "'--threshold' and '--no-threshold' cannot be used together".into(),
         ));
     }
+    // Checked here as well as at startup: an elevated or scheduled daemon has no terminal.
+    if out.threshold.is_some_and(|t| !(1.0..=100.0).contains(&t)) {
+        return Err(MemError::InvalidInput(
+            "'--threshold' must be between 1 and 100".into(),
+        ));
+    }
+    for duration in [&out.interval, &out.cooldown, &out.poll].into_iter().flatten() {
+        parse_duration_secs(duration).map_err(MemError::InvalidInput)?;
+    }
 
     Ok(out)
 }
@@ -927,10 +980,11 @@ fn parse_task(args: &[String], globals: &mut GlobalOpts) -> Result<TaskArgs> {
     }
 
     let action = match action_str {
-        Some("install") => TaskAction::Install {
-            mode: mode.unwrap_or(TaskMode::LogonDaemon),
-            extra_args,
-        },
+        Some("install") => {
+            let mode = mode.unwrap_or(TaskMode::LogonDaemon);
+            validate_task_args(mode, &extra_args)?;
+            TaskAction::Install { mode, extra_args }
+        }
         Some("uninstall") | Some("remove") => {
             if mode.is_some() || !extra_args.is_empty() {
                 return Err(MemError::InvalidInput(
@@ -1097,7 +1151,8 @@ USAGE:
   ramzero [GLOBAL OPTIONS] [COMMAND] [OPTIONS]
 
 GLOBAL OPTIONS:
-  -E, --elevate         Elevate via UAC if not Admin and stream output back to this terminal
+  -E, --elevate         Elevate via UAC if not Admin and print the output in this terminal
+                        (watch opens its own elevated window, daemon runs hidden)
   --config <PATH>       Path to a custom TOML configuration file
   --no-color            Disable ANSI colors in terminal output
   -h, --help            Print help information
@@ -1228,7 +1283,7 @@ sparkline, Standby P0-P7 breakdown, top processes, and instant cleanup hotkeys.
 OPTIONS:
   -i, --interval-ms <N>     Refresh interval in milliseconds (default: 1000)
   -n, --top <N>             Number of top processes to display (default: 8)
-  -E, --elevate             Elevate via UAC if not already Administrator
+  -E, --elevate             Open the monitor in a new Administrator window via UAC
   -h, --help                Print help
 
 HOTKEYS:
@@ -1255,7 +1310,7 @@ OPTIONS:
       --allow-freeze                 Allow freeze-prone regions during auto cleanups
       --pause-when-running <CSV>     Pause cleanups while these processes are running
   -v, --verbose                      Print status line on every poll tick
-  -E, --elevate                      Launch elevated and detached via UAC
+  -E, --elevate                      Launch elevated, hidden and detached via UAC
   -h, --help                         Print help",
 
         "task" | "sch" => "\
@@ -1537,6 +1592,74 @@ mod tests {
             other => panic!("expected gui command, got {:?}", other),
         }
         assert!(Cli::parse_slice(&vec_args(&["gui", "--bogus"])).is_err());
+    }
+
+    fn error_for(items: &[&str]) -> String {
+        match Cli::parse_slice(&vec_args(items)) {
+            Err(e) => e.to_string(),
+            Ok(outcome) => panic!("expected an error for {items:?}, got {outcome:?}"),
+        }
+    }
+
+    #[test]
+    fn options_are_not_swallowed_as_values() {
+        assert!(error_for(&["clean", "--exclude", "--dry-run"]).contains("Missing value"));
+        assert!(error_for(&["trim", "--name", "-E"]).contains("Missing value"));
+        assert!(error_for(&["--config", "--json"]).contains("Missing value"));
+        assert!(error_for(&["top", "--filter"]).contains("Missing value"));
+        assert!(error_for(&["top", "--filter", ""]).contains("Missing value"));
+        match Cli::parse_slice(&vec_args(&["top", "--filter=-x"])).unwrap() {
+            ParseOutcome::Run(Cli {
+                command: Some(Commands::Top(top)),
+                ..
+            }) => assert_eq!(top.filter.as_deref(), Some("-x")),
+            other => panic!("expected top command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_lists_do_not_widen_the_selection() {
+        for args in [
+            &["trim", "--name", ","][..],
+            &["trim", "--pid=, ,"],
+            &["clean", "--regions", " , "],
+        ] {
+            assert!(error_for(args).contains("at least one value"), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn daemon_values_are_checked_before_elevating() {
+        for args in [
+            &["daemon", "--threshold", "0"][..],
+            &["daemon", "--threshold", "101"],
+            &["daemon", "--threshold", "nan"],
+            &["daemon", "--interval", "soon"],
+            &["daemon", "--cooldown", "5x"],
+            &["daemon", "--poll", "s"],
+        ] {
+            error_for(args);
+        }
+        assert!(Cli::parse_slice(&vec_args(&["daemon", "--interval", "30m"])).is_ok());
+    }
+
+    #[test]
+    fn task_install_rejects_commands_that_cannot_run() {
+        for args in [
+            &["task", "install", "--", "daemon"][..],
+            &["task", "install", "--", "--threshhold", "85"],
+            &["task", "install", "-m", "clean", "--", "--preset", "deep"],
+            &["task", "install", "--", "--help"],
+        ] {
+            assert!(error_for(args).contains("scheduled command"), "{args:?}");
+        }
+        for args in [
+            &["task", "install"][..],
+            &["task", "install", "--mode", "daemon", "--", "--threshold", "85"],
+            &["task", "install", "-m", "clean", "--", "trim", "--name", "chrome"],
+        ] {
+            assert!(Cli::parse_slice(&vec_args(args)).is_ok(), "{args:?}");
+        }
     }
 
     #[test]

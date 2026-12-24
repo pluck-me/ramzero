@@ -672,4 +672,47 @@ mod tests {
         assert_eq!(grade_for_score(39), "F");
         assert_eq!(grade_for_score(0), "F");
     }
+
+    #[test]
+    fn zeroed_and_missing_data_scores_healthy_without_dividing_by_zero() {
+        let mut snap = make_snapshot(0, 0.0, 0.0, 0, 0, 0);
+        snap.commit.limit_bytes = 0;
+        snap.page_lists = None;
+        let report = analyze_with_snapshot(&snap, &[]);
+        assert_eq!((report.score, report.grade), (100, "A"));
+        assert_eq!(report.severity, PressureSeverity::Healthy);
+        assert_eq!(report.estimated_reclaimable_bytes, 0);
+    }
+
+    #[test]
+    fn saturated_inputs_clamp_score_and_reclaimable() {
+        let mut snap = make_snapshot(16, 250.0, 100.0, 16 * 1024, 4096, 8192);
+        if let Some(pl) = snap.page_lists.as_mut() {
+            pl.modified_bytes = u64::MAX;
+            pl.standby_total_bytes = u64::MAX;
+        }
+        let mut huge = make_proc(9, "Memory Compression", 0, false, false);
+        huge.private_bytes = u64::MAX;
+        let mut suspended = make_proc(10, "a.exe", 0, false, true);
+        suspended.working_set_bytes = u64::MAX;
+        let mut large = make_proc(11, "b.exe", 0, false, false);
+        large.working_set_bytes = u64::MAX;
+
+        let procs = [huge.clone(), huge, suspended.clone(), suspended, large.clone(), large];
+        let report = analyze_with_snapshot(&snap, &procs);
+        assert_eq!((report.score, report.grade), (0, "F"));
+        assert_eq!(report.severity, PressureSeverity::Critical);
+        assert_eq!(report.estimated_reclaimable_bytes, 16 * GIB);
+        assert_eq!(report.bottlenecks.len(), MAX_BOTTLENECKS);
+        assert_eq!(report.bottlenecks[0].severity, PressureSeverity::Critical);
+    }
+
+    #[test]
+    fn full_commit_alone_is_at_least_high_severity() {
+        let mut snap = make_snapshot(16, 40.0, 100.0, 0, 0, 0);
+        snap.page_lists = None;
+        let report = analyze_with_snapshot(&snap, &[]);
+        assert_eq!(report.score, 60);
+        assert_eq!(report.severity, PressureSeverity::High);
+    }
 }

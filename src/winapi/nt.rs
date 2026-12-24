@@ -20,6 +20,8 @@ pub const MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST: u32 = 5;
 
 pub const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC0000004u32 as i32;
 
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
 /// Encode an ASCII literal into a NUL-terminated UTF-16 array at compile time.
 const fn ascii_wide<const N: usize>(s: &[u8]) -> [u16; N] {
     assert!(s.len() + 1 == N);
@@ -39,7 +41,11 @@ const DNSAPI_W: [u16; 11] = ascii_wide(b"dnsapi.dll");
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
-    fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+    fn LoadLibraryExW(
+        lp_lib_file_name: *const u16,
+        h_file: *mut c_void,
+        dw_flags: u32,
+    ) -> *mut c_void;
     fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
     fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
     fn GetLastError() -> u32;
@@ -84,9 +90,9 @@ fn api() -> Result<&'static NtApi> {
             return Err("Failed to get handle to ntdll.dll");
         }
 
-        let q_ptr = GetProcAddress(hmod, b"NtQuerySystemInformation\0".as_ptr());
-        let s_ptr = GetProcAddress(hmod, b"NtSetSystemInformation\0".as_ptr());
-        let v_ptr = GetProcAddress(hmod, b"RtlGetVersion\0".as_ptr());
+        let q_ptr = GetProcAddress(hmod, c"NtQuerySystemInformation".as_ptr().cast());
+        let s_ptr = GetProcAddress(hmod, c"NtSetSystemInformation".as_ptr().cast());
+        let v_ptr = GetProcAddress(hmod, c"RtlGetVersion".as_ptr().cast());
 
         if !q_ptr.is_null() && !s_ptr.is_null() && !v_ptr.is_null() {
             Ok(NtApi {
@@ -171,6 +177,39 @@ pub struct UnicodeString {
     pub length: u16,
     pub maximum_length: u16,
     pub buffer: *mut u16,
+}
+
+/// Resolve a kernel-returned `UnicodeString` that must point into `buf` (the query's own output).
+/// Returns `None` if it is empty, misaligned or reaches outside the buffer.
+pub(crate) fn unicode_in_buffer<'a>(us: &UnicodeString, buf: &'a [u8]) -> Option<&'a [u16]> {
+    let byte_len = usize::from(us.length) & !1;
+    if us.buffer.is_null() || byte_len == 0 {
+        return None;
+    }
+    let start = (us.buffer as usize).checked_sub(buf.as_ptr() as usize)?;
+    let bytes = buf.get(start..start.checked_add(byte_len)?)?;
+    let ptr = bytes.as_ptr().cast::<u16>();
+    // SAFETY: `bytes` is an in-bounds, initialized region of even length; alignment is checked.
+    ptr.is_aligned()
+        .then(|| unsafe { std::slice::from_raw_parts(ptr, byte_len / 2) })
+}
+
+/// Offset of the entry following `offset` in a `NextEntryOffset`-linked buffer of `valid_len`
+/// bytes, or `None` at the end of the list. A corrupt link (overlapping its own `entry_size`
+/// header, or leaving no room for the next one) also ends the walk.
+#[inline]
+pub(crate) fn next_entry(
+    offset: usize,
+    next_entry_offset: u32,
+    entry_size: usize,
+    valid_len: usize,
+) -> Option<usize> {
+    let step = next_entry_offset as usize;
+    if step < entry_size {
+        return None;
+    }
+    let next = offset.checked_add(step)?;
+    (next.checked_add(entry_size)? <= valid_len).then_some(next)
 }
 
 #[repr(C)]
@@ -402,17 +441,26 @@ pub fn combine_memory_lists() -> Result<usize> {
 
 /// Flush the Windows DNS Resolver Cache by dynamically loading `dnsapi.dll` on-demand
 /// and immediately unloading it with `FreeLibrary` for zero resident RAM overhead.
+///
+/// Only System32 is searched: the default order starts in the executable's own folder, where a
+/// planted `dnsapi.dll` would run with our (often elevated) token.
 pub fn flush_dns_cache() -> Result<()> {
-    let hmod = unsafe { LoadLibraryW(DNSAPI_W.as_ptr()) };
+    let hmod = unsafe {
+        LoadLibraryExW(
+            DNSAPI_W.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
     if hmod.is_null() {
         return Err(MemError::Win32 {
-            operation: "LoadLibraryW(dnsapi.dll)",
+            operation: "LoadLibraryExW(dnsapi.dll)",
             code: unsafe { GetLastError() },
         });
     }
     let _guard = LibraryGuard(hmod);
 
-    let proc_ptr = unsafe { GetProcAddress(hmod, b"DnsFlushResolverCache\0".as_ptr()) };
+    let proc_ptr = unsafe { GetProcAddress(hmod, c"DnsFlushResolverCache".as_ptr().cast()) };
     if proc_ptr.is_null() {
         return Err(MemError::Win32 {
             operation: "GetProcAddress(DnsFlushResolverCache)",
@@ -523,5 +571,72 @@ mod tests {
     #[test]
     fn os_version_info_w_layout_is_276_bytes() {
         assert_eq!(size_of::<OsVersionInfoW>(), 276);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn system_information_layouts_match_x64_abi() {
+        assert_eq!(size_of::<UnicodeString>(), 16);
+        assert_eq!(size_of::<SystemPagefileInformation>(), 32);
+        assert_eq!(size_of::<SystemFilecacheInformation>(), 64);
+        assert_eq!(size_of::<SystemMemoryListInformation>(), 22 * 8);
+        assert_eq!(size_of::<MemoryCombineInformationEx>(), 24);
+    }
+
+    #[test]
+    fn dnsapi_resolves_from_system32_only() {
+        let hmod = unsafe {
+            LoadLibraryExW(
+                DNSAPI_W.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        assert!(!hmod.is_null());
+        let _guard = LibraryGuard(hmod);
+        let f = unsafe { GetProcAddress(hmod, c"DnsFlushResolverCache".as_ptr().cast()) };
+        assert!(!f.is_null());
+    }
+
+    #[test]
+    fn unicode_string_reads_are_confined_to_the_buffer() {
+        // u64 storage guarantees alignment; the name lives at byte offset 16.
+        let mut store = [0u64; 4];
+        let name: Vec<u16> = "ab".encode_utf16().collect();
+        store[2] = u64::from(name[0]) | (u64::from(name[1]) << 16);
+        let buf = unsafe { std::slice::from_raw_parts(store.as_ptr().cast::<u8>(), 32) };
+        let base = buf.as_ptr() as usize;
+        let us = |addr: usize, length: u16| UnicodeString {
+            length,
+            maximum_length: length,
+            buffer: addr as *mut u16,
+        };
+
+        assert_eq!(unicode_in_buffer(&us(base + 16, 4), buf), Some(name.as_slice()));
+        assert_eq!(unicode_in_buffer(&us(base + 16, 5), buf), Some(name.as_slice()));
+        for bad in [
+            us(0, 4),
+            us(base + 16, 0),
+            us(base + 16, 1),
+            us(base + 17, 4),
+            us(base - 2, 4),
+            us(base + 30, 4),
+            us(base + 32, 2),
+            us(usize::MAX - 1, 4),
+            us(base, u16::MAX),
+        ] {
+            assert_eq!(unicode_in_buffer(&bad, buf), None);
+        }
+    }
+
+    #[test]
+    fn entry_offsets_must_advance_past_the_header_and_stay_in_bounds() {
+        assert_eq!(next_entry(0, 64, 32, 128), Some(64));
+        assert_eq!(next_entry(64, 32, 32, 128), Some(96));
+        assert_eq!(next_entry(0, 0, 32, 128), None, "last entry");
+        assert_eq!(next_entry(0, 8, 32, 128), None, "overlaps own header");
+        assert_eq!(next_entry(64, 33, 32, 128), None, "header past end");
+        assert_eq!(next_entry(64, u32::MAX, 32, 128), None);
+        assert_eq!(next_entry(usize::MAX - 8, 32, 32, 128), None);
     }
 }

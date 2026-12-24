@@ -1,24 +1,28 @@
 use crate::error::{MemError, Result};
 use crate::winapi::to_wide;
 use std::ffi::c_void;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::mem::{size_of, transmute};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
 const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
+/// Suppress the shell's own error dialogs; failures are reported by the caller. UAC still prompts.
+const SEE_MASK_FLAG_NO_UI: u32 = 0x0000_0400;
 pub const SW_HIDE: i32 = 0;
 pub const SW_SHOWNORMAL: i32 = 1;
 const INFINITE: u32 = 0xFFFF_FFFF;
 const WAIT_OBJECT_0: u32 = 0;
-const WAIT_TIMEOUT: u32 = 258;
 const WAIT_FAILED: u32 = 0xFFFF_FFFF;
 const ERROR_CANCELLED: u32 = 1223;
 const COINIT_APARTMENTTHREADED: u32 = 0x2;
 const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
 
 /// NUL-terminated UTF-16 literal `"ole32.dll"`.
@@ -85,6 +89,12 @@ type ShellExecuteExWFn = unsafe extern "system" fn(*mut ShellExecuteInfoW) -> i3
 type CoInitializeExFn = unsafe extern "system" fn(*mut c_void, u32) -> i32;
 type CoUninitializeFn = unsafe extern "system" fn();
 
+/// Only `S_OK` and `S_FALSE` add a COM reference. `RPC_E_CHANGED_MODE` and other failures
+/// must not be balanced with `CoUninitialize`.
+const fn com_init_needs_uninit(hr: i32) -> bool {
+    hr == 0 || hr == 1
+}
+
 struct ComGuard {
     _lib: Option<LibraryGuard>,
     uninit: Option<CoUninitializeFn>,
@@ -116,8 +126,7 @@ impl ComGuard {
         let co_init = unsafe { transmute::<*const c_void, CoInitializeExFn>(init_ptr) };
         let co_uninit = unsafe { transmute::<*const c_void, CoUninitializeFn>(uninit_ptr) };
         let hr = unsafe { co_init(ptr::null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-        // S_OK (0) or S_FALSE (1) means we must balance with CoUninitialize.
-        if hr == 0 || hr == 1 {
+        if com_init_needs_uninit(hr) {
             Self {
                 _lib: Some(lib),
                 uninit: Some(co_uninit),
@@ -143,7 +152,11 @@ impl Drop for ComGuard {
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+    fn LoadLibraryExW(
+        lp_lib_file_name: *const u16,
+        h_file: *mut c_void,
+        dw_flags: u32,
+    ) -> *mut c_void;
     fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
     fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
     fn GetLastError() -> u32;
@@ -156,7 +169,13 @@ struct LibraryGuard(*mut c_void);
 
 impl LibraryGuard {
     fn load(wide_name: &[u16], operation: &'static str) -> Result<Self> {
-        let h_mod = unsafe { LoadLibraryW(wide_name.as_ptr()) };
+        let h_mod = unsafe {
+            LoadLibraryExW(
+                wide_name.as_ptr(),
+                ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
         if h_mod.is_null() {
             return Err(MemError::Win32 {
                 operation,
@@ -222,9 +241,26 @@ impl Drop for HandleGuard {
 struct TempFileGuard(PathBuf);
 
 impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        let _ = std::fs::remove_file(&path);
-        Self(path)
+    /// Create an empty capture file that no other launch can be using. `create_new` never opens
+    /// a file or link somebody else planted under the same name.
+    fn create() -> io::Result<Self> {
+        static NEXT_ID: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir();
+        loop {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let path = dir.join(format!(
+                "ramzero-elev-{}-{stamp:x}-{}.out",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Ok(Self(path)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     fn path(&self) -> &Path {
@@ -248,6 +284,67 @@ fn path_to_wide(path: &Path) -> Vec<u16> {
 
 fn is_elevate_flag(arg: &str) -> bool {
     arg == "--elevate" || arg == "-E"
+}
+
+/// Arguments for the elevated copy: `--elevate`/`-E` removed, everything after a `--`
+/// separator (extra args for `task install`) kept verbatim.
+fn forwarded_args(args: &[String]) -> impl Iterator<Item = &str> {
+    let passthrough = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    args.iter()
+        .enumerate()
+        .filter(move |(idx, arg)| *idx >= passthrough || !is_elevate_flag(arg))
+        .map(|(_, arg)| arg.as_str())
+}
+
+/// Make the values of path options absolute. Elevated and scheduled processes start in a
+/// different directory, where a relative `--config` would silently load the defaults.
+pub(crate) fn absolutize_path_args(args: &[String]) -> Vec<String> {
+    const PATH_FLAGS: [&str; 3] = ["--config", "--out-file", "--screenshot-bmp"];
+    let absolute = |value: &str| {
+        std::path::absolute(value).map_or_else(
+            |_| value.to_string(),
+            |full| full.to_string_lossy().into_owned(),
+        )
+    };
+
+    let mut out = Vec::with_capacity(args.len());
+    let mut is_path_value = false;
+    for arg in args {
+        if is_path_value {
+            out.push(absolute(arg));
+            is_path_value = false;
+            continue;
+        }
+        match arg.split_once('=') {
+            Some((flag, value)) if PATH_FLAGS.contains(&flag) => {
+                out.push(format!("{flag}={}", absolute(value)));
+            }
+            _ => {
+                is_path_value = PATH_FLAGS.contains(&arg.as_str());
+                out.push(arg.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Window state for a detached copy of the console executable, from its subcommand.
+fn detached_show_mode(args: &[String]) -> i32 {
+    let mut args = forwarded_args(args);
+    while let Some(arg) = args.next() {
+        match arg {
+            // Global options whose value is a separate argument.
+            "--config" | "--out-file" => {
+                args.next();
+            }
+            _ if arg.starts_with('-') => {}
+            // The daemon has no window. `gui` only starts ramzero-gui.exe, which applies
+            // `--minimized` to its own window, so its launcher console stays hidden too.
+            "daemon" | "auto" | "d" | "gui" | "ui" | "tray" => return SW_HIDE,
+            _ => return SW_SHOWNORMAL,
+        }
+    }
+    SW_SHOWNORMAL
 }
 
 /// Append a single command-line argument quoted per Windows `CommandLineToArgvW` / CRT rules.
@@ -302,7 +399,7 @@ pub fn quote_win_arg(arg: &str) -> String {
     out
 }
 
-#[allow(dead_code)]
+/// Join arguments into one command line, quoting each as needed.
 pub(crate) fn join_win_args(args: &[String]) -> String {
     if args.is_empty() {
         return String::new();
@@ -323,11 +420,7 @@ fn build_elevated_params(args: &[String], out_file: Option<&Path>) -> String {
     let out_len = out_file_cow
         .as_ref()
         .map_or(0, |p| "--out-file ".len() + p.len() + 2);
-    let args_len: usize = args
-        .iter()
-        .filter(|a| !is_elevate_flag(a))
-        .map(|a| a.len() + 1)
-        .sum();
+    let args_len: usize = forwarded_args(args).map(|a| a.len() + 1).sum();
 
     let mut params = String::with_capacity(out_len + args_len);
 
@@ -336,7 +429,7 @@ fn build_elevated_params(args: &[String], out_file: Option<&Path>) -> String {
         push_quoted_win_arg(&mut params, path_str);
     }
 
-    for arg in args.iter().map(String::as_str).filter(|a| !is_elevate_flag(a)) {
+    for arg in forwarded_args(args) {
         if !params.is_empty() {
             params.push(' ');
         }
@@ -381,7 +474,7 @@ fn shell_execute_runas(
     };
     let dir_w = exe_path.parent().map(path_to_wide);
 
-    let effective_mask = f_mask | SEE_MASK_NOASYNC;
+    let effective_mask = f_mask | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
     let mut sei = ShellExecuteInfoW {
         cb_size: size_of::<ShellExecuteInfoW>() as u32,
         f_mask: effective_mask,
@@ -412,7 +505,7 @@ fn shell_execute_runas(
         if last_err == ERROR_CANCELLED {
             return Err(MemError::InsufficientPrivileges {
                 operation: "UAC Elevation",
-                required: "User canceled the Administrator UAC prompt",
+                required: "approval of the UAC prompt, which was canceled",
             });
         }
         return Err(MemError::Win32 {
@@ -433,11 +526,9 @@ fn shell_execute_runas(
 /// forward its captured output to stdout verbatim, and return its exit code.
 pub fn relaunch_elevated(args: &[String]) -> Result<u32> {
     let exe_path = std::env::current_exe()?;
-    let tmp_guard = TempFileGuard::new(
-        std::env::temp_dir().join(format!("ramzero-elev-{}.out", std::process::id())),
-    );
+    let tmp_guard = TempFileGuard::create()?;
 
-    let params = build_elevated_params(args, Some(tmp_guard.path()));
+    let params = build_elevated_params(&absolutize_path_args(args), Some(tmp_guard.path()));
     let proc_handle = shell_execute_runas(
         &exe_path,
         &params,
@@ -445,9 +536,9 @@ pub fn relaunch_elevated(args: &[String]) -> Result<u32> {
         SEE_MASK_NOCLOSEPROCESS,
         SW_HIDE,
     )?
-    .ok_or_else(|| MemError::Win32 {
-        operation: "ShellExecuteExW(hProcess)",
-        code: unsafe { GetLastError() },
+    .ok_or_else(|| {
+        // Success without a handle sets no error code, so there is no GetLastError to report.
+        io::Error::other("Windows started the elevated process but returned no handle to wait on")
     })?;
 
     let wait_res = unsafe { WaitForSingleObject(proc_handle.as_raw(), INFINITE) };
@@ -467,8 +558,13 @@ pub fn relaunch_elevated(args: &[String]) -> Result<u32> {
     }
     drop(proc_handle);
 
-    let mut stdout = io::stdout().lock();
-    stream_file_to_writer(tmp_guard.path(), &mut stdout)?;
+    let copied = stream_file_to_writer(tmp_guard.path(), &mut io::stdout().lock())?;
+    if copied == 0 && exit_code != 0 {
+        let _ = writeln!(
+            io::stderr(),
+            "Error: the elevated process exited with code {exit_code} (0x{exit_code:08X}) and no output"
+        );
+    }
 
     Ok(exit_code)
 }
@@ -498,7 +594,7 @@ pub fn relaunch_exe_elevated_detached(
                     exit_code, exit_code
                 )));
             }
-        } else if wait_res != WAIT_TIMEOUT && wait_res == WAIT_FAILED {
+        } else if wait_res == WAIT_FAILED {
             return Err(MemError::Win32 {
                 operation: "WaitForSingleObject",
                 code: unsafe { GetLastError() },
@@ -509,29 +605,111 @@ pub fn relaunch_exe_elevated_detached(
 }
 
 /// Relaunch the current executable with UAC elevation (`runas`) without waiting for exit.
+/// `watch` gets its own visible console, `daemon` runs hidden.
 pub fn relaunch_elevated_detached(args: &[String]) -> Result<()> {
     let exe_path = std::env::current_exe()?;
-    let is_daemon = args
-        .iter()
-        .map(String::as_str)
-        .find(|a| !is_elevate_flag(a))
-        .is_some_and(|s| s.eq_ignore_ascii_case("daemon"));
-    let n_show = if is_daemon { SW_HIDE } else { SW_SHOWNORMAL };
-
-    relaunch_exe_elevated_detached(&exe_path, args, ptr::null_mut(), n_show)
+    relaunch_exe_elevated_detached(
+        &exe_path,
+        &absolutize_path_args(args),
+        ptr::null_mut(),
+        detached_show_mode(args),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        build_elevated_params, join_win_args, quote_win_arg, stream_file_to_writer, HandleGuard,
-        ShellExecuteInfoW, TempFileGuard, INVALID_HANDLE_VALUE, RUNAS_W, SHELL32_DLL_W,
+        absolutize_path_args, build_elevated_params, com_init_needs_uninit, detached_show_mode,
+        join_win_args, quote_win_arg, stream_file_to_writer, HandleGuard, ShellExecuteInfoW,
+        TempFileGuard, INVALID_HANDLE_VALUE, OLE32_DLL_W, RUNAS_W, SHELL32_DLL_W, SW_HIDE,
+        SW_SHOWNORMAL,
     };
     use crate::winapi::to_wide;
     use std::io::Write;
     use std::mem::size_of;
     use std::path::Path;
     use std::ptr;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn com_is_only_uninitialized_after_successful_init() {
+        const RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32 as i32;
+        const E_OUTOFMEMORY: i32 = 0x8007_000E_u32 as i32;
+        assert!(com_init_needs_uninit(0));
+        assert!(com_init_needs_uninit(1));
+        assert!(!com_init_needs_uninit(RPC_E_CHANGED_MODE));
+        assert!(!com_init_needs_uninit(E_OUTOFMEMORY));
+    }
+
+    #[test]
+    fn detached_window_follows_subcommand_past_global_options() {
+        for hidden in [
+            &["daemon"][..],
+            &["-E", "daemon", "--threshold", "85"],
+            &["--no-color", "auto"],
+            &["--config", "watch", "d"],
+            &["--config=a.toml", "-E", "daemon"],
+            &["gui"],
+            &["ui", "--minimized"],
+            &["tray"],
+        ] {
+            assert_eq!(detached_show_mode(&args(hidden)), SW_HIDE, "{hidden:?}");
+        }
+        for visible in [
+            &["watch"][..],
+            &["-E", "w", "--top", "5"],
+            &["mon"],
+            &["--config", "daemon", "watch"],
+            &[],
+        ] {
+            assert_eq!(detached_show_mode(&args(visible)), SW_SHOWNORMAL, "{visible:?}");
+        }
+    }
+
+    #[test]
+    fn elevate_flags_after_separator_are_preserved() {
+        assert_eq!(
+            build_elevated_params(&args(&["-E", "task", "install", "--", "clean", "-E"]), None),
+            "task install -- clean -E"
+        );
+    }
+
+    #[test]
+    fn path_options_become_absolute_everywhere() {
+        let cwd = std::env::current_dir().unwrap();
+        let full = |name: &str| cwd.join(name).to_string_lossy().into_owned();
+        assert_eq!(
+            absolutize_path_args(&args(&[
+                "--config", "a.toml", "gui", "--screenshot-bmp=b.bmp", "--", "--config", "c.toml",
+            ])),
+            vec![
+                "--config".to_string(),
+                full("a.toml"),
+                "gui".into(),
+                format!("--screenshot-bmp={}", full("b.bmp")),
+                "--".into(),
+                "--config".into(),
+                full("c.toml"),
+            ]
+        );
+        let untouched = args(&["--config", r"C:\x\y.toml", "clean", "--exclude=a.exe", "--config"]);
+        assert_eq!(absolutize_path_args(&untouched), untouched);
+    }
+
+    #[test]
+    fn capture_files_are_unique_and_removed() {
+        let first = TempFileGuard::create().unwrap();
+        let second = TempFileGuard::create().unwrap();
+        assert_ne!(first.path(), second.path());
+        assert!(first.path().is_file() && second.path().is_file());
+        let kept = first.path().to_path_buf();
+        drop(first);
+        assert!(!kept.exists());
+        assert!(second.path().is_file());
+    }
 
     #[test]
     #[cfg(target_pointer_width = "64")]
@@ -541,6 +719,7 @@ mod tests {
 
     #[test]
     fn const_wide_literals_match_to_wide() {
+        assert_eq!(OLE32_DLL_W, to_wide("ole32.dll").as_slice());
         assert_eq!(SHELL32_DLL_W, to_wide("shell32.dll").as_slice());
         assert_eq!(RUNAS_W, to_wide("runas").as_slice());
     }
@@ -618,12 +797,15 @@ mod tests {
 
     #[test]
     fn stream_file_to_writer_streams_large_output_and_cleans_up() {
-        let tmp_path = std::env::temp_dir()
-            .join(format!("ramzero-test-stream-{}.out", std::process::id()));
-
+        let tmp_path;
         {
-            let guard = TempFileGuard::new(tmp_path.clone());
+            let guard = TempFileGuard::create().unwrap();
+            tmp_path = guard.path().to_path_buf();
             let mut sink = Vec::new();
+            assert_eq!(
+                stream_file_to_writer(Path::new(r"C:\ramzero-missing.out"), &mut sink).unwrap(),
+                0
+            );
             assert_eq!(stream_file_to_writer(guard.path(), &mut sink).unwrap(), 0);
             assert!(sink.is_empty());
 

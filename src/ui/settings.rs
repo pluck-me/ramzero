@@ -1,12 +1,16 @@
 //! The `Settings... (F2)` window: custom drawn so it follows the light and dark themes.
+//! Changes apply immediately. Tab or Up/Down move between rows, Space toggles, Left/Right step,
+//! Enter and Esc close.
 
 use super::ffi::*;
 use super::paint::{fill, frame, paint_buffered, scale, text, Fonts, Theme};
 use super::prefs::Prefs;
 use crate::winapi::to_wide;
+use std::cell::Cell;
 use std::ptr;
 
 const CLASS: &str = "RamZeroSettingsWindow";
+const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
 const WIDTH: i32 = 340;
 const ROW_H: i32 = 24;
 const SECTION_H: i32 = 22;
@@ -58,6 +62,11 @@ const ITEMS: &[Item] = &[
     Item::Check(Flag::CloseToTray, "Minimize and close to tray"),
     Item::Check(Flag::StartMinimized, "Start minimized"),
 ];
+
+thread_local! {
+    /// Row outlined for keyboard use; `None` until the keyboard is used.
+    static FOCUS: Cell<Option<usize>> = const { Cell::new(None) };
+}
 
 impl Flag {
     fn get(self, p: &mut Prefs) -> &mut bool {
@@ -116,6 +125,19 @@ fn step_value(steps: &[u32], current: u32, up: bool) -> u32 {
     next.copied().unwrap_or(current)
 }
 
+/// Next focusable row in the given direction, wrapping around and skipping section titles.
+fn move_focus(current: Option<usize>, forward: bool) -> usize {
+    let count = ITEMS.len();
+    let step = if forward { 1 } else { count - 1 };
+    let mut index = current.unwrap_or(if forward { count - 1 } else { 0 });
+    loop {
+        index = (index + step) % count;
+        if !matches!(ITEMS[index], Item::Section(_)) {
+            return index;
+        }
+    }
+}
+
 fn item_rects(dpi: u32) -> (Vec<Rect>, i32) {
     let s = |v| scale(v, dpi);
     let mut y = 6;
@@ -143,7 +165,7 @@ fn step_buttons(row: Rect, dpi: u32) -> (Rect, Rect) {
     (minus, plus)
 }
 
-fn render(hdc: Handle, prefs: &mut Prefs, client: Rect, dpi: u32) {
+fn render(hdc: Handle, prefs: &mut Prefs, client: Rect, dpi: u32, focus: Option<usize>) {
     let theme = Theme::of(prefs.dark);
     let fonts = Fonts::new(dpi);
     let s = |v| scale(v, dpi);
@@ -154,7 +176,10 @@ fn render(hdc: Handle, prefs: &mut Prefs, client: Rect, dpi: u32) {
         SelectObject(hdc, fonts.text)
     };
     let (rects, _) = item_rects(dpi);
-    for (item, &row) in ITEMS.iter().zip(&rects) {
+    for (i, (item, &row)) in ITEMS.iter().zip(&rects).enumerate() {
+        if focus == Some(i) {
+            frame(hdc, row, theme.dim, line);
+        }
         match *item {
             Item::Section(title) => {
                 let strip = Rect::new(row.left, row.top + s(2), row.right, row.bottom - s(1));
@@ -200,6 +225,26 @@ fn render(hdc: Handle, prefs: &mut Prefs, client: Rect, dpi: u32) {
     }
 }
 
+/// Move a stepper to its neighbouring value; returns whether it changed.
+fn step(prefs: &mut Prefs, number: Number, up: bool) -> bool {
+    let value = number.get(prefs);
+    let next = step_value(number.steps(), *value, up);
+    std::mem::replace(value, next) != next
+}
+
+/// Apply Space (toggle) or Left/Right (step) to row `index`; returns whether anything changed.
+fn press(prefs: &mut Prefs, index: usize, key: usize) -> bool {
+    match (ITEMS[index], key) {
+        (Item::Check(flag, _), VK_SPACE) => {
+            let value = flag.get(prefs);
+            *value = !*value;
+            true
+        }
+        (Item::Step(number, _), VK_LEFT | VK_RIGHT) => step(prefs, number, key == VK_RIGHT),
+        _ => false,
+    }
+}
+
 /// Apply a click to `prefs`; returns whether anything changed.
 fn click(prefs: &mut Prefs, x: i32, y: i32, dpi: u32) -> bool {
     let (rects, _) = item_rects(dpi);
@@ -219,11 +264,7 @@ fn click(prefs: &mut Prefs, x: i32, y: i32, dpi: u32) -> bool {
             if !up && !minus.contains(x, y) {
                 return false;
             }
-            let value = number.get(prefs);
-            let next = step_value(number.steps(), *value, up);
-            let changed = next != *value;
-            *value = next;
-            changed
+            step(prefs, number, up)
         }
     }
 }
@@ -231,13 +272,13 @@ fn click(prefs: &mut Prefs, x: i32, y: i32, dpi: u32) -> bool {
 unsafe extern "system" fn wnd_proc(hwnd: Handle, msg: u32, w: usize, l: isize) -> isize {
     match msg {
         WM_PAINT => {
-            let prefs = super::with(|app| app.prefs.clone());
+            let Some(mut prefs) = super::with(|app| app.prefs.clone()) else {
+                return DefWindowProcW(hwnd, msg, w, l);
+            };
             paint_buffered(hwnd, |hdc| {
-                if let Some(mut prefs) = prefs {
-                    let mut client = Rect::default();
-                    GetClientRect(hwnd, &mut client);
-                    render(hdc, &mut prefs, client, window_dpi(hwnd));
-                }
+                let mut client = Rect::default();
+                GetClientRect(hwnd, &mut client);
+                render(hdc, &mut prefs, client, window_dpi(hwnd), FOCUS.get());
             });
             0
         }
@@ -253,12 +294,42 @@ unsafe extern "system" fn wnd_proc(hwnd: Handle, msg: u32, w: usize, l: isize) -
             }
             0
         }
-        WM_KEYDOWN if w == VK_ESCAPE => {
-            DestroyWindow(hwnd);
+        WM_KEYDOWN => {
+            match w {
+                VK_ESCAPE | VK_RETURN => {
+                    DestroyWindow(hwnd);
+                }
+                VK_TAB | VK_UP | VK_DOWN => {
+                    let forward = w == VK_DOWN || (w == VK_TAB && GetKeyState(VK_SHIFT) >= 0);
+                    FOCUS.set(Some(move_focus(FOCUS.get(), forward)));
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                VK_SPACE | VK_LEFT | VK_RIGHT => {
+                    let Some(index) = FOCUS.get() else {
+                        return 0;
+                    };
+                    if super::with(|app| press(&mut app.prefs, index, w)) == Some(true) {
+                        super::prefs_changed();
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                }
+                _ => {}
+            }
             0
         }
         WM_DPICHANGED => {
-            resize(hwnd, window_dpi(hwnd));
+            // Follow the suggested position, or the window can bounce between two monitors.
+            let suggested = *(l as *const Rect);
+            SetWindowPos(
+                hwnd,
+                ptr::null_mut(),
+                suggested.left,
+                suggested.top,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            resize(hwnd, (w & 0xFFFF) as u32);
             0
         }
         WM_DESTROY => {
@@ -271,8 +342,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Handle, msg: u32, w: usize, l: isize) -
 
 fn resize(hwnd: Handle, dpi: u32) {
     let (_, height) = item_rects(dpi);
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    let (w, h) = outer_size(scale(WIDTH, dpi), height, style, false, dpi);
+    let (w, h) = outer_size(scale(WIDTH, dpi), height, STYLE, false, dpi);
     unsafe {
         SetWindowPos(
             hwnd,
@@ -301,11 +371,19 @@ pub fn register(instance: Handle, cursor: Handle) {
         background: ptr::null_mut(),
         menu_name: ptr::null(),
         class_name: name.as_ptr(),
-        icon_sm: super::tray::app_icon(16),
+        icon_sm: super::tray::app_icon(unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16)),
     };
     unsafe {
         RegisterClassExW(&class);
     }
+}
+
+/// Shift a window of `size` at (`x`, `y`) so it stays inside `area`; the top left corner wins.
+fn keep_inside(area: Rect, x: i32, y: i32, size: (i32, i32)) -> (i32, i32) {
+    (
+        x.min(area.right - size.0).max(area.left),
+        y.min(area.bottom - size.1).max(area.top),
+    )
 }
 
 /// Create the window next to `owner`. The caller tracks the returned handle.
@@ -319,7 +397,7 @@ pub fn open(owner: Handle, dark: bool, on_top: bool) -> Handle {
             if on_top { WS_EX_TOPMOST } else { 0 },
             class.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+            STYLE,
             anchor.left + 24,
             anchor.top + 40,
             100,
@@ -330,8 +408,25 @@ pub fn open(owner: Handle, dark: bool, on_top: bool) -> Handle {
             ptr::null_mut(),
         );
         if !hwnd.is_null() {
+            FOCUS.set(None);
             set_dark_title_bar(hwnd, dark);
             resize(hwnd, window_dpi(hwnd));
+            // The main window often sits in the corner above the tray.
+            let mut rect = Rect::default();
+            GetWindowRect(hwnd, &mut rect);
+            if let Some(area) = work_area(&anchor) {
+                let size = (rect.right - rect.left, rect.bottom - rect.top);
+                let (x, y) = keep_inside(area, rect.left, rect.top, size);
+                SetWindowPos(
+                    hwnd,
+                    ptr::null_mut(),
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
             ShowWindow(hwnd, SW_SHOW);
         }
         hwnd
@@ -352,5 +447,60 @@ mod tests {
         assert_eq!(step_value(steps, 0, false), 0);
         assert_eq!(Number::Every.format(0), "Off");
         assert_eq!(Number::Danger.format(90), "90%");
+    }
+
+    #[test]
+    fn keyboard_reaches_every_control_and_changes_it() {
+        let mut seen = Vec::new();
+        let mut focus = move_focus(None, true);
+        while !seen.contains(&focus) {
+            assert!(!matches!(ITEMS[focus], Item::Section(_)));
+            assert_eq!(move_focus(Some(move_focus(Some(focus), true)), false), focus);
+            seen.push(focus);
+            focus = move_focus(Some(focus), true);
+        }
+        let controls = ITEMS.iter().filter(|i| !matches!(i, Item::Section(_)));
+        assert_eq!(seen.len(), controls.count());
+        assert_eq!(move_focus(None, false), ITEMS.len() - 1);
+
+        let mut prefs = Prefs::defaults(&crate::config::AppConfig::default());
+        for index in seen {
+            let before = prefs.clone();
+            match ITEMS[index] {
+                Item::Check(..) => {
+                    assert!(!press(&mut prefs, index, VK_RIGHT));
+                    assert!(press(&mut prefs, index, VK_SPACE));
+                }
+                _ => {
+                    assert!(!press(&mut prefs, index, VK_SPACE));
+                    let moved = press(&mut prefs, index, VK_RIGHT);
+                    assert!(moved || press(&mut prefs, index, VK_LEFT));
+                }
+            }
+            assert_ne!(prefs, before);
+        }
+    }
+
+    #[test]
+    fn clicks_land_on_the_drawn_controls_at_any_dpi() {
+        for dpi in [96, 120, 144, 192] {
+            let mut prefs = Prefs::defaults(&crate::config::AppConfig::default());
+            let (rects, height) = item_rects(dpi);
+            assert!(rects.last().unwrap().bottom <= height);
+            let (minus, plus) = step_buttons(rects[1], dpi);
+            assert!(click(&mut prefs, plus.left + 1, plus.top + 1, dpi));
+            assert_eq!(prefs.above, 50);
+            assert!(click(&mut prefs, minus.left + 1, minus.top + 1, dpi));
+            assert_eq!(prefs.above, 0);
+            assert!(!click(&mut prefs, rects[0].left + 1, rects[0].top + 1, dpi));
+        }
+    }
+
+    #[test]
+    fn window_is_kept_inside_the_work_area() {
+        let area = Rect::new(-1920, 0, 0, 1040);
+        assert_eq!(keep_inside(area, -300, 900, (360, 400)), (-360, 640));
+        assert_eq!(keep_inside(area, -1000, 100, (360, 400)), (-1000, 100));
+        assert_eq!(keep_inside(area, -5000, -9, (360, 2000)), (-1920, 0));
     }
 }

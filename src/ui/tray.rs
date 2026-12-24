@@ -10,6 +10,7 @@ const ICON_ID: u32 = 1;
 /// Sentinel pixel turned fully transparent by `into_icon`.
 const CLEAR: u32 = rgb(0xFF, 0x00, 0xFF);
 
+/// Convert a drawing into an icon; null on failure.
 fn into_icon(mut canvas: Canvas) -> Handle {
     let size = canvas.width;
     for p in canvas.pixels() {
@@ -28,7 +29,7 @@ fn into_icon(mut canvas: Canvas) -> Handle {
             x_hotspot: 0,
             y_hotspot: 0,
             mask,
-            color: canvas.bitmap,
+            color: canvas.deselect(),
         };
         let icon = CreateIconIndirect(&info);
         DeleteObject(mask);
@@ -85,11 +86,17 @@ pub fn app_icon(size: i32) -> Handle {
     into_icon(canvas)
 }
 
+/// Copy whole characters into a NUL-terminated buffer, never splitting a surrogate pair.
 fn copy_wide<const N: usize>(target: &mut [u16; N], value: &str) {
     let mut len = 0;
-    for (slot, unit) in target.iter_mut().take(N - 1).zip(value.encode_utf16()) {
-        *slot = unit;
-        len += 1;
+    for ch in value.chars() {
+        let mut units = [0u16; 2];
+        let units = ch.encode_utf16(&mut units);
+        if len + units.len() >= N {
+            break;
+        }
+        target[len..len + units.len()].copy_from_slice(units);
+        len += units.len();
     }
     target[len] = 0;
 }
@@ -107,20 +114,22 @@ fn data(hwnd: Handle) -> NotifyIconDataW {
 pub struct Tray {
     pub added: bool,
     icon: Option<Handle>,
-    badge: (u32, u32),
+    badge: (i32, u32, u32),
 }
 
 impl Tray {
-    /// Add or refresh the icon. The badge is only redrawn when its number or colour changes.
+    /// Add or refresh the icon. The badge is only redrawn when its size, number or
+    /// colour changes.
     pub fn update(&mut self, hwnd: Handle, size: i32, percent: u32, color: u32, tip: &str) {
-        if self.icon.is_none() || self.badge != (percent, color) {
+        let badge = (size, percent, color);
+        let mut retired = None;
+        if self.icon.is_none() || self.badge != badge {
             let icon = badge_icon(size, percent, color);
-            if let Some(old) = self.icon.replace(icon) {
-                unsafe {
-                    DestroyIcon(old);
-                }
+            // Out of GDI memory: keep showing the old badge and retry on the next update.
+            if !icon.is_null() {
+                retired = self.icon.replace(icon);
+                self.badge = badge;
             }
-            self.badge = (percent, color);
         }
 
         let mut d = data(hwnd);
@@ -130,13 +139,18 @@ impl Tray {
         copy_wide(&mut d.tip, tip);
 
         unsafe {
-            if self.added && Shell_NotifyIconW(NIM_MODIFY, &d) != 0 {
-                return;
+            if !self.added || Shell_NotifyIconW(NIM_MODIFY, &d) == 0 {
+                // NIM_ADD fails while the icon still exists: Explorer also broadcasts
+                // TaskbarCreated on DPI changes, and a timed-out add may have gone through.
+                self.added = Shell_NotifyIconW(NIM_ADD, &d) != 0
+                    || Shell_NotifyIconW(NIM_MODIFY, &d) != 0;
+                if self.added {
+                    d.version = NOTIFYICON_VERSION_4;
+                    Shell_NotifyIconW(NIM_SETVERSION, &d);
+                }
             }
-            self.added = Shell_NotifyIconW(NIM_ADD, &d) != 0;
-            if self.added {
-                d.version = NOTIFYICON_VERSION_4;
-                Shell_NotifyIconW(NIM_SETVERSION, &d);
+            if let Some(old) = retired {
+                DestroyIcon(old);
             }
         }
     }
@@ -170,5 +184,46 @@ impl Tray {
                 DestroyIcon(icon);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tooltips_are_cut_between_characters_and_terminated() {
+        // The emoji would occupy units 126 and 127, leaving no room for the terminator.
+        let mut tip = [0xFFFFu16; 128];
+        copy_wide(&mut tip, &format!("{}\u{1F4BE}tail", "a".repeat(126)));
+        assert_eq!(tip[125], u16::from(b'a'));
+        assert_eq!(tip[126], 0);
+
+        let mut tip = [0xFFFFu16; 128];
+        copy_wide(&mut tip, &format!("{}\u{1F4BE}tail", "a".repeat(125)));
+        assert_eq!(tip[127], 0);
+        assert!(String::from_utf16(&tip[..127]).unwrap().ends_with('\u{1F4BE}'));
+
+        let mut tip = [0xFFFFu16; 128];
+        copy_wide(&mut tip, &"b".repeat(400));
+        assert_eq!((tip[126], tip[127]), (u16::from(b'b'), 0));
+
+        let mut empty = [0xFFFFu16; 4];
+        copy_wide(&mut empty, "");
+        assert_eq!(empty[0], 0);
+    }
+
+    #[test]
+    fn redrawing_the_badge_releases_every_gdi_object() {
+        let before = gui_object_count();
+        for i in 0..200u32 {
+            let icon = badge_icon([16, 20, 24, 32][i as usize % 4], i % 101, rgb(0, 0x80, 0x40));
+            assert!(!icon.is_null());
+            unsafe {
+                DestroyIcon(icon);
+            }
+        }
+        // Tests run in parallel, so other tests may hold a few objects of their own.
+        assert!(gui_object_count() < before + 50);
     }
 }

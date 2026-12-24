@@ -4,10 +4,11 @@
 //! flushes once per tick over a locked stdout handle, and calls `self_trim_footprint()`
 //! after each frame to keep RamZero's resident working set minimal.
 
+use crate::cli::commands::DisplayTrunc;
 use crate::cli::WatchArgs;
 use crate::config::AppConfig;
 use crate::engine::{execute_clean, CleanPreset, CleanRequest};
-use crate::error::Result;
+use crate::error::{MemError, Result};
 use crate::format::{level_ansi, BOLD, CYAN, DIM, GREEN, MAGENTA, RED, RESET, YELLOW};
 use crate::history::HistoryStore;
 use crate::winapi::console::{poll_key, Key, RawConsoleGuard};
@@ -17,26 +18,95 @@ use crate::winapi::memory_pressure::{
 };
 use crate::winapi::privileges::enable_all_memory_privileges;
 use crate::winapi::processes::{ProcessMemoryInfo, ProcessScanner};
-use crate::winapi::{get_self_memory_bytes, local_time_now, self_trim_footprint};
+use crate::winapi::{
+    get_self_memory_bytes, install_ctrl_c_handler, local_time_now, self_trim_footprint,
+};
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::ffi::c_void;
 use std::fmt::{self, Write as FmtWrite};
-use std::io::{stdout, Write};
+use std::io::{stdin, stdout, Write};
+use std::os::windows::io::AsRawHandle;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// `CONSOLE_SCREEN_BUFFER_INFO`.
+#[repr(C)]
+#[derive(Default)]
+struct ScreenBufferInfo {
+    size: [i16; 2],
+    cursor: [i16; 2],
+    attributes: u16,
+    /// Visible window as left, top, right, bottom (inclusive).
+    window: [i16; 4],
+    max_window: [i16; 2],
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetConsoleMode(h_console_handle: *mut c_void, lp_mode: *mut u32) -> i32;
+    fn GetConsoleScreenBufferInfo(
+        h_console_output: *mut c_void,
+        lp_console_screen_buffer_info: *mut ScreenBufferInfo,
+    ) -> i32;
+}
+
+/// Visible console size as `(columns, rows)`, or `None` when stdout is not a console.
+fn console_size() -> Option<(usize, usize)> {
+    let mut info = ScreenBufferInfo::default();
+    if unsafe { GetConsoleScreenBufferInfo(stdout().as_raw_handle().cast(), &mut info) } == 0 {
+        return None;
+    }
+    let [left, top, right, bottom] = info.window.map(i32::from);
+    let span = |from: i32, to: i32| usize::try_from(to - from + 1).unwrap_or(0).max(1);
+    Some((span(left, right), span(top, bottom)))
+}
+
+fn stdin_is_console() -> bool {
+    let mut mode = 0;
+    unsafe { GetConsoleMode(stdin().as_raw_handle().cast(), &mut mode) != 0 }
+}
+
+fn hotkey_preset(key: char) -> Option<CleanPreset> {
+    match key.to_ascii_lowercase() {
+        's' => Some(CleanPreset::Safe),
+        'c' => Some(CleanPreset::Default),
+        'g' => Some(CleanPreset::Gaming),
+        'f' => Some(CleanPreset::Full),
+        'm' => Some(CleanPreset::Max),
+        'u' => Some(CleanPreset::Ultra),
+        _ => None,
+    }
+}
 
 /// Interactive real-time terminal dashboard with live Health Grade, sparkline,
 /// page lists, top processes, and instant clean hotkeys.
 pub fn cmd_watch(args: &WatchArgs, cfg: &AppConfig, use_color: bool) -> Result<()> {
+    // Without a console there are no keys to quit with, and waiting for them would spin.
+    let Some(mut size) = console_size().filter(|_| stdin_is_console()) else {
+        return Err(MemError::InvalidInput(
+            "'watch' needs an interactive console; use 'ramzero status' when redirecting input or output"
+                .into(),
+        ));
+    };
+
     let privs = enable_all_memory_privileges();
+    // Ctrl+Break is delivered as a signal even in raw mode. Leave the loop normally so that
+    // the guard restores the screen.
+    let running = Arc::new(AtomicBool::new(true));
+    install_ctrl_c_handler(running.clone());
     let _guard = RawConsoleGuard::enter()?;
 
     let stdout_handle = stdout();
     let mut out = stdout_handle.lock();
     let mut frame = String::with_capacity(4096);
+    let mut screen = String::with_capacity(4096);
     let mut scanner = ProcessScanner::new();
 
     let refresh = Duration::from_millis(args.interval_ms.max(250));
-    let mut last_tick = Instant::now() - refresh;
+    // `None` requests a sample right away, even while paused.
+    let mut last_tick: Option<Instant> = None;
     let mut paused = false;
     let mut force_redraw = true;
     let mut history_samples: VecDeque<f64> = VecDeque::with_capacity(48);
@@ -58,11 +128,16 @@ pub fn cmd_watch(args: &WatchArgs, cfg: &AppConfig, use_color: bool) -> Result<(
         dim_rule.push_str(RESET);
     }
 
-    loop {
-        let should_sample = !paused && last_tick.elapsed() >= refresh;
-        if should_sample {
-            last_tick = Instant::now();
-            if let Ok(snap) = query_memory_snapshot() {
+    while running.load(Ordering::Relaxed) {
+        if last_tick.is_none_or(|t| !paused && t.elapsed() >= refresh) {
+            last_tick = Some(Instant::now());
+            let sample = query_memory_snapshot();
+            if last_snap.is_none() {
+                if let Err(e) = sample {
+                    return Err(e);
+                }
+            }
+            if let Ok(snap) = sample {
                 if history_samples.len() >= 48 {
                     history_samples.pop_front();
                 }
@@ -80,9 +155,9 @@ pub fn cmd_watch(args: &WatchArgs, cfg: &AppConfig, use_color: bool) -> Result<(
                         b.working_set_bytes.cmp(&a.working_set_bytes)
                     });
                     procs.truncate(top_n);
-                    procs.sort_unstable_by(|a, b| b.working_set_bytes.cmp(&a.working_set_bytes));
+                    procs.sort_unstable_by_key(|p| std::cmp::Reverse(p.working_set_bytes));
                 } else {
-                    procs.sort_unstable_by(|a, b| b.working_set_bytes.cmp(&a.working_set_bytes));
+                    procs.sort_unstable_by_key(|p| std::cmp::Reverse(p.working_set_bytes));
                 }
 
                 last_snap = Some(snap);
@@ -90,6 +165,13 @@ pub fn cmd_watch(args: &WatchArgs, cfg: &AppConfig, use_color: bool) -> Result<(
                 last_procs = procs;
                 force_redraw = true;
             }
+        }
+
+        let current_size = console_size().unwrap_or(size);
+        if current_size != size {
+            size = current_size;
+            force_redraw = true;
+            out.write_all(b"\x1b[2J")?;
         }
 
         if force_redraw {
@@ -109,8 +191,10 @@ pub fn cmd_watch(args: &WatchArgs, cfg: &AppConfig, use_color: bool) -> Result<(
                     banner_msg.as_deref(),
                     cfg,
                     use_color,
+                    size.1,
                 );
-                out.write_all(frame.as_bytes())?;
+                fit_frame(&frame, size.0, size.1, &mut screen);
+                out.write_all(screen.as_bytes())?;
                 out.flush()?;
                 self_trim_footprint();
             }
@@ -127,41 +211,17 @@ pub fn cmd_watch(args: &WatchArgs, cfg: &AppConfig, use_color: bool) -> Result<(
                         "Updates resumed"
                     }));
                     if !paused {
-                        last_tick = Instant::now() - refresh;
+                        last_tick = None;
                     }
                     force_redraw = true;
                 }
-                Key::Char('s') | Key::Char('S') => {
-                    banner_msg = Some(Cow::Owned(run_inline_clean(CleanPreset::Safe, cfg)));
-                    last_tick = Instant::now() - refresh;
-                    force_redraw = true;
+                Key::Char(c) => {
+                    if let Some(preset) = hotkey_preset(c) {
+                        banner_msg = Some(Cow::Owned(run_inline_clean(preset, cfg)));
+                        last_tick = None;
+                        force_redraw = true;
+                    }
                 }
-                Key::Char('c') | Key::Char('C') => {
-                    banner_msg = Some(Cow::Owned(run_inline_clean(CleanPreset::Default, cfg)));
-                    last_tick = Instant::now() - refresh;
-                    force_redraw = true;
-                }
-                Key::Char('g') | Key::Char('G') => {
-                    banner_msg = Some(Cow::Owned(run_inline_clean(CleanPreset::Gaming, cfg)));
-                    last_tick = Instant::now() - refresh;
-                    force_redraw = true;
-                }
-                Key::Char('f') | Key::Char('F') => {
-                    banner_msg = Some(Cow::Owned(run_inline_clean(CleanPreset::Full, cfg)));
-                    last_tick = Instant::now() - refresh;
-                    force_redraw = true;
-                }
-                Key::Char('m') | Key::Char('M') => {
-                    banner_msg = Some(Cow::Owned(run_inline_clean(CleanPreset::Max, cfg)));
-                    last_tick = Instant::now() - refresh;
-                    force_redraw = true;
-                }
-                Key::Char('u') | Key::Char('U') => {
-                    banner_msg = Some(Cow::Owned(run_inline_clean(CleanPreset::Ultra, cfg)));
-                    last_tick = Instant::now() - refresh;
-                    force_redraw = true;
-                }
-                _ => {}
             }
         }
     }
@@ -295,19 +355,57 @@ impl fmt::Display for DisplayDuration {
     }
 }
 
-struct DisplayTrunc<'a>(&'a str, usize);
+/// Terminal columns taken by `c`: two for East Asian wide characters and emoji.
+fn char_width(c: char) -> usize {
+    match u32::from(c) {
+        0x1100..=0x115F
+        | 0x2E80..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE6F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1FAFF
+        | 0x20000..=0x3FFFD => 2,
+        _ => 1,
+    }
+}
 
-impl fmt::Display for DisplayTrunc<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.0.len() <= self.1 || self.0.chars().count() <= self.1 {
-            return f.pad(self.0);
+/// Copy `frame` into `out`, cut to `cols` x `rows`. A longer line would wrap and extra lines
+/// would scroll the screen, breaking every following repaint. Escape sequences are kept.
+fn fit_frame(frame: &str, cols: usize, rows: usize, out: &mut String) {
+    out.clear();
+    // The last column stays free: clearing to end of line there would erase its character.
+    let limit = cols.saturating_sub(1).max(1);
+    let (mut row, mut width) = (1, 0);
+    let mut chars = frame.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => {
+                out.push(c);
+                for part in chars.by_ref() {
+                    out.push(part);
+                    if part != '[' && ('\x40'..='\x7e').contains(&part) {
+                        break;
+                    }
+                }
+            }
+            '\n' => {
+                if row >= rows {
+                    return;
+                }
+                out.push_str("\r\n");
+                row += 1;
+                width = 0;
+            }
+            _ if c.is_control() => {}
+            _ if width + char_width(c) <= limit => {
+                out.push(c);
+                width += char_width(c);
+            }
+            // Do not let a later narrow character slip in after a cut wide one.
+            _ => width = limit,
         }
-        let mut sb = StackBuf::<160>::new();
-        for c in self.0.chars().take(self.1.saturating_sub(1)) {
-            let _ = sb.write_char(c);
-        }
-        let _ = sb.write_char('…');
-        f.pad(sb.as_str())
     }
 }
 
@@ -426,6 +524,7 @@ fn render_frame(
     banner: Option<&str>,
     cfg: &AppConfig,
     use_color: bool,
+    rows: usize,
 ) {
     frame.clear();
     // Move cursor to top-left without full-screen flash
@@ -610,8 +709,10 @@ fn render_frame(
     write_styled(frame, BOLD, use_color, format_args!("{:>11}", "Peak WS"));
     frame.push_str("\x1b[K\r\n");
 
+    // Drop processes rather than the banner when the window is short.
+    let used_rows = frame.matches('\n').count() + if banner.is_some() { 2 } else { 0 };
     let total_ram = snap.physical.total_bytes as f64;
-    for p in top_procs {
+    for p in top_procs.iter().take(rows.saturating_sub(used_rows)) {
         let pct = if total_ram > 0.0 {
             (p.working_set_bytes as f64 / total_ram) * 100.0
         } else {
@@ -638,4 +739,88 @@ fn render_frame(
 
     // Clear any leftover lines below the frame
     frame.push_str("\x1b[J");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fit(frame: &str, cols: usize, rows: usize) -> String {
+        let mut out = String::new();
+        fit_frame(frame, cols, rows, &mut out);
+        out
+    }
+
+    #[test]
+    fn screen_buffer_info_layout_is_22_bytes() {
+        assert_eq!(std::mem::size_of::<ScreenBufferInfo>(), 22);
+    }
+
+    #[test]
+    fn fit_frame_cuts_columns_but_keeps_escapes() {
+        assert_eq!(fit("abcdef\x1b[K\r\nxy", 4, 9), "abc\x1b[K\r\nxy");
+        assert_eq!(fit("\x1b[31mabcdef\x1b[0m!", 4, 9), "\x1b[31mabc\x1b[0m");
+        // A wide character that does not fit is dropped whole.
+        assert_eq!(fit("a漢b", 3, 9), "a");
+        assert_eq!(fit("a漢b", 4, 9), "a漢");
+        assert_eq!(fit("███", 3, 9), "██");
+    }
+
+    #[test]
+    fn fit_frame_cuts_rows_without_trailing_newline() {
+        assert_eq!(fit("a\r\nb\r\nc\r\n", 80, 2), "a\r\nb");
+        assert_eq!(fit("a\r\nb\r\n", 80, 3), "a\r\nb\r\n");
+        assert_eq!(fit("ab", 0, 0), "a");
+        assert_eq!(fit("a\x1b[", 80, 1), "a\x1b[");
+    }
+
+    #[test]
+    fn rendered_frame_fits_any_window() {
+        let snap = query_memory_snapshot().unwrap();
+        let mut procs = ProcessScanner::new().scan().unwrap();
+        procs[0].name = "漢字\x1b[2Jé".repeat(20);
+        procs.truncate(40);
+        let health = analyze_with_snapshot(&snap, &procs);
+        let samples = VecDeque::from([0.0, f64::NAN, 50.0, 250.0]);
+        let (mut frame, mut screen) = (String::new(), String::new());
+
+        for (cols, rows) in [(1, 1), (10, 3), (80, 24), (120, 30), (400, 200)] {
+            render_frame(
+                &mut frame,
+                &snap,
+                Some(&health),
+                &procs,
+                &samples,
+                "────",
+                false,
+                true,
+                123,
+                Some("banner"),
+                &AppConfig::default(),
+                true,
+                rows,
+            );
+            fit_frame(&frame, cols, rows, &mut screen);
+            // Rows are separated by newlines, so more than `rows - 1` would scroll.
+            assert!(screen.matches('\n').count() < rows, "{cols}x{rows}");
+            assert_eq!(screen.contains("Last Action"), rows >= 24 && cols >= 80);
+            assert_eq!(screen.matches("\x1b[2J").count(), 0);
+        }
+    }
+
+    #[test]
+    fn hotkeys_cover_every_preset_in_both_cases() {
+        for (key, preset) in [
+            ('s', CleanPreset::Safe),
+            ('c', CleanPreset::Default),
+            ('g', CleanPreset::Gaming),
+            ('f', CleanPreset::Full),
+            ('m', CleanPreset::Max),
+            ('u', CleanPreset::Ultra),
+        ] {
+            assert_eq!(hotkey_preset(key), Some(preset));
+            assert_eq!(hotkey_preset(key.to_ascii_uppercase()), Some(preset));
+        }
+        assert_eq!(hotkey_preset('x'), None);
+    }
 }
