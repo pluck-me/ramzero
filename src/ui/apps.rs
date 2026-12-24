@@ -8,7 +8,7 @@
 use super::access;
 use super::ffi::*;
 use super::menu;
-use super::paint::{fill, frame, paint_buffered, scale, text, text_width, triangle, Fonts, Theme};
+use super::paint::{fill, frame, scale, text, text_width, triangle, Fonts, Theme};
 use super::settings::keep_inside;
 use super::tray::copy_wide;
 use crate::config::{AppConfig, CleanConfig, ProcessList};
@@ -57,6 +57,8 @@ struct AppRow {
 struct State {
     hwnd: Handle,
     list: Cell<Handle>,
+    /// The text below the list. It is a control, so that a screen reader can read it at any time.
+    line: Cell<Handle>,
     /// Window procedure of the list view.
     list_proc: Cell<Option<WndProc>>,
     fonts: RefCell<Fonts>,
@@ -64,7 +66,6 @@ struct State {
     rows: RefCell<Vec<AppRow>>,
     /// Column that the rows are sorted by, and whether their order is turned around.
     sort: Cell<(usize, bool)>,
-    status: RefCell<String>,
     scanning: Cell<bool>,
     trimming: Cell<bool>,
 }
@@ -233,11 +234,8 @@ impl State {
     }
 
     fn set_status(&self, status: String) {
-        access::say(self.hwnd, &status);
-        self.status.replace(status);
-        unsafe {
-            InvalidateRect(self.hwnd, ptr::null(), 0);
-        }
+        send(self.line.get(), WM_SETTEXT, 0, to_wide(&status).as_ptr() as isize);
+        access::say(self.line.get(), 0);
     }
 
     fn refresh(&self) {
@@ -272,8 +270,7 @@ impl State {
                 self.show(Some(rows));
                 // The keys. By now, a screen reader has begun with the window and the list.
                 if is_first {
-                    let keys = self.status.borrow().clone();
-                    access::say(self.hwnd, &keys);
+                    access::say(self.line.get(), 0);
                 }
             }
         }
@@ -346,10 +343,13 @@ impl State {
         let mut client = Rect::default();
         unsafe {
             GetClientRect(self.hwnd, &mut client);
-            let height = (client.bottom - scale(STATUS_H, self.dpi())).max(0);
+            let (line, margin) = (scale(STATUS_H, self.dpi()), scale(PAD, self.dpi()));
+            let height = (client.bottom - line).max(0);
             let flags = SWP_NOZORDER | SWP_NOACTIVATE;
             SetWindowPos(self.list.get(), ptr::null_mut(), 0, 0, client.right, height, flags);
-            InvalidateRect(self.hwnd, ptr::null(), 0);
+            SetWindowPos(self.line.get(), ptr::null_mut(), margin, height, client.right - 2 * margin, line, flags);
+            InvalidateRect(self.hwnd, ptr::null(), 1);
+            InvalidateRect(self.line.get(), ptr::null(), 1);
         }
         self.fit_columns();
     }
@@ -358,6 +358,7 @@ impl State {
         let old = self.fonts.replace(Fonts::new(dpi));
         let font = self.fonts.borrow().text;
         send(self.list.get(), WM_SETFONT, font as usize, 0);
+        send(self.line.get(), WM_SETFONT, self.fonts.borrow().small as usize, 0);
         // Only now, because the list was still using them.
         drop(old);
         self.layout();
@@ -612,23 +613,6 @@ impl State {
         0
     }
 
-    fn paint(&self) {
-        paint_buffered(self.hwnd, &mut |hdc| {
-            let (theme, fonts) = (Theme::of(self.dark.get()), self.fonts.borrow());
-            let mut area = Rect::default();
-            unsafe {
-                GetClientRect(self.hwnd, &mut area);
-                fill(hdc, area, theme.bg);
-                area.top = area.bottom - scale(STATUS_H, fonts.dpi);
-                area.left += scale(PAD, fonts.dpi);
-                area.right -= scale(PAD, fonts.dpi);
-                SetBkMode(hdc, TRANSPARENT);
-                let old = SelectObject(hdc, fonts.small);
-                text(hdc, &self.status.borrow(), area, theme.dim, DT_CENTER | DT_END_ELLIPSIS);
-                SelectObject(hdc, old);
-            }
-        });
-    }
 }
 
 /// The column titles belong to the list view, which does not pass on their requests to draw them.
@@ -652,9 +636,25 @@ unsafe extern "system" fn wnd_proc(hwnd: Handle, msg: u32, w: usize, l: isize) -
         return DefWindowProcW(hwnd, msg, w, l);
     };
     match msg {
-        WM_PAINT => state.paint(),
-        WM_ERASEBKGND => return 1,
-        WM_GETOBJECT => return access::pass_on(hwnd, w, l),
+        // Only what the list and the line leave free.
+        WM_ERASEBKGND => {
+            let mut area = Rect::default();
+            GetClientRect(hwnd, &mut area);
+            fill(w as Handle, area, Theme::of(state.dark.get()).bg);
+            return 1;
+        }
+        WM_GETOBJECT => {
+            access::mark_live(state.line.get(), 0);
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
+        WM_CTLCOLORSTATIC => {
+            const DC_BRUSH: i32 = 18;
+            let theme = Theme::of(state.dark.get());
+            SetBkMode(w as Handle, TRANSPARENT);
+            SetTextColor(w as Handle, theme.dim);
+            SetDCBrushColor(w as Handle, theme.bg);
+            return GetStockObject(DC_BRUSH) as isize;
+        }
         WM_TIMER => state.refresh(),
         WM_APP_FOUND => state.on_found(),
         WM_NOTIFY => return state.on_notify(l),
@@ -750,6 +750,10 @@ fn create(near: Rect, dpi: u32, dark: bool, on_top: bool) -> Option<Rc<State>> {
     const LVS_EX_DOUBLEBUFFER: isize = 0x0001_0000;
     const LVM_INSERTCOLUMNW: u32 = 0x1061;
     const LVCF_TEXT: u32 = 4;
+    const SS_CENTER: u32 = 0x0001;
+    const SS_NOPREFIX: u32 = 0x0080;
+    const SS_CENTERIMAGE: u32 = 0x0200;
+    const SS_ENDELLIPSIS: u32 = 0x4000;
 
     let area = PLACE.get().unwrap_or_else(|| {
         let (left, top) = (near.left + 24, near.top + 40);
@@ -774,12 +778,12 @@ fn create(near: Rect, dpi: u32, dark: bool, on_top: bool) -> Option<Rc<State>> {
         let state = Rc::new(State {
             hwnd,
             list: Cell::new(none),
+            line: Cell::new(none),
             list_proc: Cell::new(None),
             fonts: RefCell::new(Fonts::new(dpi)),
             dark: Cell::new(dark),
             rows: RefCell::default(),
             sort: Cell::new((MEMORY, false)),
-            status: RefCell::new("Right-click or Enter: options, Left/Right: sort".to_string()),
             scanning: Cell::new(false),
             trimming: Cell::new(false),
         });
@@ -791,6 +795,11 @@ fn create(near: Rect, dpi: u32, dark: bool, on_top: bool) -> Option<Rc<State>> {
             return None;
         }
         state.list.set(list);
+        let (class, keys) = (to_wide("STATIC"), to_wide("Right-click or Enter: options, Left/Right: sort"));
+        let style = WS_CHILD | WS_VISIBLE | SS_CENTER | SS_NOPREFIX | SS_CENTERIMAGE | SS_ENDELLIPSIS;
+        state.line.set(CreateWindowExW(
+            0, class.as_ptr(), keys.as_ptr(), style, 0, 0, 0, 0, hwnd, none, none, none,
+        ));
         let previous = SetWindowLongPtrW(list, GWLP_WNDPROC, list_proc as *const () as isize);
         state.list_proc.set(std::mem::transmute::<isize, Option<WndProc>>(previous));
         inbox().window = hwnd as usize;
@@ -880,7 +889,7 @@ mod tests {
         let before = gui_object_count();
         for _ in 0..30 {
             let window = create(Rect::new(0, 0, 9, 9), 96, true, false).unwrap();
-            let (hwnd, list) = (window.hwnd, window.list.get());
+            let (hwnd, list, line) = (window.hwnd, window.list.get(), window.line.get());
             let found = |rows| {
                 inbox().rows = Some(rows);
                 window.on_found();
@@ -906,10 +915,18 @@ mod tests {
                 let area = Rect::new(0, 0, 400 * dpi / 96, 300 * dpi / 96);
                 let mut row = Rect::default();
                 let mut client = Rect::default();
+                let (mut all, mut above, mut below) = (Rect::default(), Rect::default(), Rect::default());
                 unsafe {
                     SendMessageW(hwnd, WM_DPICHANGED, dpi as usize, ptr::addr_of!(area) as isize);
                     GetClientRect(list, &mut client);
+                    GetClientRect(hwnd, &mut all);
+                    GetWindowRect(list, &mut above);
+                    GetWindowRect(line, &mut below);
                 }
+                // The line is right below the list and ends with the window.
+                let ends = (above.bottom - above.top, below.top - above.top, below.bottom - above.top);
+                let height = all.bottom - scale(STATUS_H, dpi as u32);
+                assert_eq!(ends, (height, height, all.bottom));
                 send(list, LVM_GETITEMRECT, 0, ptr::addr_of_mut!(row) as isize);
                 assert_eq!((row.bottom - row.top, row.right), (ROW_H * dpi / 96, client.right));
             }
