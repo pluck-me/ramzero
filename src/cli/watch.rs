@@ -380,7 +380,7 @@ impl fmt::Display for DisplayDuration {
 }
 
 /// Terminal columns taken by `c`: two for East Asian wide characters and emoji.
-fn char_width(c: char) -> usize {
+pub(super) fn char_width(c: char) -> usize {
     match u32::from(c) {
         0x1100..=0x115F
         | 0x2E80..=0xA4CF
@@ -527,10 +527,10 @@ fn write_proc_label(
 
     if let (true, Some(c)) = (use_color, color) {
         out.push_str(c);
-        let _ = write!(out, "{:<32}", sb.as_str());
+        let _ = write!(out, "{:<32}", DisplayTrunc(sb.as_str(), 32));
         out.push_str(RESET);
     } else {
-        let _ = write!(out, "{:<32}", sb.as_str());
+        let _ = write!(out, "{:<32}", DisplayTrunc(sb.as_str(), 32));
     }
 }
 
@@ -615,7 +615,8 @@ fn render_frame(
 
     write_paint(
         frame,
-        "Keys: [s] Safe  [c] Default  [g] Gaming  [f] Full  [m] Max  [u] Ultra (3p)  [p] Pause  [q]/Esc Quit",
+        // Short enough for a window with 80 columns.
+        "[s] Safe [c] Default [g] Gaming [f] Full [m] Max [u] Ultra [p] Pause [q] Quit",
         DIM,
         use_color,
     );
@@ -828,8 +829,16 @@ mod tests {
             // Rows are separated by newlines, so more than `rows - 1` would scroll.
             assert!(screen.matches('\n').count() < rows, "{cols}x{rows}");
             assert_eq!(screen.contains("Last Action"), rows >= 24 && cols >= 80);
+            assert_eq!(screen.contains("[q] Quit"), cols >= 80);
             assert_eq!(screen.matches("\x1b[2J").count(), 0);
         }
+    }
+
+    #[test]
+    fn wide_names_keep_the_columns_aligned() {
+        let mut label = String::new();
+        write_proc_label(&mut label, "\u{5fae}\u{4fe1}.exe", true, false, false);
+        assert_eq!(label.chars().map(char_width).sum::<usize>(), 32, "{label}");
     }
 
     #[test]
