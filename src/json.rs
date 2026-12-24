@@ -1,14 +1,15 @@
 //! Tiny zero-dependency JSON formatter/helpers for `--json` output and JSONL history.
 
+use std::fmt::Write;
+
+/// Bytes that are written as an escape. JSON allows raw text outside ASCII, but PowerShell decodes
+/// the output of a program with the OEM code page, which garbles it.
 #[inline]
 const fn is_json_special(b: u8) -> bool {
-    b < 0x20 || b == b'"' || b == b'\\'
+    b < 0x20 || b == b'"' || b == b'\\' || !b.is_ascii()
 }
 
 fn write_escaped_tail(out: &mut String, s: &str, mut last: usize) {
-    const HEX: [char; 16] = [
-        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-    ];
     let bytes = s.as_bytes();
     let mut i = last;
     while i < bytes.len() {
@@ -26,9 +27,11 @@ fn write_escaped_tail(out: &mut String, s: &str, mut last: usize) {
                 0x08 => out.push_str("\\b"),
                 0x0c => out.push_str("\\f"),
                 _ => {
-                    out.push_str("\\u00");
-                    out.push(HEX[(b >> 4) as usize]);
-                    out.push(HEX[(b & 0x0f) as usize]);
+                    let ch = s[i..].chars().next().unwrap_or_default();
+                    for unit in ch.encode_utf16(&mut [0; 2]) {
+                        let _ = write!(out, "\\u{unit:04x}");
+                    }
+                    i += ch.len_utf8() - 1;
                 }
             }
             last = i + 1;
@@ -337,7 +340,7 @@ mod tests {
     #[test]
     fn test_escape_fast_and_slow_paths() {
         assert_eq!(escape("plain ascii 123"), "\"plain ascii 123\"");
-        assert_eq!(escape("café"), "\"café\"");
+        assert_eq!(escape("caf\u{e9}"), r#""caf\u00e9""#);
         assert_eq!(escape("a\"b\\c\n\r\t\x07"), "\"a\\\"b\\\\c\\n\\r\\t\\u0007\"");
     }
 
@@ -371,6 +374,15 @@ mod tests {
             assert_eq!(extract_str(&line, "k").as_deref(), Some(raw.as_str()));
         }
         assert_eq!(escape("\u{8}\u{c}\u{1f}"), r#""\b\f\u001f""#);
+    }
+
+    #[test]
+    fn output_is_ascii_and_roundtrips() {
+        let raw = "\u{5fae}\u{4fe1} M\u{fc}ller\\\u{1f980}\u{7f}\u{80}\u{ffff}.exe";
+        let json = escape(raw);
+        assert!(json.is_ascii(), "{json}");
+        assert!(json.starts_with(r#""\u5fae\u4fe1 M\u00fcller\\\ud83e\udd80"#), "{json}");
+        assert_eq!(extract_str(&format!("{{\"k\":{json}}}"), "k").as_deref(), Some(raw));
     }
 
     #[test]
