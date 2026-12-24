@@ -272,11 +272,8 @@ fn analyze_owned(snap: MemorySnapshot, procs: &[ProcessMemoryInfo]) -> MemoryHea
             });
         }
 
-        let standby_p0 = pl.standby_by_priority_bytes[0];
-        let standby_higher = standby_bytes.saturating_sub(standby_p0);
-        reclaimable_bytes = standby_p0
-            .saturating_add(standby_higher / 2)
-            .saturating_add(modified_bytes);
+        // Not the standby list: Windows counts it as available, so purging it adds nothing.
+        reclaimable_bytes = modified_bytes;
     }
 
     // 5. Kernel Non-Paged Pool bloat (> 15% of RAM -> potential driver leak)
@@ -668,9 +665,8 @@ mod tests {
         assert!(report.bottlenecks.iter().any(|b| b.category == "Suspended Apps"));
 
         // Reclaimable:
-        // standby P0 (768 MiB) + 50% of higher standby (1152 MiB) + modified (400 MiB)
-        // + suspended (300 MiB) + 35% of bg_electron (350 MiB) = 2970 MiB
-        assert_eq!(report.estimated_reclaimable_bytes, 2970 * MIB);
+        // modified (400 MiB) + suspended (300 MiB) + 35% of bg_electron (350 MiB) = 1050 MiB
+        assert_eq!(report.estimated_reclaimable_bytes, 1050 * MIB);
     }
 
     #[test]
