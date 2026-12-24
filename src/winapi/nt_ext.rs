@@ -1,13 +1,13 @@
 //! Extended Windows NT / Kernel32 memory control primitives:
 //! - Adaptive Modified Page List drain polling (`wait_for_modified_drain`)
-//! - Eco-deprioritization via `SetProcessInformation(ProcessMemoryPriority)`
+//! - Eco-deprioritization via `SetProcessInformation(ProcessMemoryPriority)`, undone by `EcoLedger`
 
 use crate::error::{MemError, Result};
 use crate::winapi::nt::{
     nt_query_system_information, nt_success, SystemMemoryListInformation,
     STATUS_INFO_LENGTH_MISMATCH, SYSTEM_MEMORY_LIST_INFORMATION,
 };
-use crate::winapi::processes::ProcessScanner;
+use crate::winapi::processes::{get_foreground_pid, ProcessScanner};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -20,9 +20,10 @@ const DRAIN_POLL_INTERVAL_MS: u64 = 20;
 const PLATEAU_POLL_LIMIT: u32 = 3;
 
 const PROCESS_SET_INFORMATION: u32 = 0x0200;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const PROCESS_MEMORY_PRIORITY: u32 = 0;
+const STILL_ACTIVE: u32 = 259;
 const MEMORY_PRIORITY_VERY_LOW: u32 = 1;
-const MEMORY_PRIORITY_NORMAL: u32 = 5;
 
 const KERNEL32_W: &[u16] = &[
     b'k' as u16,
@@ -63,12 +64,19 @@ struct SystemInfo {
     w_processor_revision: u16,
 }
 
-type SetProcessInformationFn = unsafe extern "system" fn(
+/// `GetProcessInformation` and `SetProcessInformation` share this signature.
+type ProcessInformationFn = unsafe extern "system" fn(
     h_process: *mut c_void,
     process_information_class: u32,
     process_information: *mut c_void,
     process_information_size: u32,
 ) -> i32;
+
+#[derive(Clone, Copy)]
+struct PriorityApi {
+    get: ProcessInformationFn,
+    set: ProcessInformationFn,
+}
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -80,11 +88,24 @@ extern "system" {
         b_inherit_handle: i32,
         dw_process_id: u32,
     ) -> *mut c_void;
+    fn GetProcessTimes(
+        h_process: *mut c_void,
+        lp_creation_time: *mut u64,
+        lp_exit_time: *mut u64,
+        lp_kernel_time: *mut u64,
+        lp_user_time: *mut u64,
+    ) -> i32;
+    fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+    fn QueryFullProcessImageNameW(
+        h_process: *mut c_void,
+        dw_flags: u32,
+        lp_exe_name: *mut u16,
+        lpdw_size: *mut u32,
+    ) -> i32;
     fn CloseHandle(h_object: *mut c_void) -> i32;
-    fn GetLastError() -> u32;
 }
 
-static SET_PROCESS_INFO_FN: OnceLock<Option<SetProcessInformationFn>> = OnceLock::new();
+static PRIORITY_API: OnceLock<Option<PriorityApi>> = OnceLock::new();
 static SYSTEM_PAGE_SIZE: OnceLock<u64> = OnceLock::new();
 static MEM_LIST_INFO_SIZE: AtomicU32 =
     AtomicU32::new(size_of::<SystemMemoryListInformation>() as u32);
@@ -147,21 +168,24 @@ fn query_modified_list_bytes(page_size: u64) -> Option<u64> {
     Some((info.modified_page_count as u64).saturating_mul(page_size))
 }
 
-fn resolve_set_process_information() -> Result<SetProcessInformationFn> {
-    let func = *SET_PROCESS_INFO_FN.get_or_init(|| unsafe {
+fn priority_api() -> Result<PriorityApi> {
+    let api = *PRIORITY_API.get_or_init(|| unsafe {
         let hmod = GetModuleHandleW(KERNEL32_W.as_ptr());
         if hmod.is_null() {
             return None;
         }
-        let proc_ptr = GetProcAddress(hmod, c"SetProcessInformation".as_ptr().cast());
-        if proc_ptr.is_null() {
-            None
-        } else {
-            Some(std::mem::transmute::<*const c_void, SetProcessInformationFn>(proc_ptr))
-        }
+        let resolve = |name: &std::ffi::CStr| {
+            let address = GetProcAddress(hmod, name.as_ptr().cast());
+            (!address.is_null())
+                .then(|| std::mem::transmute::<*const c_void, ProcessInformationFn>(address))
+        };
+        Some(PriorityApi {
+            get: resolve(c"GetProcessInformation")?,
+            set: resolve(c"SetProcessInformation")?,
+        })
     });
 
-    func.ok_or(MemError::UnsupportedOs {
+    api.ok_or(MemError::UnsupportedOs {
         feature: "SetProcessInformation (ProcessMemoryPriority)",
         min_version: "Windows 8+",
     })
@@ -278,7 +302,6 @@ pub struct PrioritySweepReport {
     pub lowered_count: usize,
     pub skipped_count: usize,
     pub failed_count: usize,
-    pub targets: Vec<(u32, String)>,
 }
 
 #[inline]
@@ -302,64 +325,192 @@ fn is_excluded(name: &str, excluded: &[String]) -> bool {
         .any(|ex| strip_exe_suffix(ex).eq_ignore_ascii_case(name_stem))
 }
 
-fn set_pid_memory_priority(
-    set_info: SetProcessInformationFn,
-    pid: u32,
-    priority: u32,
-) -> std::result::Result<(), (&'static str, u32)> {
-    unsafe {
-        let handle = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return Err(("OpenProcess(PROCESS_SET_INFORMATION)", GetLastError()));
-        }
+/// An open process, closed on drop.
+struct Process(*mut c_void);
 
+impl Drop for Process {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+impl Process {
+    fn open(access: u32, pid: u32) -> Option<Self> {
+        let handle = unsafe { OpenProcess(access, 0, pid) };
+        (!handle.is_null()).then_some(Self(handle))
+    }
+
+    /// Creation time, which tells a process from a later one that got the same id.
+    fn created(&self) -> Option<u64> {
+        let [mut created, mut exited, mut kernel, mut user] = [0u64; 4];
+        let ok =
+            unsafe { GetProcessTimes(self.0, &mut created, &mut exited, &mut kernel, &mut user) };
+        (ok != 0).then_some(created)
+    }
+
+    /// An ended process can still be opened while another program holds a handle to it.
+    fn has_ended(&self) -> bool {
+        let mut code = 0;
+        unsafe { GetExitCodeProcess(self.0, &mut code) != 0 && code != STILL_ACTIVE }
+    }
+
+    /// File name of the executable, such as `chrome.exe`.
+    fn name(&self) -> Option<String> {
+        let mut path = [0u16; 1024];
+        let mut len = path.len() as u32;
+        if unsafe { QueryFullProcessImageNameW(self.0, 0, path.as_mut_ptr(), &mut len) } == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(path.get(..len as usize)?);
+        path.rsplit('\\').next().map(str::to_string)
+    }
+
+    fn memory_priority(&self, api: PriorityApi) -> Option<u32> {
+        let mut info = MemoryPriorityInformation { memory_priority: 0 };
+        let info_ptr = (&mut info as *mut MemoryPriorityInformation).cast();
+        let size = size_of::<MemoryPriorityInformation>() as u32;
+        let ok = unsafe { (api.get)(self.0, PROCESS_MEMORY_PRIORITY, info_ptr, size) };
+        (ok != 0).then_some(info.memory_priority)
+    }
+
+    fn set_memory_priority(&self, api: PriorityApi, priority: u32) -> bool {
         let mut info = MemoryPriorityInformation {
             memory_priority: priority,
         };
+        let info_ptr = (&mut info as *mut MemoryPriorityInformation).cast();
+        let size = size_of::<MemoryPriorityInformation>() as u32;
+        unsafe { (api.set)(self.0, PROCESS_MEMORY_PRIORITY, info_ptr, size) != 0 }
+    }
+}
 
-        let ok = set_info(
-            handle,
-            PROCESS_MEMORY_PRIORITY,
-            &mut info as *mut MemoryPriorityInformation as *mut c_void,
-            size_of::<MemoryPriorityInformation>() as u32,
-        );
-        let err = if ok == 0 { GetLastError() } else { 0 };
+/// A process at Eco priority and the priority it had before.
+#[derive(Debug)]
+struct Lowered {
+    pid: u32,
+    created: u64,
+    name: String,
+    priority: u32,
+}
 
-        CloseHandle(handle);
+impl Lowered {
+    /// Undo the change, unless the process is gone or has picked another priority itself.
+    fn restore(&self) {
+        let Ok(api) = priority_api() else {
+            return;
+        };
+        let access = PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION;
+        if let Some(process) = Process::open(access, self.pid) {
+            if process.created() == Some(self.created)
+                && process.memory_priority(api) == Some(MEMORY_PRIORITY_VERY_LOW)
+            {
+                process.set_memory_priority(api, self.priority);
+            }
+        }
+    }
+}
 
-        if ok != 0 {
-            Ok(())
-        } else {
-            Err(("SetProcessInformation(ProcessMemoryPriority)", err))
+/// Processes that are at Eco memory priority because of RamZero. Windows never raises the priority
+/// again by itself, so whoever cleans keeps this for as long as it runs: an app is restored once
+/// the user switches to it, and dropping the ledger restores the rest.
+#[derive(Debug, Default)]
+pub struct EcoLedger(Vec<Lowered>);
+
+impl EcoLedger {
+    /// Take over the processes of another ledger.
+    pub fn absorb(&mut self, mut other: Self) {
+        self.forget_exited();
+        self.0.append(&mut other.0);
+    }
+
+    /// Drop the entries of processes that have ended, so a long run does not collect them.
+    fn forget_exited(&mut self) {
+        self.0.retain(|lowered| {
+            Process::open(PROCESS_QUERY_LIMITED_INFORMATION, lowered.pid)
+                .is_some_and(|p| p.created() == Some(lowered.created) && !p.has_ended())
+        });
+    }
+
+    /// Restore the app in the foreground, including its helper processes of the same name.
+    pub fn restore_foreground(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let name = get_foreground_pid()
+            .and_then(|pid| Process::open(PROCESS_QUERY_LIMITED_INFORMATION, pid)?.name());
+        if let Some(name) = name {
+            self.restore_named(&name);
+        }
+    }
+
+    fn restore_named(&mut self, name: &str) {
+        self.0.retain(|lowered| {
+            let other = !lowered.name.eq_ignore_ascii_case(name);
+            if !other {
+                lowered.restore();
+            }
+            other
+        });
+    }
+
+    /// Lower one process. `Some(false)` when it already is at the lowest priority, by an earlier
+    /// cleanup or its own choice, and `None` when it cannot be changed.
+    fn lower(&mut self, api: PriorityApi, pid: u32, name: &str) -> Option<bool> {
+        let access = PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION;
+        let process = Process::open(access, pid)?;
+        let priority = process.memory_priority(api)?;
+        if priority <= MEMORY_PRIORITY_VERY_LOW {
+            return Some(false);
+        }
+        let created = process.created()?;
+        if !process.set_memory_priority(api, MEMORY_PRIORITY_VERY_LOW) {
+            return None;
+        }
+        self.0.push(Lowered {
+            pid,
+            created,
+            name: name.to_string(),
+            priority,
+        });
+        Some(true)
+    }
+}
+
+impl Drop for EcoLedger {
+    fn drop(&mut self) {
+        for lowered in &self.0 {
+            lowered.restore();
         }
     }
 }
 
 /// Lower the Windows memory priority of idle/background processes to `MEMORY_PRIORITY_VERY_LOW`
 /// so the Memory Manager evicts background pages before active foreground apps or games.
+/// `ledger` restores them later.
 pub fn lower_background_memory_priority(
     excluded: &[String],
     protect_foreground: bool,
     min_ws_bytes: u64,
-    dry_run: bool,
+    ledger: &mut EcoLedger,
 ) -> Result<PrioritySweepReport> {
-    let set_info = if dry_run {
-        None
-    } else {
-        Some(resolve_set_process_information()?)
-    };
-
+    let api = priority_api()?;
     let self_pid = std::process::id();
     let procs = ProcessScanner::new().scan()?;
+    // Browsers and many other apps do most of their work in helper processes of the same name.
+    let foreground = procs
+        .iter()
+        .find(|p| protect_foreground && p.is_foreground)
+        .map(|p| p.name.as_str());
 
+    ledger.forget_exited();
     let mut report = PrioritySweepReport {
         lowered_count: 0,
         skipped_count: 0,
         failed_count: 0,
-        targets: Vec::with_capacity(procs.len().min(32)),
     };
 
-    for proc_info in procs {
+    for proc_info in &procs {
         if proc_info.pid <= 4 || proc_info.pid == self_pid {
             continue;
         }
@@ -368,41 +519,21 @@ pub fn lower_background_memory_priority(
             continue;
         }
 
-        if protect_foreground && proc_info.is_foreground {
+        if foreground.is_some_and(|name| proc_info.name.eq_ignore_ascii_case(name))
+            || is_excluded(&proc_info.name, excluded)
+        {
             report.skipped_count += 1;
             continue;
         }
 
-        if is_excluded(&proc_info.name, excluded) {
-            report.skipped_count += 1;
-            continue;
-        }
-
-        if let Some(func) = set_info {
-            match set_pid_memory_priority(func, proc_info.pid, MEMORY_PRIORITY_VERY_LOW) {
-                Ok(()) => {
-                    report.lowered_count += 1;
-                    report.targets.push((proc_info.pid, proc_info.name));
-                }
-                Err(_) => {
-                    report.failed_count += 1;
-                }
-            }
-        } else {
-            report.lowered_count += 1;
-            report.targets.push((proc_info.pid, proc_info.name));
+        match ledger.lower(api, proc_info.pid, &proc_info.name) {
+            Some(true) => report.lowered_count += 1,
+            Some(false) => report.skipped_count += 1,
+            None => report.failed_count += 1,
         }
     }
 
     Ok(report)
-}
-
-/// Restore a specific process's memory priority back to `MEMORY_PRIORITY_NORMAL` (5).
-pub fn restore_process_memory_priority(pid: u32) -> Result<()> {
-    let set_info = resolve_set_process_information()?;
-    set_pid_memory_priority(set_info, pid, MEMORY_PRIORITY_NORMAL).map_err(|(operation, code)| {
-        MemError::Win32 { operation, code }
-    })
 }
 
 #[cfg(test)]
@@ -471,6 +602,103 @@ mod tests {
         ));
         assert!(evaluate_drain_step(195 * mib, 195 * mib, &mut plateau));
         assert_eq!(plateau, 3);
+    }
+
+    /// `cmd /c pause` waits quietly until its input closes.
+    struct Idle(std::process::Child);
+
+    impl Idle {
+        fn start() -> Self {
+            use std::os::windows::process::CommandExt;
+            use std::process::{Command, Stdio};
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let child = Command::new("cmd.exe")
+                .args(["/c", "pause"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+            Self(child.unwrap())
+        }
+
+        fn open(&self) -> Process {
+            let access = PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION;
+            Process::open(access, self.0.id()).unwrap()
+        }
+
+        fn priority(&self) -> u32 {
+            self.open().memory_priority(priority_api().unwrap()).unwrap()
+        }
+
+        fn set_priority(&self, priority: u32) {
+            assert!(self.open().set_memory_priority(priority_api().unwrap(), priority));
+        }
+    }
+
+    impl Drop for Idle {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn eco_priority_is_undone_per_app_and_on_drop() {
+        let api = priority_api().unwrap();
+        let (first, second) = (Idle::start(), Idle::start());
+        let normal = first.priority();
+        assert!(normal > MEMORY_PRIORITY_VERY_LOW);
+        assert_eq!(first.open().name().unwrap().to_ascii_lowercase(), "cmd.exe");
+
+        let mut ledger = EcoLedger::default();
+        assert_eq!(ledger.lower(api, first.0.id(), "first.exe"), Some(true));
+        let mut later = EcoLedger::default();
+        assert_eq!(later.lower(api, second.0.id(), "second.exe"), Some(true));
+        // A second cleanup must not take the lowered priority for the original one.
+        assert_eq!(later.lower(api, first.0.id(), "first.exe"), Some(false));
+        ledger.absorb(later);
+        let low = MEMORY_PRIORITY_VERY_LOW;
+        assert_eq!((first.priority(), second.priority()), (low, low));
+
+        ledger.restore_named("FIRST.EXE");
+        assert_eq!((first.priority(), second.priority()), (normal, low));
+        drop(ledger);
+        assert_eq!((first.priority(), second.priority()), (normal, normal));
+    }
+
+    #[test]
+    fn eco_restore_leaves_other_processes_and_choices_alone() {
+        let api = priority_api().unwrap();
+        let idle = Idle::start();
+        let normal = idle.priority();
+
+        // The app picked a priority of its own in the meantime.
+        let mut ledger = EcoLedger::default();
+        ledger.lower(api, idle.0.id(), "idle.exe").unwrap();
+        idle.set_priority(3);
+        drop(ledger);
+        assert_eq!(idle.priority(), 3);
+
+        // The id now belongs to a process that started later and is low by its own choice.
+        idle.set_priority(normal);
+        let mut ledger = EcoLedger::default();
+        ledger.lower(api, idle.0.id(), "idle.exe").unwrap();
+        ledger.0[0].created -= 1;
+        drop(ledger);
+        assert_eq!(idle.priority(), MEMORY_PRIORITY_VERY_LOW);
+    }
+
+    #[test]
+    fn eco_ledger_forgets_processes_that_ended() {
+        let api = priority_api().unwrap();
+        let (ended, running) = (Idle::start(), Idle::start());
+        let mut ledger = EcoLedger::default();
+        ledger.lower(api, ended.0.id(), "ended.exe").unwrap();
+        ledger.lower(api, running.0.id(), "running.exe").unwrap();
+        drop(ended);
+        ledger.absorb(EcoLedger::default());
+        let names: Vec<&str> = ledger.0.iter().map(|lowered| lowered.name.as_str()).collect();
+        assert_eq!(names, ["running.exe"]);
     }
 
     #[test]
