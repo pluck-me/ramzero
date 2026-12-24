@@ -331,7 +331,7 @@ impl Trigger {
 
 /// Auto-clean state: cooldown, hysteresis and the interval anchor.
 pub struct AutoClean {
-    armed: bool,
+    gate: crate::engine::daemon::ThresholdGate,
     last: Option<Instant>,
     interval_anchor: Instant,
     /// Interval the anchor belongs to; a different setting restarts the countdown.
@@ -341,7 +341,7 @@ pub struct AutoClean {
 impl AutoClean {
     pub fn new(now: Instant) -> Self {
         Self {
-            armed: true,
+            gate: Default::default(),
             last: None,
             interval_anchor: now,
             every: None,
@@ -368,19 +368,13 @@ impl AutoClean {
         // With no area checked these runs would only report "0 B released" over and over.
         let has_areas = !prefs.regions.is_empty();
         let above = f64::from(prefs.above);
-        if ram_percent < (above - hysteresis).max(0.0) {
-            self.armed = true;
+        let cooldown = Duration::from_secs(prefs.cooldown_secs.into());
+        let due = self.gate.due(now, ram_percent, above, hysteresis, self.last, cooldown);
+        if has_areas && prefs.above > 0 && due {
+            self.gate.fired(ram_percent);
+            return Some(Trigger::Threshold);
         }
-        let elapsed = self.last.map(|t| now.saturating_duration_since(t));
-        let cooled = elapsed.is_none_or(|e| e >= Duration::from_secs(prefs.cooldown_secs.into()));
-        let retrigger =
-            elapsed.is_none_or(|e| e >= Duration::from_secs(prefs.cooldown_secs.max(1).into()));
-
-        if cooled {
-            if has_areas && prefs.above > 0 && ram_percent >= above && (self.armed || retrigger) {
-                self.armed = false;
-                return Some(Trigger::Threshold);
-            }
+        if self.last.is_none_or(|t| now.saturating_duration_since(t) >= cooldown) {
             let guard = u64::from(prefs.standby_guard_mb) * 1024 * 1024;
             if guard > 0 && standby_bytes.is_some_and(|b| b >= guard) {
                 return Some(Trigger::Standby);
