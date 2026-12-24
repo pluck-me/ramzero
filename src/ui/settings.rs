@@ -3,6 +3,7 @@
 //! Enter and Esc close.
 
 use super::ffi::*;
+use super::menu::IDLE_VALUES;
 use super::paint::{fill, frame, paint_buffered, scale, text, Fonts, Theme};
 use super::prefs::Prefs;
 use crate::winapi::to_wide;
@@ -32,6 +33,7 @@ enum Flag {
 enum Number {
     Above,
     Every,
+    TrimIdle,
     StandbyGuard,
     Cooldown,
     Warning,
@@ -49,6 +51,7 @@ const ITEMS: &[Item] = &[
     Item::Section("Memory management"),
     Item::Step(Number::Above, "Clean when above"),
     Item::Step(Number::Every, "Clean every"),
+    Item::Step(Number::TrimIdle, "Trim idle apps after"),
     Item::Step(Number::StandbyGuard, "Standby bloat guard"),
     Item::Step(Number::Cooldown, "Auto-clean cooldown"),
     Item::Check(Flag::ProtectForeground, "Protect foreground app"),
@@ -86,6 +89,7 @@ impl Number {
         match self {
             Self::Above => &mut p.above,
             Self::Every => &mut p.every,
+            Self::TrimIdle => &mut p.trim_idle,
             Self::StandbyGuard => &mut p.standby_guard_mb,
             Self::Cooldown => &mut p.cooldown_secs,
             Self::Warning => &mut p.warning,
@@ -97,6 +101,7 @@ impl Number {
         match self {
             Self::Above => &[0, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95],
             Self::Every => &[0, 1, 5, 10, 15, 30, 45, 60, 90, 120, 180, 240, 360, 720, 1440],
+            Self::TrimIdle => &IDLE_VALUES,
             Self::StandbyGuard => &[0, 256, 512, 1024, 2048, 3072, 4096, 6144, 8192, 16384],
             Self::Cooldown => &[0, 10, 30, 60, 120, 300, 600, 1800],
             Self::Warning => &[50, 55, 60, 65, 70, 75, 80, 85, 90, 95],
@@ -106,9 +111,9 @@ impl Number {
 
     fn format(self, v: u32) -> String {
         match (self, v) {
-            (Self::Above | Self::Every | Self::StandbyGuard, 0) => "Off".to_string(),
+            (Self::Above | Self::Every | Self::TrimIdle | Self::StandbyGuard, 0) => "Off".to_string(),
             (Self::Above | Self::Warning | Self::Danger, v) => format!("{v}%"),
-            (Self::Every, v) => format!("{v} min"),
+            (Self::Every | Self::TrimIdle, v) => format!("{v} min"),
             (Self::StandbyGuard, v) => format!("{v} MiB"),
             (Self::Cooldown, v) => format!("{v} s"),
         }
@@ -446,6 +451,7 @@ mod tests {
         assert_eq!(step_value(steps, 95, true), 95);
         assert_eq!(step_value(steps, 0, false), 0);
         assert_eq!(Number::Every.format(0), "Off");
+        assert_eq!((Number::TrimIdle.format(0), Number::TrimIdle.format(10)), ("Off".into(), "10 min".into()));
         assert_eq!(Number::Danger.format(90), "90%");
     }
 

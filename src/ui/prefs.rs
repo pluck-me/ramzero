@@ -27,6 +27,10 @@ pub struct Prefs {
     pub every: u32,
     /// `daemon.interval_secs` (in minutes) last taken from the TOML config.
     pub config_every: u32,
+    /// Trim the apps that nobody used for N minutes, 0 = disabled.
+    pub trim_idle: u32,
+    /// `daemon.trim_idle_secs` (in minutes) last taken from the TOML config.
+    pub config_trim_idle: u32,
     /// Purge standby lists once they exceed this many MiB, 0 = disabled.
     pub standby_guard_mb: u32,
     pub cooldown_secs: u32,
@@ -55,8 +59,10 @@ impl Prefs {
             regions: cfg.clean.default_preset.regions(),
             preset: Some(cfg.clean.default_preset),
             above: 0,
-            every: interval_minutes(cfg),
-            config_every: interval_minutes(cfg),
+            every: minutes(cfg.daemon.interval_secs),
+            config_every: minutes(cfg.daemon.interval_secs),
+            trim_idle: minutes(cfg.daemon.trim_idle_secs),
+            config_trim_idle: minutes(cfg.daemon.trim_idle_secs),
             standby_guard_mb: cfg
                 .daemon
                 .standby_threshold_mb
@@ -100,15 +106,22 @@ impl Prefs {
         Ok(prefs)
     }
 
-    /// Layer a saved `gui.ini` over the defaults. A `daemon.interval_secs` that changed in the
-    /// TOML config since the last save wins; otherwise the choice made in the GUI is kept.
+    /// Layer a saved `gui.ini` over the defaults. A `daemon.interval_secs` or `trim_idle_secs` that
+    /// changed in the TOML config since the last save wins; otherwise the choice made in the GUI is
+    /// kept.
     fn restore(&mut self, raw: &str, cfg: &AppConfig) {
-        let configured = interval_minutes(cfg);
         self.config_every = 0;
+        self.config_trim_idle = 0;
         self.apply(raw);
-        if self.config_every != configured {
-            self.every = configured;
-            self.config_every = configured;
+        for (setting, known, secs) in [
+            (&mut self.every, &mut self.config_every, cfg.daemon.interval_secs),
+            (&mut self.trim_idle, &mut self.config_trim_idle, cfg.daemon.trim_idle_secs),
+        ] {
+            let configured = minutes(secs);
+            if *known != configured {
+                *setting = configured;
+                *known = configured;
+            }
         }
     }
 
@@ -144,6 +157,10 @@ impl Prefs {
                 "above" => self.above = number(self.above, 99),
                 "every" => self.every = number(self.every, u32::MAX),
                 "config_every" => self.config_every = number(self.config_every, u32::MAX),
+                "trim_idle" => self.trim_idle = number(self.trim_idle, u32::MAX),
+                "config_trim_idle" => {
+                    self.config_trim_idle = number(self.config_trim_idle, u32::MAX);
+                }
                 "standby_guard_mb" => {
                     self.standby_guard_mb = number(self.standby_guard_mb, MAX_GUARD_MB);
                 }
@@ -195,6 +212,8 @@ impl Prefs {
         let _ = writeln!(out, "above={}", self.above);
         let _ = writeln!(out, "every={}", self.every);
         let _ = writeln!(out, "config_every={}", self.config_every);
+        let _ = writeln!(out, "trim_idle={}", self.trim_idle);
+        let _ = writeln!(out, "config_trim_idle={}", self.config_trim_idle);
         let _ = writeln!(out, "standby_guard_mb={}", self.standby_guard_mb);
         let _ = writeln!(out, "cooldown_secs={}", self.cooldown_secs);
         let _ = writeln!(out, "warning={}", self.warning);
@@ -239,11 +258,9 @@ fn in_kernel_order(keep: impl Fn(MemoryRegion) -> bool) -> Vec<MemoryRegion> {
     all.filter(|&r| keep(r)).collect()
 }
 
-/// The config's `daemon.interval_secs` as whole minutes (rounded up), 0 when unset.
-fn interval_minutes(cfg: &AppConfig) -> u32 {
-    cfg.daemon
-        .interval_secs
-        .map_or(0, |secs| secs.div_ceil(60).try_into().unwrap_or(u32::MAX))
+/// A duration from the config as whole minutes (rounded up), 0 when unset.
+fn minutes(secs: Option<u64>) -> u32 {
+    secs.map_or(0, |secs| secs.div_ceil(60).try_into().unwrap_or(u32::MAX))
 }
 
 /// Replace the file in one step: the last save happens while Windows is shutting down, and
@@ -496,6 +513,8 @@ mod tests {
         prefs.above = 80;
         prefs.collapsed = [false, true, false, true];
         prefs.position = Some((-20, 40));
+        prefs.trim_idle = 30;
+        prefs.config_trim_idle = 10;
         prefs.known_mistake = "config.toml: line 2: expected 'key = value'".to_string();
         prefs.toggle_region(MemoryRegion::StandbyList);
 
@@ -537,6 +556,29 @@ mod tests {
             auto.decide(&Prefs::defaults(&cfg), 5.0, later, 10.0, None),
             Some(Trigger::Interval)
         );
+    }
+
+    #[test]
+    fn the_idle_time_follows_the_config_until_overridden_in_the_gui() {
+        let config = |secs| AppConfig::from_toml(&format!("[daemon]\ntrim_idle_secs = {secs}\n")).unwrap();
+        assert_eq!(Prefs::defaults(&AppConfig::default()).trim_idle, 0);
+        assert_eq!(Prefs::defaults(&config(600)).trim_idle, 10);
+        let restored = |raw: &str, cfg: &AppConfig| {
+            let mut prefs = Prefs::defaults(cfg);
+            prefs.restore(raw, cfg);
+            prefs
+        };
+        // A gui.ini from before this setting picks it up.
+        let mut prefs = restored("every=15\nconfig_every=0\n", &config(600));
+        assert_eq!((prefs.trim_idle, prefs.every), (10, 15));
+        // A choice in the GUI, also "off", stays as long as the config does.
+        for chosen in [30, 0] {
+            prefs.trim_idle = chosen;
+            assert_eq!(restored(&prefs.serialize(), &config(600)).trim_idle, chosen);
+        }
+        let after_edit = restored(&prefs.serialize(), &config(1201));
+        assert_eq!((after_edit.trim_idle, after_edit.every), (21, 15));
+        assert_eq!(restored(&after_edit.serialize(), &AppConfig::default()).trim_idle, 0);
     }
 
     #[test]

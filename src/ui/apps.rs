@@ -711,6 +711,11 @@ pub fn register(main: &WndClassExW) {
     }
 }
 
+/// Whether a "Trim now" is still running.
+pub fn is_trimming() -> bool {
+    state().is_some_and(|state| state.trimming.get())
+}
+
 pub fn set_theme(dark: bool) {
     if let Some(state) = state() {
         state.set_theme(dark);
