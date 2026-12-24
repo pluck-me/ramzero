@@ -276,12 +276,17 @@ impl ConfigWatch {
     }
 
     /// Whether there is a new content. An editor may delete the file for a moment or write it in
-    /// parts, so this waits until two calls in a row see the same change.
+    /// parts, so this waits until two calls in a row see the same change. Then it waits until no
+    /// other program holds the file, such as a virus scanner.
     pub fn has_changed(&mut self) -> bool {
         let modified = self.modified();
         let is_settled = modified.is_some() && modified == self.seen;
         self.seen = modified;
-        is_settled && std::mem::replace(&mut self.used, modified) != modified
+        let is_new = is_settled && modified != self.used && fs::File::open(&self.path).is_ok();
+        if is_new {
+            self.used = modified;
+        }
+        is_new
     }
 }
 
@@ -1654,6 +1659,7 @@ modified_threshold_mb = "none"
 
     #[test]
     fn a_changed_config_is_noticed_once_it_is_complete() {
+        use std::os::windows::fs::OpenOptionsExt;
         let path = std::env::temp_dir().join(format!("ramzero-watch-{}.toml", std::process::id()));
         let write = |second| {
             let file = fs::File::create(&path).unwrap();
@@ -1667,6 +1673,12 @@ modified_threshold_mb = "none"
         assert!(!watch.has_changed());
         write(3000);
         assert_eq!([(); 3].map(|()| watch.has_changed()), [false, true, false]);
+        // Another program holds the new file.
+        write(3500);
+        let held = while_locked(|| fs::OpenOptions::new().read(true).share_mode(0).open(&path)).unwrap();
+        assert_eq!([(); 3].map(|()| watch.has_changed()), [false, false, false]);
+        drop(held);
+        assert_eq!([(); 2].map(|()| watch.has_changed()), [true, false]);
         // Without the file, the old content stays in use.
         fs::remove_file(&path).unwrap();
         assert_eq!([(); 2].map(|()| watch.has_changed()), [false, false]);

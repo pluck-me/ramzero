@@ -13,7 +13,7 @@ mod prefs;
 mod settings;
 mod tray;
 
-use crate::config::{while_locked, with_user_rights, AppConfig};
+use crate::config::{while_locked, with_user_rights, AppConfig, ConfigWatch};
 use crate::engine::{execute_clean, CleanReport};
 use crate::error::{MemError, Result};
 use crate::format::{format_bytes, format_duration_ms};
@@ -72,6 +72,8 @@ const HOTKEY_ID: i32 = 1;
 const TICK_MS: u32 = 1000;
 /// Health analysis walks every process, so it runs less often than the memory counters.
 const HEALTH_EVERY_TICKS: u32 = 5;
+/// A look for a new config every two seconds, as in the daemon.
+const CONFIG_EVERY_TICKS: u32 = 2;
 /// Another program may still be releasing Ctrl+F1 when we start, so wait before we call it taken.
 const HOTKEY_GRACE_TICKS: u32 = 5;
 /// How long a hidden window waits for the taskbar (logon, Explorer restart) before reappearing.
@@ -203,6 +205,7 @@ struct App {
     config_mistake: Option<String>,
     /// The file is refused, so the programs to leave alone are not known. Clean nothing then.
     config_refused: bool,
+    config_watch: ConfigWatch,
     options: GuiOptions,
     prefs: Prefs,
     prefs_file: PrefsFile,
@@ -456,6 +459,14 @@ impl App {
         Layout::for_view(&self.view(), self.fonts.dpi)
     }
 
+    /// What the user points at. The status line only counts if it has more to say.
+    fn hit(&self, x: i32, y: i32) -> Hit {
+        match self.layout().hit(x, y) {
+            Hit::Status if self.config_mistake.is_none() => Hit::None,
+            hit => hit,
+        }
+    }
+
     fn visible(&self) -> bool {
         unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 }
     }
@@ -584,7 +595,7 @@ impl App {
     /// Show a mistake in the config file as a balloon, but only once and not at every logon.
     fn announce_mistake(&mut self) {
         let mistake = self.config_mistake.clone().unwrap_or_default();
-        if self.prefs.known_mistake != mistake {
+        if without_line(&self.prefs.known_mistake) != without_line(&mistake) {
             if !mistake.is_empty() {
                 self.tray.balloon = Some((mistake.clone(), true));
             }
@@ -593,22 +604,33 @@ impl App {
         }
     }
 
-    /// Read a config file with a mistake again, because the user may have corrected it.
+    /// Read the config file again and go on with it. If it is refused, the settings stay as they are.
     fn reload_config(&mut self) {
         let (cfg, mistake, refused) = load_config(&self.options);
-        if mistake == self.config_mistake {
+        if mistake == self.config_mistake && (refused || cfg == self.cfg) {
             return;
         }
-        if self.config_mistake.as_ref() == Some(&self.status) {
-            self.status = first_status(mistake.as_deref(), self.admin);
+        if !refused {
+            self.prefs = self.prefs_file.follow(&cfg, &self.prefs);
+            self.cfg = cfg;
         }
-        // The interval and the idle time follow the config.
-        if let Ok(prefs) = self.prefs_file.read((!refused).then_some(&cfg)) {
-            self.prefs = prefs;
-        }
-        self.cfg = cfg;
+        let known = self.config_mistake.as_deref().map(without_line);
+        let is_new = mistake.is_some() && mistake.as_deref().map(without_line) != known;
+        let before = self.first_status();
         self.config_mistake = mistake;
         self.config_refused = refused;
+        if self.status == before || (is_new && !self.cleaning) {
+            self.status = self.first_status().to_string();
+        }
+        if !self.settings.is_null() {
+            unsafe {
+                InvalidateRect(self.settings, ptr::null(), 0);
+            }
+        }
+    }
+
+    fn first_status(&self) -> &'static str {
+        first_status(self.config_mistake.as_deref(), self.config_refused, self.admin)
     }
 
     fn save_prefs(&mut self) {
@@ -629,16 +651,20 @@ impl App {
 
 fn on_tick() {
     // Another program locked the settings at the start.
-    let read_again = |app: &mut App| app.prefs_file.read_again((!app.config_refused).then_some(&app.cfg));
-    if let Some(prefs) = with(read_again).flatten() {
+    if let Some(prefs) = with(|app| app.prefs_file.read_again()).flatten() {
         with(|app| app.prefs = prefs);
         place_window();
         prefs_changed();
     }
     let Some((auto, stranded)) = with(|app| {
         app.ticks = app.ticks.wrapping_add(1);
-        if app.config_mistake.is_some() && app.ticks.is_multiple_of(HEALTH_EVERY_TICKS) {
+        let changed = app.ticks.is_multiple_of(CONFIG_EVERY_TICKS) && app.config_watch.has_changed();
+        // A file with a mistake may also be gone now, or was in use by another program.
+        if changed || (app.config_mistake.is_some() && app.ticks.is_multiple_of(HEALTH_EVERY_TICKS)) {
             app.reload_config();
+        }
+        if changed {
+            app.announce_mistake();
         }
         app.eco.restore_foreground();
         app.last_app = app_in_front().or(app.last_app);
@@ -794,6 +820,19 @@ fn ask(message: &str, kind: u32) -> i32 {
     answer
 }
 
+/// Show the whole text of a mistake in the config, which is too long for the status line.
+fn show_mistake() {
+    let mistake = with(|app| Some((app.config_mistake.clone()?, app.config_refused))).flatten();
+    if let Some((mistake, refused)) = mistake {
+        let effect = if refused {
+            "This file says which programs RamZero must leave alone. Cleaning is possible again a few seconds after the file is correct."
+        } else {
+            "RamZero uses a corrected file a few seconds after you save it."
+        };
+        ask(&format!("{mistake}\n\n{effect}"), MB_OK | MB_ICONWARNING);
+    }
+}
+
 /// A user-initiated cleanup, with the elevation and confirmation prompts it needs.
 fn request_clean(what: CleanWhat, may_confirm: bool) {
     let Some((admin, busy, confirm, areas)) = with(|app| {
@@ -809,9 +848,8 @@ fn request_clean(what: CleanWhat, may_confirm: bool) {
     if busy {
         return;
     }
-    if let Some(mistake) = with(|app| app.config_mistake.clone().filter(|_| app.config_refused)).flatten() {
-        let reason = "This file says which programs RamZero must leave alone. Cleaning is possible again a few seconds after the file is correct.";
-        ask(&format!("{mistake}\n\n{reason}"), MB_OK | MB_ICONWARNING);
+    if with(|app| app.config_refused) == Some(true) {
+        show_mistake();
         return;
     }
     if let CleanWhat::Region(region) = what {
@@ -894,6 +932,9 @@ fn quit() {
 fn show_window() -> bool {
     let Some(owner) = with(|app| {
         app.sample(true);
+        if app.config_mistake.is_some() && !app.cleaning {
+            app.status = app.first_status().to_string();
+        }
         app.hwnd
     }) else {
         return false;
@@ -1295,7 +1336,7 @@ fn on_mouse_move(owner: Handle, l: isize) {
     const TME_LEAVE: u32 = 2;
     let (x, y) = mouse_point(l);
     let changed = with(|app| {
-        let hit = app.layout().hit(x, y);
+        let hit = app.hit(x, y);
         std::mem::replace(&mut app.hover, hit) != hit
     });
     let mut track = TrackMouseEventData {
@@ -1315,7 +1356,7 @@ fn on_mouse_move(owner: Handle, l: isize) {
 fn on_left_down(owner: Handle, l: isize) {
     let (x, y) = mouse_point(l);
     let Some(hit) = with(|app| {
-        let hit = app.layout().hit(x, y);
+        let hit = app.hit(x, y);
         app.pressed = hit;
         hit
     }) else {
@@ -1340,7 +1381,7 @@ fn on_left_up(l: isize) {
     let (x, y) = mouse_point(l);
     let clicked = with(|app| {
         let pressed = std::mem::replace(&mut app.pressed, Hit::None);
-        (pressed == app.layout().hit(x, y)).then_some(pressed)
+        (pressed == app.hit(x, y)).then_some(pressed)
     });
     // Only now: this sends WM_CAPTURECHANGED, which clears `pressed`.
     unsafe {
@@ -1359,6 +1400,7 @@ fn on_left_up(l: isize) {
             });
             invalidate();
         }
+        Hit::Status => show_mistake(),
         Hit::Arrow | Hit::None => {}
     }
 }
@@ -1852,8 +1894,19 @@ fn load_config(options: &GuiOptions) -> (AppConfig, Option<String>, bool) {
     }
 }
 
-fn first_status(config_mistake: Option<&str>, admin: bool) -> String {
-    config_mistake.unwrap_or(idle_status(admin, false)).to_string()
+/// The status line until something happens, and again when the window opens.
+fn first_status(config_mistake: Option<&str>, config_refused: bool, admin: bool) -> &'static str {
+    match config_mistake {
+        Some(_) if config_refused => "Cleaning is off \u{b7} click here to see why",
+        Some(_) => "Mistake in the config \u{b7} click here to see it",
+        None => idle_status(admin, false),
+    }
+}
+
+/// What is wrong in a text like "config.toml: line 3: unknown key". The number of the line changes
+/// when a list above it grows.
+fn without_line(mistake: &str) -> Option<&str> {
+    mistake.splitn(3, ": ").last()
 }
 
 const ASKS_FOR_RIGHTS: &str = " Windows will ask for administrator rights.";
@@ -1931,6 +1984,8 @@ pub fn run(options: GuiOptions) -> Result<()> {
         }
     };
 
+    // Before the file is read, so that no change goes unnoticed.
+    let config_watch = ConfigWatch::new(&AppConfig::resolve_path(options.config.as_deref()));
     let (cfg, config_mistake, config_refused) = load_config(&options);
     let usable_config = (!config_refused).then_some(&cfg);
     let (prefs_file, prefs) = PrefsFile::open(Prefs::path(), usable_config);
@@ -1940,7 +1995,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
     let window = create_window(module, admin, prefs.dark)?;
     let minimized = options.minimized || prefs.start_minimized;
     let status = match updated {
-        None => first_status(config_mistake.as_deref(), admin),
+        None => first_status(config_mistake.as_deref(), config_refused, admin).to_string(),
         Some(Ok(())) => "This version starts with Windows now".to_string(),
         Some(Err(e)) => format!("Startup task: {e}"),
     };
@@ -1950,6 +2005,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
         cfg,
         config_mistake,
         config_refused,
+        config_watch,
         options,
         prefs,
         prefs_file,
@@ -2042,7 +2098,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
 pub fn export_screenshot(options: &GuiOptions, path: &Path) -> Result<()> {
     enable_dpi_awareness();
     let cfg = AppConfig::load(options.config.as_deref())?.0;
-    let prefs = Prefs::load(&Prefs::path(), Some(&cfg)).unwrap_or_else(|_| Prefs::defaults(&cfg));
+    let (_, prefs) = PrefsFile::open(Prefs::path(), Some(&cfg));
     let admin = is_elevated();
     let readings = Readings {
         snap: query_memory_snapshot()?,
@@ -2120,15 +2176,16 @@ mod tests {
     }
 
     #[test]
-    fn the_longest_result_fits_in_the_status_line() {
+    fn the_longest_texts_fit_in_the_status_line() {
         let fonts = Fonts::new(96);
         let canvas = Canvas::new(1, 1).unwrap();
         let cleanup = result_text(1023 << 20, 100.0, 88.8, 88_880, 10);
         assert!(cleanup.ends_with(" 10 failed"), "{cleanup}");
         let idle = idle::result_text(1023 << 20, "100 idle apps (a.exe, b.exe, c.exe, ...)");
         assert_eq!(idle, "Released 1023.0 MiB from 100 idle apps");
+        let mistakes = [true, false].map(|refused| first_status(Some(""), refused, false).to_string());
         let status = Layout::new(&[(3, false); 4], 96).status;
-        for text in [cleanup, idle] {
+        for text in [cleanup, idle].into_iter().chain(mistakes) {
             unsafe {
                 let old = SelectObject(canvas.dc, fonts.small);
                 let width = paint::text_width(canvas.dc, &text);
@@ -2182,6 +2239,10 @@ mod tests {
 
         let (_, mistake, refused) = load_config(&options);
         assert!(mistake.unwrap().ends_with("file not found, using the default settings") && !refused);
+
+        // Not announced again when a line is added above it.
+        assert_eq!(without_line(list), without_line(&list.replace("Line 3", "Line 12")));
+        assert_ne!(without_line(value), without_line(&value.replace("not 850", "not 950")));
     }
 
     #[test]
