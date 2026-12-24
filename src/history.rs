@@ -1,6 +1,6 @@
 //! Zero-dependency JSONL cleanup history store (`%APPDATA%\ramzero\history.jsonl`).
 
-use crate::config::{write_atomic, AppConfig};
+use crate::config::{write_atomic_if, AppConfig};
 use crate::engine::CleanReport;
 use crate::error::Result;
 use crate::json;
@@ -325,7 +325,12 @@ impl HistoryStore {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.into()),
         };
-        let raw = String::from_utf8_lossy(&bytes);
+        self.trim(&bytes)
+    }
+
+    /// Drop the oldest entries from the log, which was just read as `bytes`.
+    fn trim(&self, bytes: &[u8]) -> Result<()> {
+        let raw = String::from_utf8_lossy(bytes);
 
         // Fast path: if total non-empty lines are already within limit, no parsing or rewrite needed.
         let non_empty_count = raw.lines().filter(|l| !l.trim().is_empty()).count();
@@ -344,13 +349,18 @@ impl HistoryStore {
             return Ok(());
         }
 
-        let keep = &valid_lines[valid_lines.len() - self.max_entries..];
+        // Leave some room, or every cleanup at the limit would rewrite the whole log.
+        let keep_count = self.max_entries - self.max_entries / 10;
+        let keep = &valid_lines[valid_lines.len() - keep_count..];
         let mut out = String::with_capacity(keep.iter().map(|l| l.len() + 1).sum());
         for line in keep {
             out.push_str(line);
             out.push('\n');
         }
-        write_atomic(&self.path, out.as_bytes())?;
+        // A process that could not get the lock in time appends without it. Such an entry is not in
+        // `bytes`, so leave the log alone and trim it next time.
+        let unchanged = || fs::metadata(&self.path).is_ok_and(|m| m.len() == bytes.len() as u64);
+        write_atomic_if(&self.path, out.as_bytes(), unchanged)?;
         Ok(())
     }
 }
@@ -513,7 +523,7 @@ mod tests {
         });
 
         let all = store.read_all().unwrap();
-        assert!(all.len() >= KEEP, "only {} entries left", all.len());
+        assert!(all.len() >= KEEP - KEEP / 10, "only {} entries left", all.len());
         for writer in 0..WRITERS {
             let kept: Vec<u64> = all
                 .iter()
@@ -536,6 +546,35 @@ mod tests {
         assert_eq!(store.read_all().unwrap(), [sample(1), sample(2)]);
         store.append_entry(&sample(3)).unwrap();
         assert_eq!(store.read_all().unwrap(), [sample(3)]);
+        store.clear().unwrap();
+    }
+
+    #[test]
+    fn an_entry_that_arrives_during_a_trim_is_kept() {
+        let store = temp_store("midtrim", 1);
+        store.append_locked(&sample(1), false).unwrap();
+        store.append_locked(&sample(2), false).unwrap();
+        let read = fs::read(store.path()).unwrap();
+        store.append_locked(&sample(3), false).unwrap();
+        assert!(store.trim(&read).is_err());
+        assert_eq!(store.read_all().unwrap(), [sample(1), sample(2), sample(3)]);
+
+        store.append_entry(&sample(4)).unwrap();
+        assert_eq!(store.read_all().unwrap(), [sample(4)]);
+        store.clear().unwrap();
+    }
+
+    #[test]
+    fn a_full_log_is_not_rewritten_for_every_entry() {
+        let store = temp_store("batch", 20);
+        let counts: Vec<usize> = (0..24)
+            .map(|n| {
+                store.append_entry(&sample(n)).unwrap();
+                store.read_all().unwrap().len()
+            })
+            .collect();
+        assert_eq!(counts[17..], [18, 19, 20, 18, 19, 20, 18]);
+        assert_eq!(store.read_all().unwrap().last(), Some(&sample(23)));
         store.clear().unwrap();
     }
 
