@@ -641,10 +641,10 @@ fn finish_clean(outcome: Outcome, eco: EcoLedger) {
         };
         app.status = message.clone();
         app.sample(true);
-        app.update_tray();
         if app.prefs.balloon {
-            app.tray.balloon(app.hwnd, TITLE, &message, warning);
+            app.tray.balloon = Some((message, warning));
         }
+        app.update_tray();
     });
     invalidate();
     self_trim_footprint();

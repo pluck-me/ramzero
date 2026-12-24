@@ -115,12 +115,19 @@ pub struct Tray {
     pub added: bool,
     icon: Option<Handle>,
     badge: (i32, u32, u32),
+    /// Balloon that the next update shows: the text, and whether it is a warning.
+    pub balloon: Option<(String, bool)>,
 }
 
 impl Tray {
     /// Add or refresh the icon. The badge is only redrawn when its size, number or
     /// colour changes.
     pub fn update(&mut self, hwnd: Handle, size: i32, percent: u32, color: u32, tip: &str) {
+        // Shell_NotifyIconW waits without a limit, so while Explorer hangs, the window, the hotkey
+        // and the automatic cleanups would hang too. The next update tries again.
+        if hangs(taskbar(), 100) {
+            return;
+        }
         let badge = (size, percent, color);
         let mut retired = None;
         if self.icon.is_none() || self.badge != badge {
@@ -153,19 +160,16 @@ impl Tray {
                 DestroyIcon(old);
             }
         }
-    }
 
-    pub fn balloon(&self, hwnd: Handle, title: &str, message: &str, warning: bool) {
-        if !self.added {
-            return;
-        }
-        let mut d = data(hwnd);
-        d.flags = NIF_INFO | NIF_SHOWTIP;
-        d.info_flags = if warning { NIIF_WARNING } else { NIIF_INFO };
-        copy_wide(&mut d.info_title, title);
-        copy_wide(&mut d.info, message);
-        unsafe {
-            Shell_NotifyIconW(NIM_MODIFY, &d);
+        if let Some((message, warning)) = self.balloon.take_if(|_| self.added) {
+            let mut d = data(hwnd);
+            d.flags = NIF_INFO | NIF_SHOWTIP;
+            d.info_flags = if warning { NIIF_WARNING } else { NIIF_INFO };
+            copy_wide(&mut d.info_title, super::TITLE);
+            copy_wide(&mut d.info, &message);
+            unsafe {
+                Shell_NotifyIconW(NIM_MODIFY, &d);
+            }
         }
     }
 
@@ -176,10 +180,11 @@ impl Tray {
 
     pub fn remove(&mut self, hwnd: Handle) {
         unsafe {
-            if self.added {
+            // If Explorer hangs now, it drops the icon of the closed window later by itself.
+            if self.added && !hangs(taskbar(), 2000) {
                 Shell_NotifyIconW(NIM_DELETE, &data(hwnd));
-                self.added = false;
             }
+            self.added = false;
             if let Some(icon) = self.icon.take() {
                 DestroyIcon(icon);
             }
