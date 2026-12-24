@@ -1,7 +1,7 @@
 //! Zero-dependency TOML configuration for RamZero.
 //! Supports portable mode: if `ramzero.toml` exists next to the executable, it is used automatically.
 
-use crate::engine::CleanPreset;
+use crate::engine::{use_smart_working_set, CleanPreset, MemoryRegion};
 use crate::error::{MemError, Result};
 use std::borrow::Cow;
 use std::fmt::Write as FmtWrite;
@@ -34,6 +34,7 @@ pub struct CleanConfig {
     /// Protect the foreground window's process when doing per-process trimming.
     pub protect_foreground: bool,
     /// Processes to never trim during per-process working set reduction (case-insensitive).
+    /// A name added here also turns the global working set flush into the per-process one.
     pub excluded_processes: Vec<String>,
     /// Minimum working set (in MiB) for a process to be eligible during smart trim.
     pub trim_min_mb: u64,
@@ -113,6 +114,20 @@ impl Default for CleanConfig {
             passes: 1,
             adaptive_drain_ms: 400,
         }
+    }
+}
+
+impl CleanConfig {
+    /// Keep the processes that the user excluded out of a cleanup. The global WorkingSet region
+    /// cannot skip any, so it becomes the per-process trim. The built-in system names alone do
+    /// not count: the presets are meant to flush those too.
+    pub(crate) fn honor_exclusions(&self, mut regions: Vec<MemoryRegion>) -> Vec<MemoryRegion> {
+        let built_in = Self::default().excluded_processes;
+        let mut names = self.excluded_processes.iter().map(|name| name.trim());
+        if names.any(|n| !n.is_empty() && !built_in.iter().any(|b| b.eq_ignore_ascii_case(n))) {
+            use_smart_working_set(&mut regions);
+        }
+        regions
     }
 }
 
@@ -1104,6 +1119,20 @@ modified_threshold_mb = "none"
 "#;
         let parsed = AppConfig::from_toml(sample).expect("none sentinel should parse");
         assert_eq!(parsed.daemon.modified_threshold_mb, None);
+    }
+
+    #[test]
+    fn only_added_exclusions_replace_the_global_working_set_flush() {
+        let flushes = |names: &[&str]| {
+            let mut cfg = CleanConfig::default();
+            cfg.excluded_processes.extend(names.iter().map(|n| n.to_string()));
+            let regions = cfg.honor_exclusions(CleanPreset::Default.regions());
+            let has = |r| regions.contains(&r);
+            (has(MemoryRegion::WorkingSet), has(MemoryRegion::SmartWorkingSet))
+        };
+        assert_eq!(flushes(&[]), (true, false));
+        assert_eq!(flushes(&["", " ", " DWM.EXE "]), (true, false));
+        assert_eq!(flushes(&["game.exe"]), (false, true));
     }
 
     #[test]

@@ -425,6 +425,19 @@ fn signed_delta(before: u64, after: u64) -> i64 {
     }
 }
 
+/// Replace the global WorkingSet region, which empties every process, with the per-process
+/// trim that honors exclusions and foreground protection.
+pub(crate) fn use_smart_working_set(regions: &mut Vec<MemoryRegion>) {
+    let mut has_smart = regions.contains(&MemoryRegion::SmartWorkingSet);
+    regions.retain_mut(|region| {
+        if *region != MemoryRegion::WorkingSet {
+            return true;
+        }
+        *region = MemoryRegion::SmartWorkingSet;
+        !std::mem::replace(&mut has_smart, true)
+    });
+}
+
 /// Regions repeated on passes 2..=N. Only regions that pass 1 was asked to touch qualify: emptying
 /// every working set here would bypass the foreground and exclusion rules of a request that chose
 /// `SmartWorkingSet` (or no working-set region at all).
@@ -1009,6 +1022,21 @@ mod tests {
 
         assert_eq!(drain_regions(&[DnsCache], false, true, true), [SmartWorkingSet]);
         assert!(drain_regions(&[DnsCache, WorkingSet], false, false, true).is_empty());
+    }
+
+    #[test]
+    fn exclusions_remove_every_global_working_set_step() {
+        use MemoryRegion::{DnsCache, SmartWorkingSet, WorkingSet};
+        for (mut regions, expected) in [
+            (vec![WorkingSet, DnsCache], vec![SmartWorkingSet, DnsCache]),
+            (vec![WorkingSet, SmartWorkingSet], vec![SmartWorkingSet]),
+            (vec![SmartWorkingSet, WorkingSet], vec![SmartWorkingSet]),
+            (vec![WorkingSet, WorkingSet], vec![SmartWorkingSet]),
+            (vec![DnsCache], vec![DnsCache]),
+        ] {
+            use_smart_working_set(&mut regions);
+            assert_eq!(regions, expected);
+        }
     }
 
     #[test]
