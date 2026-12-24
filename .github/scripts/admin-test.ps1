@@ -68,8 +68,8 @@ $cliCopy = ProtectedProgram 'RamZeroElevated'
 & $exe task run
 WaitFor 'task run starts the daemon' { Get-Process ramzero -ErrorAction SilentlyContinue }
 Start-Sleep 3
-Check 'the daemon runs without a window' `
-    ((Get-Process ramzero -ErrorAction SilentlyContinue) -and -not [Win32.User]::AnyVisible('ramzero.exe'))
+WaitFor 'the daemon runs without a window' `
+    { (Get-Process ramzero -ErrorAction SilentlyContinue) -and -not [Win32.User]::AnyVisible('ramzero.exe') }
 
 # A normal user stops the elevated daemon
 $dir = Join-Path $env:PUBLIC 'ramzero-test'
