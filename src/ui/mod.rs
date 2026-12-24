@@ -476,7 +476,8 @@ impl App {
                 self.cfg.daemon.hysteresis_percent,
                 Instant::now(),
                 snap.physical.percent,
-                snap.page_lists.as_ref().map(|pl| pl.standby_total_bytes),
+                // Only an administrator can purge the standby list.
+                snap.page_lists.as_ref().filter(|_| self.admin).map(|pl| pl.standby_total_bytes),
             )
             .map(CleanWhat::Auto)
     }

@@ -1364,7 +1364,9 @@ pub fn cmd_daemon(args: &DaemonArgs, base_cfg: &AppConfig, use_color: bool) -> R
     install_ctrl_c_handler(running.clone());
 
     let verbose = args.verbose;
-    let modified_threshold_mb = cfg.daemon.modified_threshold_mb;
+    let wants_list_trigger = [cfg.daemon.standby_threshold_mb, cfg.daemon.modified_threshold_mb]
+        .iter()
+        .any(|mb| mb.is_some_and(|mb| mb > 0));
     let auto_escalate = cfg.daemon.auto_escalate;
     let mut line = String::with_capacity(384);
 
@@ -1375,6 +1377,7 @@ pub fn cmd_daemon(args: &DaemonArgs, base_cfg: &AppConfig, use_color: bool) -> R
                 is_elevated,
                 ram_threshold,
                 standby_threshold_mb,
+                modified_threshold_mb,
                 interval_secs,
                 cooldown_secs,
                 self_ws_bytes,
@@ -1427,6 +1430,9 @@ pub fn cmd_daemon(args: &DaemonArgs, base_cfg: &AppConfig, use_color: bool) -> R
                     cooldown_secs,
                     if auto_escalate { "on" } else { "off" }
                 );
+                if wants_list_trigger && standby_threshold_mb.or(modified_threshold_mb).is_none() {
+                    line.push_str("  Standby and Modified triggers are off: only an administrator can purge these lists (ramzero -E daemon).\n");
+                }
                 line.push_str("  Press Ctrl+C to stop.\n\n");
                 let _ = flush_stdout(&line);
             }
@@ -1727,7 +1733,7 @@ pub fn cmd_doctor(args: &DoctorArgs, _cfg: &AppConfig, use_color: bool) -> Resul
         let standby_gb = pl.standby_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
         if standby_gb >= 4.0 {
             recs.push(format!(
-                "Standby List is currently {:.2} GiB — consider `ramzero clean --preset gaming` or `ramzero daemon --standby-threshold-mb 4096` if experiencing stutter.",
+                "Standby List is currently {:.2} GiB — consider `ramzero -E clean --preset gaming` or `ramzero -E daemon --standby-threshold-mb 4096` if experiencing stutter.",
                 standby_gb
             ));
         }

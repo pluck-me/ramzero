@@ -1300,8 +1300,8 @@ auto-escalation, periodic scheduling, cooldown protection, and process-aware pau
 OPTIONS:
       --threshold <PCT>              Trigger when Physical RAM % >= PCT (1-100)
       --no-threshold                 Disable Physical RAM % threshold trigger
-      --standby-threshold-mb <MIB>   Purge Standby List when Standby >= MIB
-      --modified-threshold-mb <MIB>  Flush Modified List when Modified >= MIB
+      --standby-threshold-mb <MIB>   Purge Standby List when Standby >= MIB (needs admin)
+      --modified-threshold-mb <MIB>  Flush Modified List when Modified >= MIB (needs admin)
       --no-escalate                  Disable automatic preset escalation under sustained pressure
       --interval <DUR>               Periodic cleanup interval (e.g. 30m, 1h, 600s)
       --cooldown <DUR>               Minimum cooldown between cleanups (e.g. 60s, 2m)
