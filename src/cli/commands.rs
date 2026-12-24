@@ -1409,6 +1409,9 @@ pub fn cmd_daemon(args: &DaemonArgs, base_cfg: &AppConfig, use_color: bool) -> R
     if let Some(ref iv) = args.interval {
         cfg.daemon.interval_secs = Some(parse_duration_secs(iv).map_err(MemError::InvalidInput)?);
     }
+    if let Some(ref idle) = args.trim_idle {
+        cfg.daemon.trim_idle_secs = Some(parse_duration_secs(idle).map_err(MemError::InvalidInput)?);
+    }
     if let Some(ref cd) = args.cooldown {
         cfg.daemon.cooldown_secs = parse_duration_secs(cd).map_err(MemError::InvalidInput)?;
     }
@@ -1445,6 +1448,7 @@ pub fn cmd_daemon(args: &DaemonArgs, base_cfg: &AppConfig, use_color: bool) -> R
                 standby_threshold_mb,
                 modified_threshold_mb,
                 interval_secs,
+                trim_idle_secs,
                 cooldown_secs,
                 self_ws_bytes,
             } => {
@@ -1485,6 +1489,13 @@ pub fn cmd_daemon(args: &DaemonArgs, base_cfg: &AppConfig, use_color: bool) -> R
                 }
                 line.push_str(" | Interval: ");
                 match interval_secs {
+                    Some(v) => {
+                        let _ = write!(line, "{}s", v);
+                    }
+                    None => line.push_str("off"),
+                }
+                line.push_str(" | Idle apps: ");
+                match trim_idle_secs {
                     Some(v) => {
                         let _ = write!(line, "{}s", v);
                     }

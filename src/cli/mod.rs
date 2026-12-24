@@ -169,6 +169,7 @@ pub struct DaemonArgs {
     pub modified_threshold_mb: Option<u64>,
     pub no_escalate: bool,
     pub interval: Option<String>,
+    pub trim_idle: Option<String>,
     pub cooldown: Option<String>,
     pub poll: Option<String>,
     pub preset: Option<CleanPreset>,
@@ -895,6 +896,10 @@ fn parse_daemon(args: &[String], globals: &mut GlobalOpts) -> Result<DaemonArgs>
                 let v = take_value(flag, inline, args, &mut idx)?;
                 out.interval = Some(v.to_string());
             }
+            "--trim-idle" => {
+                let v = take_value(flag, inline, args, &mut idx)?;
+                out.trim_idle = Some(v.to_string());
+            }
             "--cooldown" => {
                 let v = take_value(flag, inline, args, &mut idx)?;
                 out.cooldown = Some(v.to_string());
@@ -946,7 +951,8 @@ fn parse_daemon(args: &[String], globals: &mut GlobalOpts) -> Result<DaemonArgs>
             "'--threshold' must be between 1 and 100".into(),
         ));
     }
-    for duration in [&out.interval, &out.cooldown, &out.poll].into_iter().flatten() {
+    let durations = [&out.interval, &out.trim_idle, &out.cooldown, &out.poll];
+    for duration in durations.into_iter().flatten() {
         parse_duration_secs(duration).map_err(MemError::InvalidInput)?;
     }
 
@@ -1336,6 +1342,8 @@ OPTIONS:
       --modified-threshold-mb <MIB>  Flush Modified List when Modified >= MIB (needs admin)
       --no-escalate                  Disable automatic preset escalation under sustained pressure
       --interval <DUR>               Periodic cleanup interval (e.g. 30m, 1h, 600s)
+      --trim-idle <DUR>              Trim only the apps that nobody used for this time (e.g. 10m),
+                                     each once until it is used again
       --cooldown <DUR>               Minimum cooldown between cleanups (e.g. 60s, 2m)
       --poll <DUR>                   Polling interval (e.g. 2s)
   -p, --preset <NAME>                Preset: safe | default | gaming | full | max | ultra
@@ -1678,6 +1686,7 @@ mod tests {
             &["daemon", "--threshold", "101"],
             &["daemon", "--threshold", "nan"],
             &["daemon", "--interval", "soon"],
+            &["daemon", "--trim-idle", "later"],
             &["daemon", "--cooldown", "5x"],
             &["daemon", "--poll", "s"],
         ] {
