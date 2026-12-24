@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  windows:
+    name: Build, Test & Clippy (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run unit tests
+        run: cargo test --verbose
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build release binaries
+        run: cargo build --release --locked
+
+      - name: Verify CLI binary
+        shell: pwsh
+        run: |
+          .\target\release\ramzero.exe --version
+          .\target\release\ramzero.exe status --json | ConvertFrom-Json | Out-Null
+          .\target\release\ramzero.exe analyze --json | ConvertFrom-Json | Out-Null
