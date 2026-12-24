@@ -464,6 +464,7 @@ impl AutoClean {
     pub fn may_start(
         &mut self,
         trigger: Trigger,
+        now: Instant,
         ram_percent: f64,
         pause_when_running: &[String],
         scanner: &mut ProcessScanner,
@@ -477,7 +478,7 @@ impl AutoClean {
         }
         let free = self.paused_by.is_none();
         if free && trigger == Trigger::Threshold {
-            self.gate.fired(ram_percent);
+            self.gate.fired(now, ram_percent);
         }
         free
     }
@@ -801,14 +802,14 @@ mod tests {
         let game = [exe.file_name().unwrap().to_string_lossy().into_owned()];
         for s in 0..20 {
             let trigger = auto.decide(&prefs, 5.0, at(s), 85.0, None).unwrap();
-            assert!(!auto.may_start(trigger, 85.0, &game, &mut scanner));
+            assert!(!auto.may_start(trigger, at(s), 85.0, &game, &mut scanner));
         }
         assert_eq!(auto.paused_by.as_deref(), Some(game[0].as_str()));
 
         // Without the game it starts at once. It is the first one, so the plain cooldown follows.
         let trigger = auto.decide(&prefs, 5.0, at(20), 85.0, None).unwrap();
         auto.paused_by = None;
-        assert!(auto.may_start(trigger, 85.0, &[], &mut scanner));
+        assert!(auto.may_start(trigger, at(20), 85.0, &[], &mut scanner));
         auto.cleaned(at(20));
         assert!(auto.decide(&prefs, 5.0, at(80), 85.0, None).is_some());
 

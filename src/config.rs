@@ -62,7 +62,7 @@ pub struct DaemonConfig {
     pub cooldown_secs: u64,
     /// Hysteresis (%): the cooldown doubles, up to 30 minutes, while RAM returns to the threshold
     /// right after a cleanup. It is normal again once RAM stays this far below the threshold, or
-    /// grows this much further. 0 disables the back-off.
+    /// grows this much further, or by half of what was free. 0 disables the back-off.
     pub hysteresis_percent: f64,
     /// Preset to use for automatic daemon cleanups.
     pub preset: CleanPreset,
