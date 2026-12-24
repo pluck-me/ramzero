@@ -1,0 +1,9 @@
+# VCRUNTIME140.dll belongs to the Visual C++ Redistributable, which a fresh Windows does not have.
+# Link that part statically. The rest of the C runtime, ucrtbase.dll, is part of Windows 10 and 11
+# and stays dynamic, because linking it too would add another 76 KB to each program.
+[target.'cfg(target_env = "msvc")']
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "link-arg=/NODEFAULTLIB:libucrt.lib",
+    "-C", "link-arg=/DEFAULTLIB:ucrt.lib",
+]
