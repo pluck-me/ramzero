@@ -1,10 +1,10 @@
 use crate::error::{MemError, Result};
 use crate::winapi::nt::{
     next_entry, nt_query_system_information, nt_success, unicode_in_buffer, UnicodeString,
-    STATUS_INFO_LENGTH_MISMATCH, SYSTEM_PROCESS_INFORMATION,
+    STATUS_INFO_LENGTH_MISMATCH, SYSTEM_BASIC_PROCESS_INFORMATION, SYSTEM_PROCESS_INFORMATION,
 };
 use std::ffi::c_void;
-use std::mem::size_of;
+use std::mem::{offset_of, size_of};
 use std::time::Duration;
 
 const PROCESS_SET_QUOTA: u32 = 0x0100;
@@ -151,9 +151,9 @@ impl ProcessScanner {
         self.buf.shrink_to_fit();
     }
 
-    /// Populate `self.buf` via `NtQuerySystemInformation(SystemProcessInformation)` and return the valid byte length.
+    /// Populate `self.buf` via `NtQuerySystemInformation(class)` and return the valid byte length.
     /// Grows cleanly to exact `return_length + 16384` so subsequent scans avoid `STATUS_INFO_LENGTH_MISMATCH`.
-    fn query_raw(&mut self) -> Result<usize> {
+    fn query_raw(&mut self, class: u32) -> Result<usize> {
         let min_len = self.desired_buf_len.max(INITIAL_SCAN_BUFFER);
         if self.buf.len() < min_len {
             grow_buf_exact(&mut self.buf, min_len);
@@ -163,7 +163,7 @@ impl ProcessScanner {
         loop {
             let status = unsafe {
                 nt_query_system_information(
-                    SYSTEM_PROCESS_INFORMATION,
+                    class,
                     self.buf.as_mut_ptr() as *mut c_void,
                     self.buf.len() as u32,
                     &mut ret_len,
@@ -213,7 +213,7 @@ impl ProcessScanner {
 
     /// Enumerate all processes, their memory counters, and suspended state in a single NT syscall.
     pub fn scan(&mut self) -> Result<Vec<ProcessMemoryInfo>> {
-        let valid_len = self.query_raw()?;
+        let valid_len = self.query_raw(SYSTEM_PROCESS_INFORMATION)?;
         let buf = &self.buf[..valid_len];
         let fg_pid = get_foreground_pid().unwrap_or(0);
 
@@ -272,7 +272,7 @@ impl ProcessScanner {
         if out.capacity() < min_cap {
             out.reserve(min_cap);
         }
-        let valid_len = self.query_raw()?;
+        let valid_len = self.query_raw(SYSTEM_PROCESS_INFORMATION)?;
         let buf = &self.buf[..valid_len];
         let mut cursor = (valid_len >= PROCESS_ENTRY_SIZE).then_some(0usize);
 
@@ -436,31 +436,77 @@ pub fn list_processes_memory() -> Result<Vec<ProcessMemoryInfo>> {
     scanner.scan()
 }
 
+/// `SYSTEM_BASICPROCESS_INFORMATION`, a list of names and ids in newer Windows 11 versions.
+#[repr(C)]
+#[allow(dead_code)]
+struct SystemBasicProcessInformation {
+    next_entry_offset: u32,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+    sequence_number: u64,
+    image_name: UnicodeString,
+}
+
+/// A query that returns process names, and where they are in its entries.
+struct NameQuery {
+    class: u32,
+    entry_size: usize,
+    pid_offset: usize,
+    name_offset: usize,
+}
+
+/// Cheapest first. The second one also copies every thread in the system, about 25 times as much
+/// data, but every Windows version has it.
+const NAME_QUERIES: [NameQuery; 2] = [
+    NameQuery {
+        class: SYSTEM_BASIC_PROCESS_INFORMATION,
+        entry_size: size_of::<SystemBasicProcessInformation>(),
+        pid_offset: offset_of!(SystemBasicProcessInformation, unique_process_id),
+        name_offset: offset_of!(SystemBasicProcessInformation, image_name),
+    },
+    NameQuery {
+        class: SYSTEM_PROCESS_INFORMATION,
+        entry_size: PROCESS_ENTRY_SIZE,
+        pid_offset: offset_of!(SystemProcessInformation, unique_process_id),
+        name_offset: offset_of!(SystemProcessInformation, image_name),
+    },
+];
+
 /// Check if any of the given process names (case-insensitive) are currently running using an existing scanner.
 pub fn find_running_matching_with(scanner: &mut ProcessScanner, names: &[String]) -> Vec<String> {
     if names.is_empty() {
         return Vec::new();
     }
-    let Ok(valid_len) = scanner.query_raw() else {
-        return Vec::new();
-    };
+    for query in &NAME_QUERIES {
+        let Ok(valid_len) = scanner.query_raw(query.class) else {
+            continue;
+        };
+        if let Some(found) = matching_names(&scanner.buf[..valid_len], query, names) {
+            return found;
+        }
+    }
+    Vec::new()
+}
 
-    let buf = &scanner.buf[..valid_len];
+/// Names of the processes in `buf`, the result of `query`, that match one of `names`. `None` if no
+/// entry has a readable name, which means that Windows changed the layout.
+fn matching_names(buf: &[u8], query: &NameQuery, names: &[String]) -> Option<Vec<String>> {
+    let mut readable = false;
     let mut found: Vec<String> = Vec::new();
     let mut name_buf = String::with_capacity(64);
-    let mut cursor = (valid_len >= PROCESS_ENTRY_SIZE).then_some(0usize);
+    let mut cursor = (buf.len() >= query.entry_size).then_some(0usize);
 
     while let Some(offset) = cursor {
-        // SAFETY: `offset + PROCESS_ENTRY_SIZE <= valid_len` (checked above / by `next_entry`).
-        let entry_ptr = unsafe { buf.as_ptr().add(offset) as *const SystemProcessInformation };
-        let next_entry_offset =
-            unsafe { std::ptr::addr_of!((*entry_ptr).next_entry_offset).read_unaligned() };
-        let pid =
-            unsafe { std::ptr::addr_of!((*entry_ptr).unique_process_id).read_unaligned() } as u32;
+        // SAFETY: `offset + entry_size <= buf.len()` (checked above / by `next_entry`), and every
+        // entry starts with its `NextEntryOffset`.
+        let entry = unsafe { buf.as_ptr().add(offset) };
+        let next_entry_offset = unsafe { entry.cast::<u32>().read_unaligned() };
+        let pid = unsafe { entry.add(query.pid_offset).cast::<usize>().read_unaligned() } as u32;
 
         if pid > 0 {
-            let us = unsafe { std::ptr::addr_of!((*entry_ptr).image_name).read_unaligned() };
+            let us = unsafe { entry.add(query.name_offset).cast::<UnicodeString>().read_unaligned() };
             let proc_name: &str = if let Some(slice) = unicode_in_buffer(&us, buf) {
+                readable = true;
                 decode_utf16_into(slice, &mut name_buf);
                 name_buf.as_str()
             } else if pid == 4 {
@@ -480,10 +526,10 @@ pub fn find_running_matching_with(scanner: &mut ProcessScanner, names: &[String]
                 found.push(proc_name.to_string());
             }
         }
-        cursor = next_entry(offset, next_entry_offset, PROCESS_ENTRY_SIZE, valid_len);
+        cursor = next_entry(offset, next_entry_offset, query.entry_size, buf.len());
     }
 
-    found
+    readable.then_some(found)
 }
 
 /// Get the PID owning the currently focused foreground window, if any.
@@ -834,6 +880,7 @@ mod tests {
         use super::SystemProcessInformation;
 
         assert_eq!(size_of::<SystemProcessInformation>(), 256);
+        assert_eq!(size_of::<super::SystemBasicProcessInformation>(), 48);
         assert_eq!(size_of::<SystemThreadInformation>(), 80);
     }
 
@@ -945,6 +992,24 @@ mod tests {
         scanner.scan_working_sets_into(&mut table).unwrap();
         assert!(lookup_ws(&table, std::process::id()).is_some_and(|ws| ws > 0));
         assert!(table.windows(2).all(|w| w[0].0 < w[1].0));
+    }
+
+    #[test]
+    fn both_name_queries_find_this_process() {
+        use super::{matching_names, NAME_QUERIES};
+
+        let exe = std::env::current_exe().unwrap();
+        let names = vec![exe.file_name().unwrap().to_string_lossy().into_owned()];
+        let mut scanner = ProcessScanner::new();
+        let [short, full] = &NAME_QUERIES;
+        // Only newer Windows versions have the short one.
+        if let Ok(len) = scanner.query_raw(short.class) {
+            assert_eq!(matching_names(&scanner.buf[..len], short, &names), Some(names.clone()));
+        }
+        let len = scanner.query_raw(full.class).unwrap();
+        assert_eq!(matching_names(&scanner.buf[..len], full, &names), Some(names.clone()));
+        // Entries that are not laid out as expected are noticed.
+        assert_eq!(matching_names(&scanner.buf[..len], short, &names), None);
     }
 
     #[test]
