@@ -3,7 +3,7 @@ use crate::cli::{
     AnalyzeArgs, BenchArgs, CleanArgs, ConfigAction, ConfigArgs, DaemonArgs, DoctorArgs,
     HistoryArgs, ProcessSort, StatusArgs, TaskAction, TaskArgs, TopArgs, TrimArgs,
 };
-use crate::config::AppConfig;
+use crate::config::{while_locked, AppConfig, ConfigWatch};
 use crate::engine::daemon::{run_daemon, DaemonEvent};
 use crate::engine::{
     execute_clean, use_smart_working_set, CleanReport, CleanRequest, CleanStepResult,
@@ -1380,12 +1380,8 @@ fn stop_daemon() -> Result<()> {
     flush_stdout("Stopped the RamZero daemon.\n")
 }
 
-pub fn cmd_daemon(args: &DaemonArgs, base_cfg: &AppConfig, use_color: bool) -> Result<()> {
-    if args.stop {
-        return stop_daemon();
-    }
-    let mut cfg = base_cfg.clone();
-
+/// The config of the daemon: the file, and the options of the command line on top of it.
+fn daemon_config(args: &DaemonArgs, mut cfg: AppConfig) -> Result<AppConfig> {
     if args.no_threshold {
         cfg.daemon.ram_threshold_percent = None;
     } else if let Some(th) = args.threshold {
@@ -1427,19 +1423,35 @@ pub fn cmd_daemon(args: &DaemonArgs, base_cfg: &AppConfig, use_color: bool) -> R
     if !args.pause_when_running.is_empty() {
         cfg.daemon.pause_when_running = args.pause_when_running.clone();
     }
+    Ok(cfg)
+}
+
+pub fn cmd_daemon(args: &DaemonArgs, base_cfg: &AppConfig, path: &Path, use_color: bool) -> Result<()> {
+    if args.stop {
+        return stop_daemon();
+    }
+    let cfg = daemon_config(args, base_cfg.clone())?;
+    let mut watch = ConfigWatch::new(path);
+    let reload = || {
+        watch.has_changed().then(|| {
+            // A virus scanner may hold the new file for a moment.
+            let _ = while_locked(|| std::fs::File::open(path));
+            let (base, _, warnings) = AppConfig::load(Some(path))?;
+            for warning in warnings {
+                eprintln!("Warning: {}: {warning}", path.display());
+            }
+            daemon_config(args, base)
+        })
+    };
 
     let stop = Arc::new(StopEvent::create()?.ok_or(MemError::DaemonRunning)?);
     let on_ctrl_c = stop.clone();
     install_ctrl_c_handler(move || on_ctrl_c.set());
 
     let verbose = args.verbose;
-    let wants_list_trigger = [cfg.daemon.standby_threshold_mb, cfg.daemon.modified_threshold_mb]
-        .iter()
-        .any(|mb| mb.is_some_and(|mb| mb > 0));
-    let auto_escalate = cfg.daemon.auto_escalate;
     let mut line = String::with_capacity(384);
 
-    run_daemon(&cfg, &stop, move |ev| {
+    run_daemon(cfg, &stop, reload, move |ev| {
         line.clear();
         match ev {
             DaemonEvent::Started {
@@ -1450,22 +1462,31 @@ pub fn cmd_daemon(args: &DaemonArgs, base_cfg: &AppConfig, use_color: bool) -> R
                 interval_secs,
                 trim_idle_secs,
                 cooldown_secs,
+                auto_escalate,
+                lists_need_admin,
+                config_changed,
                 self_ws_bytes,
             } => {
-                write_paint(&mut line, "RamZero Daemon started", BOLD, use_color);
-                line.push_str("  ");
-                if is_elevated {
-                    write_paint(&mut line, "[ADMIN]", GREEN, use_color);
+                if config_changed {
+                    line.push('[');
+                    write_local_hms(&mut line);
+                    line.push_str("] The config was changed. It is in use now.");
                 } else {
-                    write_paint(&mut line, "[USER — fallback mode]", YELLOW, use_color);
+                    write_paint(&mut line, "RamZero Daemon started", BOLD, use_color);
+                    line.push_str("  ");
+                    if is_elevated {
+                        write_paint(&mut line, "[ADMIN]", GREEN, use_color);
+                    } else {
+                        write_paint(&mut line, "[USER — fallback mode]", YELLOW, use_color);
+                    }
+                    line.push_str("  ");
+                    write_styled(
+                        &mut line,
+                        DIM,
+                        use_color,
+                        format_args!("(RamZero WS: {})", DisplayBytes(self_ws_bytes)),
+                    );
                 }
-                line.push_str("  ");
-                write_styled(
-                    &mut line,
-                    DIM,
-                    use_color,
-                    format_args!("(RamZero WS: {})", DisplayBytes(self_ws_bytes)),
-                );
                 line.push_str("\n  Triggers: RAM >= ");
                 match ram_threshold {
                     Some(v) => {
@@ -1507,10 +1528,12 @@ pub fn cmd_daemon(args: &DaemonArgs, base_cfg: &AppConfig, use_color: bool) -> R
                     cooldown_secs,
                     if auto_escalate { "on" } else { "off" }
                 );
-                if wants_list_trigger && standby_threshold_mb.or(modified_threshold_mb).is_none() {
+                if lists_need_admin {
                     line.push_str("  Standby and Modified triggers are off: only an administrator can purge these lists (ramzero -E daemon).\n");
                 }
-                line.push_str("  Press Ctrl+C to stop.\n\n");
+                if !config_changed {
+                    line.push_str("  Press Ctrl+C to stop.\n\n");
+                }
                 let _ = flush_stdout(&line);
             }
             DaemonEvent::PausedByProcess { processes } => {

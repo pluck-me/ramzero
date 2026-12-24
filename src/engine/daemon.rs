@@ -2,7 +2,7 @@
 //! Reuses a single `ProcessScanner` and calls `winapi::self_trim_footprint()` after startup
 //! and every tick/cleanup so `ramzero` stays under 1 MiB resident working set.
 
-use crate::config::{AppConfig, CleanConfig};
+use crate::config::{AppConfig, CleanConfig, DaemonConfig};
 use crate::engine::idle::{trim_idle, IdleTracker};
 use crate::engine::{execute_clean, CleanPreset, CleanReport, CleanRequest, MemoryRegion};
 use crate::error::Result;
@@ -29,6 +29,11 @@ pub enum DaemonEvent {
         interval_secs: Option<u64>,
         trim_idle_secs: Option<u64>,
         cooldown_secs: u64,
+        auto_escalate: bool,
+        /// The standby or modified trigger is set, but Windows allows it only to administrators.
+        lists_need_admin: bool,
+        /// The daemon was running already and goes on with a changed config.
+        config_changed: bool,
         self_ws_bytes: u64,
     },
     PausedByProcess {
@@ -128,30 +133,18 @@ impl ThresholdGate {
 /// modified-list backlog triggers, critical-RAM auto-escalation, interval scheduling, trimming of
 /// idle apps, cooldown protection, process-aware pausing, and continuous self-trimming. Runs until
 /// `stop` is set.
+///
+/// `reload` is asked on every poll and returns the new config once the file has changed.
 pub fn run_daemon<F: FnMut(DaemonEvent)>(
-    config: &AppConfig,
+    mut config: AppConfig,
     stop: &StopEvent,
+    mut reload: impl FnMut() -> Option<Result<AppConfig>>,
     mut on_event: F,
 ) -> Result<()> {
     let privs = enable_all_memory_privileges();
-    let dcfg = &config.daemon;
-    // Zero (or a non-finite percentage) means "disabled", as in the GUI. Taken literally, a zero
-    // threshold is always exceeded and would clean on every cooldown expiry.
-    let ram_threshold = dcfg
-        .ram_threshold_percent
-        .filter(|th| th.is_finite() && *th > 0.0);
-    // Without the right to purge these lists a cleanup falls back to trimming every app. The lists
-    // stay over the threshold, or grow by the trimmed pages, so it would repeat on each cooldown.
     let can_purge = privs.has_memory_list_priv();
-    let standby_threshold_mb = dcfg.standby_threshold_mb.filter(|&mb| mb > 0 && can_purge);
-    let modified_threshold_mb = dcfg.modified_threshold_mb.filter(|&mb| mb > 0 && can_purge);
-    let interval_secs = dcfg.interval_secs.filter(|&iv| iv > 0);
-    let trim_idle_secs = dcfg.trim_idle_secs.filter(|&secs| secs > 0);
-    let history = if config.general.log_history {
-        Some(HistoryStore::open(config.general.max_history_entries))
-    } else {
-        None
-    };
+    let mut limits = Limits::new(&config.daemon, can_purge);
+    let mut history = open_history(&config);
 
     // Single reusable process scanner across the lifetime of the daemon.
     let mut scanner = ProcessScanner::new();
@@ -161,16 +154,7 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
     self_trim_footprint();
     let (startup_ws, _) = get_self_memory_bytes();
 
-    on_event(DaemonEvent::Started {
-        is_elevated: privs.is_elevated,
-        ram_threshold,
-        standby_threshold_mb,
-        modified_threshold_mb,
-        interval_secs,
-        trim_idle_secs,
-        cooldown_secs: dcfg.cooldown_secs,
-        self_ws_bytes: startup_ws,
-    });
+    on_event(limits.started(&config.daemon, privs.is_elevated, false, startup_ws));
 
     let mut last_clean: Option<Instant> = None;
     let mut last_interval_clean = Instant::now();
@@ -184,19 +168,36 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
     const MODIFIED_DRAIN_REGIONS: &[MemoryRegion] =
         &[MemoryRegion::ModifiedList, MemoryRegion::StandbyList];
 
-    // Hoist loop-invariant thresholds and durations out of the steady-state poll loop.
-    let poll = Duration::from_secs(dcfg.poll_interval_secs.max(1));
-    let cooldown_dur = Duration::from_secs(dcfg.cooldown_secs);
-    let standby_threshold = standby_threshold_mb.map(|mb| (mb, mb.saturating_mul(MIB)));
-    let modified_threshold = modified_threshold_mb.map(|mb| (mb, mb.saturating_mul(MIB)));
-    let interval_cfg = interval_secs.map(|iv| (iv, Duration::from_secs(iv)));
-    let has_pause_rules = !dcfg.pause_when_running.is_empty();
-    let modified_drain_ms = dcfg.adaptive_drain_ms.max(500);
-    let mut idle = trim_idle_secs.map(|secs| {
-        (IdleTracker::new(Duration::from_secs(secs), poll), ProcessScanner::for_rare_scans())
-    });
+    let mut idle = limits.idle_tracker();
 
     while !stop.is_set() {
+        match reload() {
+            Some(Ok(new)) => {
+                let before = std::mem::replace(&mut limits, Limits::new(&new.daemon, can_purge));
+                config = new;
+                history = open_history(&config);
+                if (before.trim_idle_secs, before.poll) != (limits.trim_idle_secs, limits.poll) {
+                    idle = limits.idle_tracker();
+                }
+                let (ws, _) = get_self_memory_bytes();
+                on_event(limits.started(&config.daemon, privs.is_elevated, true, ws));
+            }
+            Some(Err(e)) => {
+                on_event(DaemonEvent::Error(format!("The config was changed, but the old one stays in use: {e}")));
+            }
+            None => {}
+        }
+        let dcfg = &config.daemon;
+        let Limits {
+            ram_threshold,
+            standby_threshold,
+            modified_threshold,
+            interval: interval_cfg,
+            cooldown: cooldown_dur,
+            poll,
+            ..
+        } = limits;
+        let modified_drain_ms = dcfg.adaptive_drain_ms.max(500);
         let snap = match query_memory_snapshot() {
             Ok(s) => s,
             Err(e) => {
@@ -235,7 +236,7 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
         // Check pause-when-running process list (e.g., games, DAWs, OBS) using the reusable scanner.
         // Keep `scanner`'s internal buffer warm across polls to avoid alloc/free churn; `self_trim_footprint()`
         // still evicts its physical pages from WS before sleeping.
-        if has_pause_rules {
+        if !dcfg.pause_when_running.is_empty() {
             let matching = find_running_matching_with(&mut scanner, &dcfg.pause_when_running);
             if !matching.is_empty() {
                 if !last_pause_notified {
@@ -433,6 +434,76 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
     Ok(())
 }
 
+/// The triggers of a config, ready for the poll loop.
+#[derive(Clone, Copy)]
+struct Limits {
+    ram_threshold: Option<f64>,
+    /// In MiB and in bytes, like the next one.
+    standby_threshold: Option<(u64, u64)>,
+    modified_threshold: Option<(u64, u64)>,
+    lists_need_admin: bool,
+    interval: Option<(u64, Duration)>,
+    trim_idle_secs: Option<u64>,
+    cooldown: Duration,
+    poll: Duration,
+}
+
+impl Limits {
+    fn new(dcfg: &DaemonConfig, can_purge: bool) -> Self {
+        // Zero (or a non-finite percentage) means "disabled", as in the GUI. Taken literally, a
+        // zero threshold is always exceeded and would clean on every cooldown expiry.
+        let list = |mb: Option<u64>| {
+            mb.filter(|&mb| mb > 0).map(|mb| (mb, mb.saturating_mul(1024 * 1024)))
+        };
+        let (standby, modified) = (list(dcfg.standby_threshold_mb), list(dcfg.modified_threshold_mb));
+        Self {
+            ram_threshold: dcfg.ram_threshold_percent.filter(|th| th.is_finite() && *th > 0.0),
+            // Without the right to purge these lists a cleanup falls back to trimming every app.
+            // The lists stay over the threshold, or grow by the trimmed pages, so it would repeat
+            // on each cooldown.
+            standby_threshold: standby.filter(|_| can_purge),
+            modified_threshold: modified.filter(|_| can_purge),
+            lists_need_admin: !can_purge && standby.or(modified).is_some(),
+            interval: dcfg.interval_secs.filter(|&iv| iv > 0).map(|iv| (iv, Duration::from_secs(iv))),
+            trim_idle_secs: dcfg.trim_idle_secs.filter(|&secs| secs > 0),
+            cooldown: Duration::from_secs(dcfg.cooldown_secs),
+            poll: Duration::from_secs(dcfg.poll_interval_secs.max(1)),
+        }
+    }
+
+    fn idle_tracker(&self) -> Option<(IdleTracker, ProcessScanner)> {
+        let after = Duration::from_secs(self.trim_idle_secs?);
+        Some((IdleTracker::new(after, self.poll), ProcessScanner::for_rare_scans()))
+    }
+
+    fn started(
+        &self,
+        dcfg: &DaemonConfig,
+        is_elevated: bool,
+        config_changed: bool,
+        self_ws_bytes: u64,
+    ) -> DaemonEvent {
+        DaemonEvent::Started {
+            is_elevated,
+            ram_threshold: self.ram_threshold,
+            standby_threshold_mb: self.standby_threshold.map(|(mb, _)| mb),
+            modified_threshold_mb: self.modified_threshold.map(|(mb, _)| mb),
+            interval_secs: self.interval.map(|(secs, _)| secs),
+            trim_idle_secs: self.trim_idle_secs,
+            cooldown_secs: dcfg.cooldown_secs,
+            auto_escalate: dcfg.auto_escalate,
+            lists_need_admin: self.lists_need_admin,
+            config_changed,
+            self_ws_bytes,
+        }
+    }
+}
+
+fn open_history(config: &AppConfig) -> Option<HistoryStore> {
+    let general = &config.general;
+    general.log_history.then(|| HistoryStore::open(general.max_history_entries))
+}
+
 /// Save a finished cleanup in the history and turn it into an event.
 fn finish_clean(reason: String, report: CleanReport, history: Option<&HistoryStore>) -> DaemonEvent {
     if let Some(store) = history {
@@ -529,6 +600,7 @@ fn wait_for_next_poll(total: Duration, stop: &StopEvent, eco: &mut EcoLedger) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::MemError;
     use crate::winapi::stop_event::tests::private_event;
 
     /// Seconds at which an hour of polling every 2 s cleans. `ram` gets the time and the seconds
@@ -660,7 +732,7 @@ mod tests {
         let mut events = Vec::new();
         let stop = private_event();
         stop.set();
-        run_daemon(&cfg, &stop, |ev| events.push(ev)).unwrap();
+        run_daemon(cfg, &stop, || None, |ev| events.push(ev)).unwrap();
         assert!(matches!(
             events.as_slice(),
             [
@@ -686,14 +758,66 @@ mod tests {
         let mut active = None;
         let stop = private_event();
         stop.set();
-        run_daemon(&cfg, &stop, |ev| {
-            if let DaemonEvent::Started { standby_threshold_mb, modified_threshold_mb, .. } = ev {
-                active = Some((standby_threshold_mb, modified_threshold_mb));
+        run_daemon(cfg, &stop, || None, |ev| {
+            if let DaemonEvent::Started {
+                standby_threshold_mb,
+                modified_threshold_mb,
+                lists_need_admin,
+                ..
+            } = ev
+            {
+                active = Some((standby_threshold_mb, modified_threshold_mb, lists_need_admin));
             }
         })
         .unwrap();
-        let expected = if can_purge { (Some(4096), Some(512)) } else { (None, None) };
+        let expected = if can_purge { (Some(4096), Some(512), false) } else { (None, None, true) };
         assert_eq!(active, Some(expected));
+    }
+
+    #[test]
+    fn a_changed_config_is_used_without_a_restart() {
+        let mut cfg = AppConfig::default();
+        cfg.general.log_history = false;
+        cfg.daemon.ram_threshold_percent = None;
+        // One poll, in which the config has changed.
+        let run = |new: Result<AppConfig>| {
+            let stop = private_event();
+            let (mut new, mut events) = (Some(new), Vec::new());
+            run_daemon(cfg.clone(), &stop, || new.take(), |ev| match ev {
+                DaemonEvent::Tick { .. } => stop.set(),
+                ev => events.push(ev),
+            })
+            .unwrap();
+            events
+        };
+
+        let mut changed = cfg.clone();
+        changed.daemon.interval_secs = Some(3600);
+        let own = std::env::current_exe().unwrap();
+        changed.daemon.pause_when_running = vec![own.file_name().unwrap().to_string_lossy().into()];
+        let events = run(Ok(changed));
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    DaemonEvent::Started { config_changed: false, interval_secs: None, .. },
+                    DaemonEvent::Started { config_changed: true, interval_secs: Some(3600), .. },
+                    DaemonEvent::PausedByProcess { .. },
+                    DaemonEvent::Stopped
+                ]
+            ),
+            "{events:?}"
+        );
+
+        let events = run(Err(MemError::Parse("Line 1: typo".into())));
+        assert!(
+            matches!(
+                events.as_slice(),
+                [DaemonEvent::Started { .. }, DaemonEvent::Error(text), DaemonEvent::Stopped]
+                    if text.ends_with("Line 1: typo")
+            ),
+            "{events:?}"
+        );
     }
 
     #[test]
@@ -705,7 +829,7 @@ mod tests {
 
         let stop = private_event();
         let mut events = Vec::new();
-        run_daemon(&cfg, &stop, |ev| {
+        run_daemon(cfg, &stop, || None, |ev| {
             if matches!(ev, DaemonEvent::Tick { .. }) {
                 stop.set();
             }
