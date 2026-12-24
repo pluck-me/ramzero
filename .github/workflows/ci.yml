@@ -34,3 +34,8 @@ jobs:
           .\target\release\ramzero.exe --version
           .\target\release\ramzero.exe status --json | ConvertFrom-Json | Out-Null
           .\target\release\ramzero.exe analyze --json | ConvertFrom-Json | Out-Null
+          foreach ($exe in "ramzero.exe", "ramzero-gui.exe") {
+            if (Select-String -Path "target\release\$exe" -Pattern "VCRUNTIME140" -SimpleMatch -Quiet) {
+              throw "$exe needs the Visual C++ Redistributable"
+            }
+          }
