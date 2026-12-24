@@ -10,10 +10,8 @@ use crate::winapi::memory::{query_memory_snapshot, MemorySnapshot};
 use crate::winapi::nt_ext::EcoLedger;
 use crate::winapi::privileges::enable_all_memory_privileges;
 use crate::winapi::processes::{find_running_matching_with, ProcessScanner};
+use crate::winapi::stop_event::StopEvent;
 use crate::winapi::{get_self_memory_bytes, self_trim_footprint};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 // Events are moved once into the callback, never stored in bulk; boxing would only add allocations.
@@ -114,10 +112,11 @@ impl ThresholdGate {
 
 /// Autonomous memory watchdog daemon with threshold hysteresis, standby-bloat and
 /// modified-list backlog triggers, critical-RAM auto-escalation, interval scheduling,
-/// cooldown protection, process-aware pausing, and continuous self-trimming.
+/// cooldown protection, process-aware pausing, and continuous self-trimming. Runs until `stop`
+/// is set.
 pub fn run_daemon<F: FnMut(DaemonEvent)>(
     config: &AppConfig,
-    running: Arc<AtomicBool>,
+    stop: &StopEvent,
     mut on_event: F,
 ) -> Result<()> {
     let privs = enable_all_memory_privileges();
@@ -178,13 +177,13 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
     let has_pause_rules = !dcfg.pause_when_running.is_empty();
     let modified_drain_ms = dcfg.adaptive_drain_ms.max(500);
 
-    while running.load(Ordering::Relaxed) {
+    while !stop.is_set() {
         let snap = match query_memory_snapshot() {
             Ok(s) => s,
             Err(e) => {
                 on_event(DaemonEvent::Error(e.to_string()));
                 self_trim_footprint();
-                sleep_interruptible(poll, &running, &mut eco);
+                wait_for_next_poll(poll, stop, &mut eco);
                 continue;
             }
         };
@@ -227,7 +226,7 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
                     last_pause_notified = true;
                 }
                 self_trim_footprint();
-                sleep_interruptible(poll, &running, &mut eco);
+                wait_for_next_poll(poll, stop, &mut eco);
                 continue;
             }
             last_pause_notified = false;
@@ -299,7 +298,7 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
         }
 
         // A closing console leaves only seconds to exit, so don't start a cleanup after a stop.
-        if !running.load(Ordering::Relaxed) {
+        if stop.is_set() {
             break;
         }
 
@@ -406,7 +405,7 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
 
         // Shed any pages faulted in during this poll tick before sleeping.
         self_trim_footprint();
-        sleep_interruptible(poll, &running, &mut eco);
+        wait_for_next_poll(poll, stop, &mut eco);
     }
 
     on_event(DaemonEvent::Stopped);
@@ -454,23 +453,26 @@ fn build_daemon_source(reason: &str) -> String {
     source
 }
 
-/// Sleep until the next poll. An app at Eco priority is restored as soon as the user switches to
-/// it, however long the poll interval is.
-fn sleep_interruptible(total: Duration, running: &AtomicBool, eco: &mut EcoLedger) {
-    const STEP: Duration = Duration::from_millis(200);
-    let mut elapsed = Duration::ZERO;
-    while elapsed < total && running.load(Ordering::Relaxed) {
+/// Wait for the next poll, or until the daemon has to stop. An app at Eco priority is restored as
+/// soon as the user switches to it, however long the poll interval is.
+fn wait_for_next_poll(total: Duration, stop: &StopEvent, eco: &mut EcoLedger) {
+    const ECO_STEP: Duration = Duration::from_millis(200);
+    let start = Instant::now();
+    loop {
         eco.restore_foreground();
-        let remaining = total.saturating_sub(elapsed);
-        let s = remaining.min(STEP);
-        thread::sleep(s);
-        elapsed += s;
+        let remaining = total.saturating_sub(start.elapsed());
+        // Without an app to restore, one wait covers the whole interval.
+        let step = if eco.is_empty() { remaining } else { remaining.min(ECO_STEP) };
+        if remaining.is_zero() || stop.wait(step) {
+            return;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::winapi::stop_event::tests::private_event;
 
     /// Seconds at which an hour of polling every 2 s cleans. `ram` gets the time and the seconds
     /// since the last cleanup.
@@ -578,8 +580,9 @@ mod tests {
         cfg.daemon.interval_secs = Some(0);
 
         let mut events = Vec::new();
-        let stopped = Arc::new(AtomicBool::new(false));
-        run_daemon(&cfg, stopped, |ev| events.push(ev)).unwrap();
+        let stop = private_event();
+        stop.set();
+        run_daemon(&cfg, &stop, |ev| events.push(ev)).unwrap();
         assert!(matches!(
             events.as_slice(),
             [
@@ -603,7 +606,9 @@ mod tests {
 
         let can_purge = enable_all_memory_privileges().has_memory_list_priv();
         let mut active = None;
-        run_daemon(&cfg, Arc::new(AtomicBool::new(false)), |ev| {
+        let stop = private_event();
+        stop.set();
+        run_daemon(&cfg, &stop, |ev| {
             if let DaemonEvent::Started { standby_threshold_mb, modified_threshold_mb, .. } = ev {
                 active = Some((standby_threshold_mb, modified_threshold_mb));
             }
@@ -620,12 +625,11 @@ mod tests {
         // Any machine is above this, so the first poll would clean.
         cfg.daemon.ram_threshold_percent = Some(0.001);
 
-        let running = Arc::new(AtomicBool::new(true));
-        let stop = running.clone();
+        let stop = private_event();
         let mut events = Vec::new();
-        run_daemon(&cfg, running, |ev| {
+        run_daemon(&cfg, &stop, |ev| {
             if matches!(ev, DaemonEvent::Tick { .. }) {
-                stop.store(false, Ordering::SeqCst);
+                stop.set();
             }
             events.push(ev);
         })
@@ -644,8 +648,10 @@ mod tests {
     fn sleep_is_cut_short_when_stopped() {
         let start = Instant::now();
         let mut eco = EcoLedger::default();
-        sleep_interruptible(Duration::from_secs(u64::MAX), &AtomicBool::new(false), &mut eco);
-        sleep_interruptible(Duration::from_millis(20), &AtomicBool::new(true), &mut eco);
+        let stop = private_event();
+        wait_for_next_poll(Duration::from_millis(20), &stop, &mut eco);
+        stop.set();
+        wait_for_next_poll(Duration::MAX, &stop, &mut eco);
         let elapsed = start.elapsed();
         assert!(elapsed >= Duration::from_millis(20) && elapsed < Duration::from_secs(5));
     }

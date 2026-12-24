@@ -23,6 +23,7 @@ ramzero clean                   # clean with default preset (safe, default, gami
 ramzero -E clean --preset max   # elevate via UAC for system caches and standby list
 ramzero watch                   # live TUI
 ramzero daemon                  # auto-clean in the background
+ramzero daemon --stop           # stop it, also when it runs hidden
 ```
 
 Run `ramzero --help` for all commands and options. Config lives in `%APPDATA%\ramzero\config.toml`.

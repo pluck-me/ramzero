@@ -157,8 +157,9 @@ impl Default for WatchArgs {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub struct DaemonArgs {
+    pub stop: bool,
     pub threshold: Option<f64>,
     pub no_threshold: bool,
     pub standby_threshold_mb: Option<u64>,
@@ -843,6 +844,11 @@ fn parse_daemon(args: &[String], globals: &mut GlobalOpts) -> Result<DaemonArgs>
         }
         let (flag, inline) = split_flag(&args[idx]);
         match flag {
+            "--stop" => {
+                ensure_no_inline_value(flag, inline)?;
+                out.stop = true;
+                idx += 1;
+            }
             "--threshold" => {
                 let v = take_value(flag, inline, args, &mut idx)?;
                 out.threshold = Some(parse_f64_arg(flag, v)?);
@@ -904,6 +910,11 @@ fn parse_daemon(args: &[String], globals: &mut GlobalOpts) -> Result<DaemonArgs>
         }
     }
 
+    if out.stop && out != (DaemonArgs { stop: true, ..DaemonArgs::default() }) {
+        return Err(MemError::InvalidInput(
+            "'--stop' cannot be used together with other daemon options".into(),
+        ));
+    }
     if out.no_threshold && out.threshold.is_some() {
         return Err(MemError::InvalidInput(
             "'--threshold' and '--no-threshold' cannot be used together".into(),
@@ -1298,6 +1309,7 @@ Run autonomous background memory watchdog with hysteresis, Standby & Modified bl
 auto-escalation, periodic scheduling, cooldown protection, and process-aware pausing.
 
 OPTIONS:
+      --stop                         Stop the running daemon, also a hidden or elevated one
       --threshold <PCT>              Trigger when Physical RAM % >= PCT (1-100)
       --no-threshold                 Disable Physical RAM % threshold trigger
       --standby-threshold-mb <MIB>   Purge Standby List when Standby >= MIB (needs admin)

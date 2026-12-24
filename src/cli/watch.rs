@@ -111,7 +111,8 @@ pub fn cmd_watch(args: &WatchArgs, cfg: &AppConfig, use_color: bool) -> Result<(
     // Ctrl+Break is delivered as a signal even in raw mode. Leave the loop normally so that
     // the guard restores the screen.
     let running = Arc::new(AtomicBool::new(true));
-    install_ctrl_c_handler(running.clone());
+    let stop = running.clone();
+    install_ctrl_c_handler(move || stop.store(false, Ordering::SeqCst));
     let _guard = RawConsoleGuard::enter()?;
 
     let stdout_handle = stdout();
