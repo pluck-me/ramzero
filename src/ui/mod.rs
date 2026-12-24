@@ -32,7 +32,7 @@ use crate::winapi::{self_trim_footprint, to_wide};
 use ffi::*;
 use idle::IdleTrim;
 use paint::{
-    paint_buffered, render, Canvas, Fonts, Group, Hit, Layout, Level, Row, View,
+    paint_buffered, render, Canvas, Fonts, Group, Hit, Layout, Level, Row, Theme, View,
     COLOR_DANGER, COLOR_OK, COLOR_WARNING,
 };
 use prefs::{build_request, AutoClean, CleanWhat, Prefs, PrefsFile};
@@ -243,6 +243,7 @@ struct App {
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// Whether Windows draws its parts of our windows dark.
     static DARK: Cell<bool> = const { Cell::new(true) };
 }
 
@@ -404,7 +405,7 @@ fn build_view(
     }
 
     View {
-        dark: prefs.dark,
+        theme: Theme::of(prefs.dark),
         groups,
         button: if cleaning {
             "Cleaning..."
@@ -1036,9 +1037,14 @@ fn resize_window() {
     }
 }
 
+/// A contrast theme has its own look for the title bars, menus and scroll bars.
+fn looks_dark(prefs: &Prefs) -> bool {
+    prefs.dark && contrast().is_none()
+}
+
 fn apply_theme() {
     let Some((owner, settings, apps, dark)) =
-        with(|app| (app.hwnd, app.settings, app.apps, app.prefs.dark))
+        with(|app| (app.hwnd, app.settings, app.apps, looks_dark(&app.prefs)))
     else {
         return;
     };
@@ -1167,13 +1173,11 @@ fn toggle_startup_task() {
 }
 
 fn open_settings() {
-    let Some((owner, existing, dark, on_top)) =
-        with(|app| (app.hwnd, app.settings, app.prefs.dark, app.prefs.on_top))
-    else {
+    let Some((owner, existing, on_top)) = with(|app| (app.hwnd, app.settings, app.prefs.on_top)) else {
         return;
     };
     if existing.is_null() {
-        let window = settings::open(owner, dark, on_top);
+        let window = settings::open(owner, DARK.get(), on_top);
         with(|app| app.settings = window);
     } else {
         unsafe {
@@ -1183,13 +1187,11 @@ fn open_settings() {
 }
 
 fn open_apps() {
-    let Some((owner, existing, dark, on_top)) =
-        with(|app| (app.hwnd, app.apps, app.prefs.dark, app.prefs.on_top))
-    else {
+    let Some((owner, existing, on_top)) = with(|app| (app.hwnd, app.apps, app.prefs.on_top)) else {
         return;
     };
     if existing.is_null() {
-        let window = apps::open(owner, dark, on_top);
+        let window = apps::open(owner, DARK.get(), on_top);
         with(|app| app.apps = window);
     } else {
         unsafe {
@@ -1675,6 +1677,11 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
             resize_window();
             0
         }
+        // The user turned a contrast theme on or off, or picked another one.
+        WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+            apply_theme();
+            0
+        }
         WM_UAHDRAWMENU | WM_UAHDRAWMENUITEM if DARK.get() => {
             draw_dark_menu_bar(owner, msg, l);
             0
@@ -1989,10 +1996,10 @@ pub fn run(options: GuiOptions) -> Result<()> {
     let (cfg, config_mistake, config_refused) = load_config(&options);
     let usable_config = (!config_refused).then_some(&cfg);
     let (prefs_file, prefs) = PrefsFile::open(Prefs::path(), usable_config);
-    DARK.set(prefs.dark);
+    DARK.set(looks_dark(&prefs));
 
     let module = unsafe { GetModuleHandleW(ptr::null()) };
-    let window = create_window(module, admin, prefs.dark)?;
+    let window = create_window(module, admin, DARK.get())?;
     let minimized = options.minimized || prefs.start_minimized;
     let status = match updated {
         None => first_status(config_mistake.as_deref(), config_refused, admin).to_string(),
@@ -2243,6 +2250,32 @@ mod tests {
         // Not announced again when a line is added above it.
         assert_eq!(without_line(list), without_line(&list.replace("Line 3", "Line 12")));
         assert_ne!(without_line(value), without_line(&value.replace("not 850", "not 950")));
+    }
+
+    #[test]
+    fn a_contrast_theme_colors_the_whole_window() {
+        let [window, text, selected, selected_text, button, button_text, link] = [1, 2, 3, 4, 5, 6, 7];
+        let user = Contrast { window, text, selected, selected_text, button, button_text, link };
+        let prefs = Prefs::defaults(&AppConfig::default());
+        for (hover, face) in [(Hit::None, button), (Hit::Button, selected)] {
+            let mut view = build_view(None, &prefs, true, false, "");
+            (view.theme, view.hover) = (Theme::choose(prefs.dark, Some(user)), hover);
+            let layout = Layout::for_view(&view, 96);
+            let mut canvas = Canvas::new(layout.width, layout.height).unwrap();
+            render(canvas.dc, &view, &layout, &Fonts::new(96));
+            let (title, area, width) = (layout.headers[0], layout.button, layout.width);
+            let pixels = canvas.pixels();
+            // The colors above only have red, which is the third byte here.
+            let at = |x: i32, y: i32| pixels[(y * width + x) as usize] >> 16 & 0xFF;
+            let seen = [
+                at(1, 1),
+                at(title.right - 30, title.top + 2),
+                at(width / 2, title.top + 2),
+                at(area.left + 3, area.top + 3),
+                at(area.left, area.top + 3),
+            ];
+            assert_eq!(seen, [window, window, text, face, button_text]);
+        }
     }
 
     #[test]

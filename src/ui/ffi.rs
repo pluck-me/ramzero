@@ -18,6 +18,7 @@ pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_QUERYENDSESSION: u32 = 0x0011;
 pub const WM_ENDSESSION: u32 = 0x0016;
 pub const WM_ERASEBKGND: u32 = 0x0014;
+pub const WM_SYSCOLORCHANGE: u32 = 0x0015;
 pub const WM_GETMINMAXINFO: u32 = 0x0024;
 pub const WM_DRAWITEM: u32 = 0x002B;
 pub const WM_MEASUREITEM: u32 = 0x002C;
@@ -43,6 +44,7 @@ pub const WM_CAPTURECHANGED: u32 = 0x0215;
 pub const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_DPICHANGED: u32 = 0x02E0;
 pub const WM_HOTKEY: u32 = 0x0312;
+pub const WM_THEMECHANGED: u32 = 0x031A;
 pub const WM_NULL: u32 = 0x0000;
 pub const WM_APP: u32 = 0x8000;
 pub const NIN_SELECT: u32 = 0x0400;
@@ -541,6 +543,7 @@ extern "system" {
         flags: u32,
     ) -> i32;
     pub fn GetSystemMetrics(index: i32) -> i32;
+    fn GetSysColor(index: i32) -> u32;
     pub fn SystemParametersInfoW(action: u32, param: u32, data: *mut c_void, ini: u32) -> i32;
     pub fn MonitorFromRect(rect: *const Rect, flags: u32) -> Handle;
 }
@@ -778,6 +781,45 @@ pub fn create_list_view(parent: Handle, name: *const u16, style: u32) -> Handle 
         }
         list
     }
+}
+
+/// The colors that the user picked for a contrast theme of Windows.
+#[derive(Clone, Copy)]
+pub struct Contrast {
+    pub window: u32,
+    pub text: u32,
+    pub selected: u32,
+    pub selected_text: u32,
+    pub button: u32,
+    pub button_text: u32,
+    pub link: u32,
+}
+
+/// `None` while no contrast theme is on.
+pub fn contrast() -> Option<Contrast> {
+    #[repr(C)]
+    struct HighContrast {
+        cb_size: u32,
+        flags: u32,
+        scheme: *const u16,
+    }
+    const SPI_GETHIGHCONTRAST: u32 = 0x0042;
+    const HCF_HIGHCONTRASTON: u32 = 1;
+    let size = std::mem::size_of::<HighContrast>() as u32;
+    let mut state = HighContrast { cb_size: size, flags: 0, scheme: ptr::null() };
+    let color = |index| unsafe { GetSysColor(index) };
+    unsafe {
+        SystemParametersInfoW(SPI_GETHIGHCONTRAST, size, ptr::addr_of_mut!(state).cast(), 0);
+    }
+    (state.flags & HCF_HIGHCONTRASTON != 0).then(|| Contrast {
+        window: color(5),
+        text: color(8),
+        selected: color(13),
+        selected_text: color(14),
+        button: color(15),
+        button_text: color(18),
+        link: color(26),
+    })
 }
 
 /// Give the scroll bars of `window` the dark or the light look.

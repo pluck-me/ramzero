@@ -383,7 +383,12 @@ impl State {
         let (hdc, row) = (item.hdc, item.rc_item);
         let s = |v| scale(v, fonts.dpi);
         let is_selected = item.item_state & ODS_SELECTED != 0;
-        fill(hdc, row, if is_selected { theme.button_hot } else { theme.bg });
+        let (back, color, dim) = if is_selected {
+            (theme.button_hot, theme.hot_text, theme.hot_dim)
+        } else {
+            (theme.bg, theme.text, theme.dim)
+        };
+        fill(hdc, row, back);
         if is_selected && item.item_state & ODS_FOCUS != 0 {
             frame(hdc, row, theme.button_border, s(1).max(1));
         }
@@ -395,15 +400,15 @@ impl State {
         unsafe {
             SetBkMode(hdc, TRANSPARENT);
             let old = SelectObject(hdc, fonts.text);
-            text(hdc, &app, rest, theme.text, DT_LEFT | DT_END_ELLIPSIS);
+            text(hdc, &app, rest, color, DT_LEFT | DT_END_ELLIPSIS);
             rest.left += text_width(hdc, &app) + s(8);
             for column in [PROCESSES, MEMORY] {
                 let value = self.cell(index, column).unwrap_or_default();
-                text(hdc, &value, area(column), theme.text, DT_RIGHT);
+                text(hdc, &value, area(column), color, DT_RIGHT);
             }
             SelectObject(hdc, fonts.small);
             if rest.left < rest.right {
-                text(hdc, note(&app), rest, theme.dim, DT_RIGHT | DT_END_ELLIPSIS);
+                text(hdc, note(&app), rest, dim, DT_RIGHT | DT_END_ELLIPSIS);
             }
             SelectObject(hdc, old);
         }
@@ -425,14 +430,14 @@ impl State {
         }
         let (theme, fonts) = (Theme::of(self.dark.get()), self.fonts.borrow());
         let (hdc, s) = (draw.hdc, |v| scale(v, fonts.dpi));
-        let color = if draw.state & CDIS_SELECTED != 0 {
-            theme.button_down
+        let (back, color) = if draw.state & CDIS_SELECTED != 0 {
+            (theme.button_down, theme.hot_text)
         } else if draw.state & CDIS_HOT != 0 {
-            theme.button_hot
+            (theme.button_hot, theme.hot_text)
         } else {
-            theme.strip
+            (theme.strip, theme.text)
         };
-        fill(hdc, draw.rc, color);
+        fill(hdc, draw.rc, back);
         let title = COLUMNS[draw.item].0;
         let mut area = draw.rc;
         area.left += s(PAD);
@@ -440,7 +445,7 @@ impl State {
         unsafe {
             SetBkMode(hdc, TRANSPARENT);
             let old = SelectObject(hdc, fonts.text);
-            text(hdc, title, area, theme.text, if draw.item == APP { DT_LEFT } else { DT_RIGHT });
+            text(hdc, title, area, color, if draw.item == APP { DT_LEFT } else { DT_RIGHT });
             let (sorted, reversed) = self.sort.get();
             if draw.item == sorted {
                 let beside = text_width(hdc, title) + s(9);
