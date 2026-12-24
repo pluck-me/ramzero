@@ -1,0 +1,30 @@
+[package]
+name = "ramzero"
+version = "3.0.0"
+edition = "2021"
+description = "Zero-footprint, zero-dependency Windows memory optimization, inspection, and deep reclamation CLI & engine in Rust"
+license = "MIT"
+readme = "README.md"
+
+[lib]
+name = "ramzero"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ramzero"
+path = "src/main.rs"
+
+[[bin]]
+name = "ramzero-gui"
+path = "src/bin/ramzero_gui.rs"
+
+# Zero external crates: pure Rust std + direct Win32/NT FFI for minimum binary size,
+# sub-millisecond startup, and sub-1 MiB resident working set.
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

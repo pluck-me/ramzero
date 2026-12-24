@@ -1,0 +1,1039 @@
+//! Zero-dependency TOML configuration for RamZero.
+//! Supports portable mode: if `ramzero.toml` exists next to the executable, it is used automatically.
+
+use crate::engine::CleanPreset;
+use crate::error::{MemError, Result};
+use std::borrow::Cow;
+use std::fmt::Write as FmtWrite;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+/// Persistent configuration for RamZero (TOML format).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AppConfig {
+    pub general: GeneralConfig,
+    pub clean: CleanConfig,
+    pub daemon: DaemonConfig,
+    pub display: DisplayConfig,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeneralConfig {
+    /// Save cleanup results to the JSONL history log.
+    pub log_history: bool,
+    /// Maximum history entries to keep on disk.
+    pub max_history_entries: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CleanConfig {
+    /// Default preset when running `ramzero clean` without explicit regions.
+    pub default_preset: CleanPreset,
+    /// Protect the foreground window's process when doing per-process trimming.
+    pub protect_foreground: bool,
+    /// Processes to never trim during per-process working set reduction (case-insensitive).
+    pub excluded_processes: Vec<String>,
+    /// Minimum working set (in MiB) for a process to be eligible during smart trim.
+    pub trim_min_mb: u64,
+    /// Use aggressive hard working-set trimming (`SetProcessWorkingSetSizeEx` / `EmptyWorkingSet`).
+    pub hard_trim: bool,
+    /// Default number of reclamation passes (e.g. 1 for standard, 2 for deep multi-stage drain).
+    pub passes: u32,
+    /// Maximum wait time (in ms) for adaptive Modified Page List drain before purging Standby.
+    pub adaptive_drain_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DaemonConfig {
+    /// Poll interval in seconds.
+    pub poll_interval_secs: u64,
+    /// Trigger cleanup when physical RAM usage % >= this value (None disables).
+    pub ram_threshold_percent: Option<f64>,
+    /// Trigger standby cleanup when Standby List >= this many MiB (fixes Windows standby gaming stutter).
+    pub standby_threshold_mb: Option<u64>,
+    /// Trigger targeted modified+standby drain when Modified Page List >= this many MiB (None disables).
+    pub modified_threshold_mb: Option<u64>,
+    /// Trigger periodic cleanup every N seconds (None disables).
+    pub interval_secs: Option<u64>,
+    /// Minimum cooldown in seconds between automatic cleanups (prevents thrashing loops).
+    pub cooldown_secs: u64,
+    /// Hysteresis drop (%): after threshold trigger, wait until RAM drops or cooldown expires.
+    pub hysteresis_percent: f64,
+    /// Preset to use for automatic daemon cleanups.
+    pub preset: CleanPreset,
+    /// Allow freeze-prone regions (full StandbyList / ModifiedList) during auto cleanups.
+    pub allow_freeze_regions: bool,
+    /// Automatically escalate cleanup preset to Max (or Ultra if freeze regions allowed) when physical RAM >= 92%.
+    pub auto_escalate: bool,
+    /// Maximum wait time (in ms) for adaptive Modified Page List drain during daemon cleanups.
+    pub adaptive_drain_ms: u64,
+    /// Pause automatic cleanups while any of these processes are running (e.g. games, DAWs, OBS).
+    pub pause_when_running: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DisplayConfig {
+    /// Warning threshold (%) for colorized output.
+    pub warning_percent: f64,
+    /// Danger threshold (%) for colorized output.
+    pub danger_percent: f64,
+    /// Enable ANSI colors in terminal output.
+    pub color: bool,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            log_history: true,
+            max_history_entries: 500,
+        }
+    }
+}
+
+impl Default for CleanConfig {
+    fn default() -> Self {
+        Self {
+            default_preset: CleanPreset::Default,
+            protect_foreground: true,
+            excluded_processes: vec![
+                "System".into(),
+                "Registry".into(),
+                "smss.exe".into(),
+                "csrss.exe".into(),
+                "wininit.exe".into(),
+                "services.exe".into(),
+                "lsass.exe".into(),
+                "dwm.exe".into(),
+                "audiodg.exe".into(),
+            ],
+            trim_min_mb: 32,
+            hard_trim: false,
+            passes: 1,
+            adaptive_drain_ms: 400,
+        }
+    }
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            poll_interval_secs: 2,
+            ram_threshold_percent: Some(85.0),
+            standby_threshold_mb: None,
+            modified_threshold_mb: None,
+            interval_secs: None,
+            cooldown_secs: 60,
+            hysteresis_percent: 5.0,
+            preset: CleanPreset::Default,
+            allow_freeze_regions: false,
+            auto_escalate: true,
+            adaptive_drain_ms: 400,
+            pause_when_running: Vec::new(),
+        }
+    }
+}
+
+impl Default for DisplayConfig {
+    fn default() -> Self {
+        Self {
+            warning_percent: 70.0,
+            danger_percent: 90.0,
+            color: true,
+        }
+    }
+}
+
+fn portable_exe_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    if dir.join("ramzero.toml").exists() {
+        Some(dir.to_path_buf())
+    } else {
+        None
+    }
+}
+
+fn env_data_dir() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        return PathBuf::from(appdata).join("ramzero");
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        return PathBuf::from(profile).join(".ramzero");
+    }
+    PathBuf::from(".")
+}
+
+impl AppConfig {
+    /// Resolve config file path.
+    /// Checks portable mode (`<exe_dir>/ramzero.toml`) first, then `%APPDATA%\ramzero\config.toml`.
+    pub fn resolve_path(override_path: Option<&Path>) -> PathBuf {
+        if let Some(p) = override_path {
+            return p.to_path_buf();
+        }
+        if let Some(dir) = portable_exe_dir() {
+            return dir.join("ramzero.toml");
+        }
+        env_data_dir().join("config.toml")
+    }
+
+    /// Resolve base data directory (`%APPDATA%\ramzero` or exe dir in portable mode).
+    pub fn default_data_dir() -> PathBuf {
+        portable_exe_dir().unwrap_or_else(env_data_dir)
+    }
+
+    pub fn load(override_path: Option<&Path>) -> Result<(Self, PathBuf)> {
+        let path = Self::resolve_path(override_path);
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Self::default(), path)),
+            Err(e) => return Err(e.into()),
+        };
+        let cfg = Self::from_toml(&raw)
+            .map_err(|e| MemError::Parse(format!("Failed to parse {}: {}", path.display(), e)))?;
+        Ok((cfg, path))
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        let content = self.to_toml();
+        fs::write(path, content)?;
+        Ok(())
+    }
+
+    pub fn is_portable(path: &Path) -> bool {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| path.parent() == Some(dir)))
+            .unwrap_or(false)
+    }
+
+    /// Alias for `to_toml()` returning clean, human-readable TOML text.
+    #[inline]
+    pub fn to_toml_string(&self) -> String {
+        self.to_toml()
+    }
+
+    /// Serialize configuration to clean, human-readable TOML.
+    pub fn to_toml(&self) -> String {
+        let array_est: usize = self
+            .clean
+            .excluded_processes
+            .iter()
+            .chain(self.daemon.pause_when_running.iter())
+            .map(|s| s.len() + 4)
+            .sum();
+        let mut out = String::with_capacity(768 + array_est);
+
+        out.push_str("[general]\n");
+        let _ = writeln!(out, "log_history = {}", self.general.log_history);
+        let _ = writeln!(
+            out,
+            "max_history_entries = {}",
+            self.general.max_history_entries
+        );
+        out.push('\n');
+
+        out.push_str("[clean]\n");
+        out.push_str("default_preset = ");
+        write_toml_quoted(&mut out, self.clean.default_preset.name());
+        out.push('\n');
+        let _ = writeln!(
+            out,
+            "protect_foreground = {}",
+            self.clean.protect_foreground
+        );
+        out.push_str("excluded_processes = ");
+        write_toml_str_array(&mut out, &self.clean.excluded_processes);
+        out.push('\n');
+        let _ = writeln!(out, "trim_min_mb = {}", self.clean.trim_min_mb);
+        let _ = writeln!(out, "hard_trim = {}", self.clean.hard_trim);
+        let _ = writeln!(out, "passes = {}", self.clean.passes);
+        let _ = writeln!(out, "adaptive_drain_ms = {}", self.clean.adaptive_drain_ms);
+        out.push('\n');
+
+        out.push_str("[daemon]\n");
+        let _ = writeln!(
+            out,
+            "poll_interval_secs = {}",
+            self.daemon.poll_interval_secs
+        );
+        match self.daemon.ram_threshold_percent {
+            Some(v) => {
+                out.push_str("ram_threshold_percent = ");
+                write_f64(&mut out, v);
+                out.push('\n');
+            }
+            None => {
+                out.push_str("ram_threshold_percent = \"none\"\n");
+            }
+        }
+        match self.daemon.standby_threshold_mb {
+            Some(v) => {
+                let _ = writeln!(out, "standby_threshold_mb = {}", v);
+            }
+            None => {
+                out.push_str("# standby_threshold_mb = 4096\n");
+            }
+        }
+        match self.daemon.modified_threshold_mb {
+            Some(v) => {
+                let _ = writeln!(out, "modified_threshold_mb = {}", v);
+            }
+            None => {
+                out.push_str("# modified_threshold_mb = 1024\n");
+            }
+        }
+        match self.daemon.interval_secs {
+            Some(v) => {
+                let _ = writeln!(out, "interval_secs = {}", v);
+            }
+            None => {
+                out.push_str("# interval_secs = 1800\n");
+            }
+        }
+        let _ = writeln!(out, "cooldown_secs = {}", self.daemon.cooldown_secs);
+        out.push_str("hysteresis_percent = ");
+        write_f64(&mut out, self.daemon.hysteresis_percent);
+        out.push('\n');
+        out.push_str("preset = ");
+        write_toml_quoted(&mut out, self.daemon.preset.name());
+        out.push('\n');
+        let _ = writeln!(
+            out,
+            "allow_freeze_regions = {}",
+            self.daemon.allow_freeze_regions
+        );
+        let _ = writeln!(out, "auto_escalate = {}", self.daemon.auto_escalate);
+        let _ = writeln!(
+            out,
+            "adaptive_drain_ms = {}",
+            self.daemon.adaptive_drain_ms
+        );
+        out.push_str("pause_when_running = ");
+        write_toml_str_array(&mut out, &self.daemon.pause_when_running);
+        out.push_str("\n\n");
+
+        out.push_str("[display]\n");
+        out.push_str("warning_percent = ");
+        write_f64(&mut out, self.display.warning_percent);
+        out.push('\n');
+        out.push_str("danger_percent = ");
+        write_f64(&mut out, self.display.danger_percent);
+        out.push('\n');
+        let _ = writeln!(out, "color = {}", self.display.color);
+
+        out
+    }
+
+    /// Parse configuration from TOML text with zero external dependencies.
+    /// Missing keys inherit defaults; unknown keys are ignored for forward compatibility.
+    pub fn from_toml(raw: &str) -> Result<Self> {
+        let mut cfg = Self::default();
+        let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        let mut lines = text.lines().enumerate();
+        let mut section = Section::None;
+        let mut multi_buf = String::new();
+
+        while let Some((idx, raw_line)) = lines.next() {
+            let line_no = idx + 1;
+            let stripped = strip_comment(raw_line).trim();
+            if stripped.is_empty() {
+                continue;
+            }
+
+            if stripped.starts_with('[') {
+                if !stripped.ends_with(']') {
+                    return Err(MemError::Parse(format!(
+                        "Line {}: unclosed section header '{}'",
+                        line_no, stripped
+                    )));
+                }
+                section = Section::parse(stripped[1..stripped.len() - 1].trim());
+                continue;
+            }
+
+            let Some((raw_key, raw_val_first)) = stripped.split_once('=') else {
+                return Err(MemError::Parse(format!(
+                    "Line {}: expected 'key = value', got '{}'",
+                    line_no, stripped
+                )));
+            };
+
+            let key = raw_key.trim();
+            let first_val = raw_val_first.trim();
+
+            // Support multi-line arrays like:
+            // excluded_processes = [
+            //   "System",
+            //   "dwm.exe",
+            // ]
+            let val: &str = if first_val.starts_with('[') && !array_is_closed(first_val) {
+                multi_buf.clear();
+                multi_buf.push_str(first_val);
+                for (_, cont_raw) in lines.by_ref() {
+                    let cont = strip_comment(cont_raw).trim();
+                    if !cont.is_empty() {
+                        multi_buf.push(' ');
+                        multi_buf.push_str(cont);
+                    }
+                    if array_is_closed(&multi_buf) {
+                        break;
+                    }
+                }
+                if !array_is_closed(&multi_buf) {
+                    return Err(MemError::Parse(format!(
+                        "Line {}: unclosed array for key '{}'",
+                        line_no, key
+                    )));
+                }
+                &multi_buf
+            } else {
+                first_val
+            };
+
+            apply_kv(&mut cfg, section, key, val, line_no)?;
+        }
+
+        Ok(cfg)
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum Section {
+    None,
+    General,
+    Clean,
+    Daemon,
+    Display,
+    Unknown,
+}
+
+impl Section {
+    #[inline]
+    fn parse(name: &str) -> Self {
+        if name.eq_ignore_ascii_case("general") {
+            Self::General
+        } else if name.eq_ignore_ascii_case("clean") {
+            Self::Clean
+        } else if name.eq_ignore_ascii_case("daemon") {
+            Self::Daemon
+        } else if name.eq_ignore_ascii_case("display") {
+            Self::Display
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+#[inline]
+fn lower_ascii_stack<'a>(s: &str, buf: &'a mut [u8; 32]) -> Option<&'a str> {
+    if s.len() > buf.len() || !s.is_ascii() {
+        return None;
+    }
+    for (dst, &src) in buf.iter_mut().zip(s.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..s.len()]).ok()
+}
+
+fn apply_kv(
+    cfg: &mut AppConfig,
+    section: Section,
+    raw_key: &str,
+    val: &str,
+    line_no: usize,
+) -> Result<()> {
+    let mut key_buf = [0u8; 32];
+    let Some(key) = lower_ascii_stack(raw_key, &mut key_buf) else {
+        return Ok(());
+    };
+
+    match (section, key) {
+        (Section::General, "log_history") => {
+            cfg.general.log_history = parse_bool(val, key, line_no)?;
+        }
+        (Section::General, "max_history_entries") => {
+            cfg.general.max_history_entries = parse_usize(val, key, line_no)?;
+        }
+
+        (Section::Clean, "default_preset") => {
+            cfg.clean.default_preset = parse_preset(val, key, line_no)?;
+        }
+        (Section::Clean, "protect_foreground") => {
+            cfg.clean.protect_foreground = parse_bool(val, key, line_no)?;
+        }
+        (Section::Clean, "excluded_processes") => {
+            cfg.clean.excluded_processes = parse_str_array(val, key, line_no)?;
+        }
+        (Section::Clean, "trim_min_mb") => {
+            cfg.clean.trim_min_mb = parse_u64(val, key, line_no)?;
+        }
+        (Section::Clean, "hard_trim") => {
+            cfg.clean.hard_trim = parse_bool(val, key, line_no)?;
+        }
+        (Section::Clean, "passes") => {
+            cfg.clean.passes = parse_u32(val, key, line_no)?.max(1);
+        }
+        (Section::Clean, "adaptive_drain_ms") => {
+            cfg.clean.adaptive_drain_ms = parse_u64(val, key, line_no)?;
+        }
+
+        (Section::Daemon, "poll_interval_secs") => {
+            cfg.daemon.poll_interval_secs = parse_u64(val, key, line_no)?;
+        }
+        (Section::Daemon, "ram_threshold_percent") => {
+            cfg.daemon.ram_threshold_percent = parse_opt_f64(val, key, line_no)?;
+        }
+        (Section::Daemon, "standby_threshold_mb") => {
+            cfg.daemon.standby_threshold_mb = parse_opt_u64(val, key, line_no)?;
+        }
+        (Section::Daemon, "modified_threshold_mb") => {
+            cfg.daemon.modified_threshold_mb = parse_opt_u64(val, key, line_no)?;
+        }
+        (Section::Daemon, "interval_secs") => {
+            cfg.daemon.interval_secs = parse_opt_u64(val, key, line_no)?;
+        }
+        (Section::Daemon, "cooldown_secs") => {
+            cfg.daemon.cooldown_secs = parse_u64(val, key, line_no)?;
+        }
+        (Section::Daemon, "hysteresis_percent") => {
+            cfg.daemon.hysteresis_percent = parse_f64(val, key, line_no)?;
+        }
+        (Section::Daemon, "preset") => {
+            cfg.daemon.preset = parse_preset(val, key, line_no)?;
+        }
+        (Section::Daemon, "allow_freeze_regions") => {
+            cfg.daemon.allow_freeze_regions = parse_bool(val, key, line_no)?;
+        }
+        (Section::Daemon, "auto_escalate") => {
+            cfg.daemon.auto_escalate = parse_bool(val, key, line_no)?;
+        }
+        (Section::Daemon, "adaptive_drain_ms") => {
+            cfg.daemon.adaptive_drain_ms = parse_u64(val, key, line_no)?;
+        }
+        (Section::Daemon, "pause_when_running") => {
+            cfg.daemon.pause_when_running = parse_str_array(val, key, line_no)?;
+        }
+
+        (Section::Display, "warning_percent") => {
+            cfg.display.warning_percent = parse_f64(val, key, line_no)?;
+        }
+        (Section::Display, "danger_percent") => {
+            cfg.display.danger_percent = parse_f64(val, key, line_no)?;
+        }
+        (Section::Display, "color") => {
+            cfg.display.color = parse_bool(val, key, line_no)?;
+        }
+
+        // Unknown keys / sections are ignored for forward/backward compatibility.
+        _ => {}
+    }
+    Ok(())
+}
+
+fn strip_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    if !bytes.contains(&b'#') {
+        return line;
+    }
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'#' => return &line[..i],
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    line
+}
+
+fn array_is_closed(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut depth: i32 = 0;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn strip_underscores(s: &str) -> Cow<'_, str> {
+    if s.as_bytes().contains(&b'_') {
+        Cow::Owned(s.replace('_', ""))
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+fn parse_bool(val: &str, key: &str, line_no: usize) -> Result<bool> {
+    match val.trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(MemError::Parse(format!(
+            "Line {}: invalid boolean '{}' for '{}'",
+            line_no, other, key
+        ))),
+    }
+}
+
+fn parse_u64(val: &str, key: &str, line_no: usize) -> Result<u64> {
+    let clean = strip_underscores(val.trim());
+    clean.parse::<u64>().map_err(|_| {
+        MemError::Parse(format!(
+            "Line {}: invalid integer '{}' for '{}'",
+            line_no, val, key
+        ))
+    })
+}
+
+fn parse_u32(val: &str, key: &str, line_no: usize) -> Result<u32> {
+    let clean = strip_underscores(val.trim());
+    clean.parse::<u32>().map_err(|_| {
+        MemError::Parse(format!(
+            "Line {}: invalid integer '{}' for '{}'",
+            line_no, val, key
+        ))
+    })
+}
+
+fn parse_usize(val: &str, key: &str, line_no: usize) -> Result<usize> {
+    let clean = strip_underscores(val.trim());
+    clean.parse::<usize>().map_err(|_| {
+        MemError::Parse(format!(
+            "Line {}: invalid integer '{}' for '{}'",
+            line_no, val, key
+        ))
+    })
+}
+
+fn parse_f64(val: &str, key: &str, line_no: usize) -> Result<f64> {
+    let clean = strip_underscores(val.trim());
+    let parsed = clean.parse::<f64>().map_err(|_| {
+        MemError::Parse(format!(
+            "Line {}: invalid float '{}' for '{}'",
+            line_no, val, key
+        ))
+    })?;
+    if !parsed.is_finite() {
+        return Err(MemError::Parse(format!(
+            "Line {}: non-finite float '{}' for '{}'",
+            line_no, val, key
+        )));
+    }
+    Ok(parsed)
+}
+
+fn is_none_sentinel(val: &str) -> bool {
+    let trimmed = val.trim();
+    let unquoted = if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    let u = unquoted.trim();
+    u.is_empty()
+        || u.eq_ignore_ascii_case("none")
+        || u.eq_ignore_ascii_case("off")
+        || u.eq_ignore_ascii_case("null")
+        || u.eq_ignore_ascii_case("disabled")
+}
+
+fn parse_opt_f64(val: &str, key: &str, line_no: usize) -> Result<Option<f64>> {
+    if is_none_sentinel(val) {
+        Ok(None)
+    } else {
+        parse_f64(val, key, line_no).map(Some)
+    }
+}
+
+fn parse_opt_u64(val: &str, key: &str, line_no: usize) -> Result<Option<u64>> {
+    if is_none_sentinel(val) {
+        Ok(None)
+    } else {
+        parse_u64(val, key, line_no).map(Some)
+    }
+}
+
+fn parse_preset(val: &str, key: &str, line_no: usize) -> Result<CleanPreset> {
+    let s = parse_string_cow(val, key, line_no)?;
+    CleanPreset::from_name(&s).ok_or_else(|| {
+        MemError::Parse(format!(
+            "Line {}: unknown preset '{}' for '{}' (expected safe, default, gaming, full, max, or ultra)",
+            line_no, s, key
+        ))
+    })
+}
+
+fn parse_string_cow<'a>(val: &'a str, key: &str, line_no: usize) -> Result<Cow<'a, str>> {
+    let t = val.trim();
+    if t.starts_with('"') {
+        if t.len() < 2 || !t.ends_with('"') {
+            return Err(MemError::Parse(format!(
+                "Line {}: unclosed string '{}' for '{}'",
+                line_no, t, key
+            )));
+        }
+        let inner = &t[1..t.len() - 1];
+        if !inner.as_bytes().contains(&b'\\') {
+            return Ok(Cow::Borrowed(inner));
+        }
+        return unescape_toml_string(inner, key, line_no).map(Cow::Owned);
+    }
+    if t.starts_with('\'') {
+        if t.len() < 2 || !t.ends_with('\'') {
+            return Err(MemError::Parse(format!(
+                "Line {}: unclosed literal string '{}' for '{}'",
+                line_no, t, key
+            )));
+        }
+        return Ok(Cow::Borrowed(&t[1..t.len() - 1]));
+    }
+    Ok(Cow::Borrowed(t))
+}
+
+#[inline]
+fn parse_string(val: &str, key: &str, line_no: usize) -> Result<String> {
+    parse_string_cow(val, key, line_no).map(Cow::into_owned)
+}
+
+fn unescape_toml_string(inner: &str, key: &str, line_no: usize) -> Result<String> {
+    let bytes = inner.as_bytes();
+    let Some(first) = bytes.iter().position(|&b| b == b'\\') else {
+        return Ok(inner.to_owned());
+    };
+    let mut out = String::with_capacity(inner.len());
+    out.push_str(&inner[..first]);
+    let mut last = first;
+    let mut i = first;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if i > last {
+                out.push_str(&inner[last..i]);
+            }
+            if i + 1 >= bytes.len() {
+                return Err(MemError::Parse(format!(
+                    "Line {}: trailing backslash in '{}'",
+                    line_no, key
+                )));
+            }
+            match bytes[i + 1] {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                _ => {
+                    let other = inner[i + 1..].chars().next().unwrap_or('?');
+                    return Err(MemError::Parse(format!(
+                        "Line {}: unsupported escape '\\{}' in '{}'",
+                        line_no, other, key
+                    )));
+                }
+            }
+            i += 2;
+            last = i;
+        } else {
+            i += 1;
+        }
+    }
+    if last < bytes.len() {
+        out.push_str(&inner[last..]);
+    }
+    Ok(out)
+}
+
+fn parse_str_array(val: &str, key: &str, line_no: usize) -> Result<Vec<String>> {
+    let t = val.trim();
+    if !t.starts_with('[') || !t.ends_with(']') {
+        return Err(MemError::Parse(format!(
+            "Line {}: expected array [...] for '{}'",
+            line_no, key
+        )));
+    }
+    let inner = t[1..t.len() - 1].trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let bytes = inner.as_bytes();
+    let est_items = bytes.iter().filter(|&&b| b == b',').count() + 1;
+    let mut items = Vec::with_capacity(est_items);
+    let mut start = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b',' => {
+                    let elem = inner[start..i].trim();
+                    if !elem.is_empty() {
+                        items.push(parse_string(elem, key, line_no)?);
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        items.push(parse_string(tail, key, line_no)?);
+    }
+
+    Ok(items)
+}
+
+#[inline]
+const fn is_toml_special(b: u8) -> bool {
+    matches!(b, b'"' | b'\\' | b'\n' | b'\r' | b'\t')
+}
+
+fn write_toml_quoted(out: &mut String, s: &str) {
+    out.push('"');
+    let bytes = s.as_bytes();
+    match bytes.iter().position(|&b| is_toml_special(b)) {
+        None => out.push_str(s),
+        Some(first) => {
+            out.push_str(&s[..first]);
+            let mut last = first;
+            let mut i = first;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if is_toml_special(b) {
+                    if i > last {
+                        out.push_str(&s[last..i]);
+                    }
+                    match b {
+                        b'"' => out.push_str("\\\""),
+                        b'\\' => out.push_str("\\\\"),
+                        b'\n' => out.push_str("\\n"),
+                        b'\r' => out.push_str("\\r"),
+                        b'\t' => out.push_str("\\t"),
+                        _ => {}
+                    }
+                    last = i + 1;
+                }
+                i += 1;
+            }
+            if last < bytes.len() {
+                out.push_str(&s[last..]);
+            }
+        }
+    }
+    out.push('"');
+}
+
+fn write_toml_str_array(out: &mut String, items: &[String]) {
+    if items.is_empty() {
+        out.push_str("[]");
+        return;
+    }
+    out.push('[');
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        write_toml_quoted(out, item);
+    }
+    out.push(']');
+}
+
+#[inline]
+fn write_f64(out: &mut String, v: f64) {
+    if v.fract() == 0.0 {
+        let _ = write!(out, "{:.1}", v);
+    } else {
+        let _ = write!(out, "{}", v);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_config_toml_roundtrip_default() {
+        let original = AppConfig::default();
+        let serialized = original.to_toml();
+        let parsed = AppConfig::from_toml(&serialized).expect("default config should parse");
+        assert_eq!(parsed, original);
+    }
+
+    #[test]
+    fn test_config_toml_roundtrip_custom() {
+        let original = AppConfig {
+            general: GeneralConfig {
+                log_history: false,
+                max_history_entries: 1234,
+            },
+            clean: CleanConfig {
+                default_preset: CleanPreset::Max,
+                protect_foreground: false,
+                excluded_processes: vec![
+                    "System".into(),
+                    "obs64.exe".into(),
+                    "path\\with \"quotes\".exe".into(),
+                ],
+                trim_min_mb: 64,
+                hard_trim: true,
+                passes: 2,
+                adaptive_drain_ms: 850,
+            },
+            daemon: DaemonConfig {
+                poll_interval_secs: 5,
+                ram_threshold_percent: None,
+                standby_threshold_mb: Some(4096),
+                modified_threshold_mb: Some(1536),
+                interval_secs: Some(900),
+                cooldown_secs: 120,
+                hysteresis_percent: 7.5,
+                preset: CleanPreset::Ultra,
+                allow_freeze_regions: true,
+                auto_escalate: false,
+                adaptive_drain_ms: 1200,
+                pause_when_running: vec!["valorant.exe".into(), "cs2.exe".into()],
+            },
+            display: DisplayConfig {
+                warning_percent: 65.5,
+                danger_percent: 92.0,
+                color: false,
+            },
+        };
+
+        let serialized = original.to_toml_string();
+        assert_eq!(serialized, original.to_toml());
+        let parsed = AppConfig::from_toml(&serialized).expect("custom config should parse");
+        assert_eq!(parsed, original);
+    }
+
+    #[test]
+    fn test_config_toml_multiline_array_and_comments() {
+        let sample = r#"
+# RamZero config test
+[clean]
+default_preset = "ultra" # inline comment
+excluded_processes = [
+    "System", # keep kernel
+    "dwm.exe",
+    'audiodg.exe',
+]
+passes = 3
+hard_trim = true
+adaptive_drain_ms = 1200
+
+[daemon]
+ram_threshold_percent = 80.5
+standby_threshold_mb = 2048
+modified_threshold_mb = 1024
+preset = "ultra"
+auto_escalate = false
+adaptive_drain_ms = 900
+"#;
+        let parsed = AppConfig::from_toml(sample).expect("multiline array config should parse");
+        assert_eq!(parsed.clean.default_preset, CleanPreset::Ultra);
+        assert_eq!(
+            parsed.clean.excluded_processes,
+            vec!["System", "dwm.exe", "audiodg.exe"]
+        );
+        assert_eq!(parsed.clean.passes, 3);
+        assert!(parsed.clean.hard_trim);
+        assert_eq!(parsed.clean.adaptive_drain_ms, 1200);
+        assert_eq!(parsed.daemon.ram_threshold_percent, Some(80.5));
+        assert_eq!(parsed.daemon.standby_threshold_mb, Some(2048));
+        assert_eq!(parsed.daemon.modified_threshold_mb, Some(1024));
+        assert_eq!(parsed.daemon.preset, CleanPreset::Ultra);
+        assert!(!parsed.daemon.auto_escalate);
+        assert_eq!(parsed.daemon.adaptive_drain_ms, 900);
+        assert_eq!(parsed.daemon.interval_secs, None);
+    }
+
+    #[test]
+    fn test_config_defaults_and_modified_none_sentinel() {
+        let def = AppConfig::default();
+        assert_eq!(def.clean.adaptive_drain_ms, 400);
+        assert_eq!(def.daemon.modified_threshold_mb, None);
+        assert!(def.daemon.auto_escalate);
+        assert_eq!(def.daemon.adaptive_drain_ms, 400);
+
+        let sample = r#"
+[daemon]
+modified_threshold_mb = "none"
+"#;
+        let parsed = AppConfig::from_toml(sample).expect("none sentinel should parse");
+        assert_eq!(parsed.daemon.modified_threshold_mb, None);
+    }
+}

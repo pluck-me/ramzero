@@ -1,0 +1,946 @@
+use crate::error::{MemError, Result};
+use crate::winapi::nt::{
+    nt_query_system_information, nt_success, UnicodeString, STATUS_INFO_LENGTH_MISMATCH,
+    SYSTEM_PROCESS_INFORMATION,
+};
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::time::Duration;
+
+const PROCESS_SET_QUOTA: u32 = 0x0100;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+const KTHREAD_STATE_WAITING: u32 = 5;
+const KWAIT_REASON_SUSPENDED: u32 = 5;
+
+const INITIAL_SCAN_BUFFER: usize = 256 * 1024;
+const SCAN_BUFFER_PADDING: usize = 16 * 1024;
+const MAX_SCAN_BUFFER: usize = 64 * 1024 * 1024;
+const INITIAL_PROCESS_CAPACITY: usize = 256;
+const MIN_RECLAIM_POTENTIAL_BYTES: u64 = 64 * 1024;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32)
+        -> *mut c_void;
+    fn CloseHandle(h_object: *mut c_void) -> i32;
+    fn GetLastError() -> u32;
+    fn K32EmptyWorkingSet(h_process: *mut c_void) -> i32;
+    fn SetProcessWorkingSetSizeEx(
+        h_process: *mut c_void,
+        dw_minimum_working_set_size: usize,
+        dw_maximum_working_set_size: usize,
+        flags: u32,
+    ) -> i32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetForegroundWindow() -> *mut c_void;
+    fn GetWindowThreadProcessId(h_wnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+}
+
+/// Exact Windows x64 `SYSTEM_PROCESS_INFORMATION` layout (256 bytes).
+#[repr(C)]
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+struct SystemProcessInformation {
+    next_entry_offset: u32,
+    number_of_threads: u32,
+    working_set_private_size: i64,
+    hard_fault_count: u32,
+    number_of_threads_high_watermark: u32,
+    cycle_time: u64,
+    create_time: i64,
+    user_time: i64,
+    kernel_time: i64,
+    image_name: UnicodeString,
+    base_priority: i32,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+    handle_count: u32,
+    session_id: u32,
+    unique_process_key: usize,
+    peak_virtual_size: usize,
+    virtual_size: usize,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+    private_page_count: usize,
+    read_operation_count: i64,
+    write_operation_count: i64,
+    other_operation_count: i64,
+    read_transfer_count: i64,
+    write_transfer_count: i64,
+    other_transfer_count: i64,
+}
+
+/// Exact Windows x64 `SYSTEM_THREAD_INFORMATION` layout (80 bytes).
+#[repr(C)]
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+struct SystemThreadInformation {
+    kernel_time: i64,
+    user_time: i64,
+    create_time: i64,
+    wait_time: u32,
+    start_address: usize,
+    client_id_unique_process: usize,
+    client_id_unique_thread: usize,
+    priority: i32,
+    base_priority: i32,
+    context_switches: u32,
+    thread_state: u32,
+    wait_reason: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessMemoryInfo {
+    pub pid: u32,
+    pub name: String,
+    pub working_set_bytes: u64,
+    pub private_bytes: u64,
+    pub peak_working_set_bytes: u64,
+    pub page_fault_count: u32,
+    pub thread_count: u32,
+    pub handle_count: u32,
+    pub is_foreground: bool,
+    pub is_suspended: bool,
+}
+
+#[inline]
+fn grow_buf_exact(buf: &mut Vec<u8>, target: usize) {
+    if target > buf.len() {
+        buf.reserve_exact(target - buf.len());
+        buf.resize(target, 0);
+    }
+}
+
+/// Reusable single-syscall process scanner backed by `NtQuerySystemInformation(SystemProcessInformation)`.
+pub struct ProcessScanner {
+    buf: Vec<u8>,
+    desired_buf_len: usize,
+    last_count: usize,
+}
+
+impl Default for ProcessScanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProcessScanner {
+    pub fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            desired_buf_len: INITIAL_SCAN_BUFFER,
+            last_count: 0,
+        }
+    }
+
+    /// Release the internal scratch buffer back to the allocator.
+    pub fn shrink(&mut self) {
+        self.buf.clear();
+        self.buf.shrink_to_fit();
+    }
+
+    /// Populate `self.buf` via `NtQuerySystemInformation(SystemProcessInformation)` and return the valid byte length.
+    /// Grows cleanly to exact `return_length + 16384` so subsequent scans avoid `STATUS_INFO_LENGTH_MISMATCH`.
+    fn query_raw(&mut self) -> Result<usize> {
+        let min_len = self.desired_buf_len.max(INITIAL_SCAN_BUFFER);
+        if self.buf.len() < min_len {
+            grow_buf_exact(&mut self.buf, min_len);
+        }
+
+        let mut ret_len: u32 = 0;
+        loop {
+            let status = unsafe {
+                nt_query_system_information(
+                    SYSTEM_PROCESS_INFORMATION,
+                    self.buf.as_mut_ptr() as *mut c_void,
+                    self.buf.len() as u32,
+                    &mut ret_len,
+                )?
+            };
+
+            if status == STATUS_INFO_LENGTH_MISMATCH {
+                let req = ret_len as usize;
+                if req > MAX_SCAN_BUFFER || self.buf.len() >= MAX_SCAN_BUFFER {
+                    return Err(MemError::nt(
+                        "NtQuerySystemInformation(SystemProcessInformation)",
+                        status,
+                    ));
+                }
+                let padded = req.saturating_add(SCAN_BUFFER_PADDING);
+                let target = if padded > self.buf.len() {
+                    padded.min(MAX_SCAN_BUFFER)
+                } else {
+                    self.buf.len().saturating_mul(2).min(MAX_SCAN_BUFFER)
+                };
+                grow_buf_exact(&mut self.buf, target);
+                self.desired_buf_len = target;
+                continue;
+            }
+
+            if !nt_success(status) {
+                return Err(MemError::nt(
+                    "NtQuerySystemInformation(SystemProcessInformation)",
+                    status,
+                ));
+            }
+            break;
+        }
+
+        if ret_len > 0 {
+            let padded = (ret_len as usize)
+                .saturating_add(SCAN_BUFFER_PADDING)
+                .min(MAX_SCAN_BUFFER);
+            if padded > self.desired_buf_len {
+                self.desired_buf_len = padded;
+            }
+            Ok((ret_len as usize).min(self.buf.len()))
+        } else {
+            Ok(self.buf.len())
+        }
+    }
+
+    /// Enumerate all processes, their memory counters, and suspended state in a single NT syscall.
+    pub fn scan(&mut self) -> Result<Vec<ProcessMemoryInfo>> {
+        let valid_len = self.query_raw()?;
+        let buf = &self.buf[..valid_len];
+        let fg_pid = get_foreground_pid().unwrap_or(0);
+
+        let mut result = Vec::with_capacity(self.last_count.max(INITIAL_PROCESS_CAPACITY));
+        let mut offset: usize = 0;
+
+        while offset.saturating_add(size_of::<SystemProcessInformation>()) <= valid_len {
+            let spi = unsafe {
+                std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const SystemProcessInformation)
+            };
+
+            let entry_end = if spi.next_entry_offset != 0 {
+                offset
+                    .saturating_add(spi.next_entry_offset as usize)
+                    .min(valid_len)
+            } else {
+                valid_len
+            };
+
+            let pid = spi.unique_process_id as u32;
+            if pid > 0 {
+                let name = extract_image_name(&spi.image_name, pid, buf);
+
+                let is_suspended = detect_suspended(
+                    buf,
+                    offset + size_of::<SystemProcessInformation>(),
+                    entry_end,
+                    spi.number_of_threads,
+                );
+
+                let private_bytes = if spi.private_page_count > 0 {
+                    spi.private_page_count as u64
+                } else {
+                    spi.pagefile_usage as u64
+                };
+
+                result.push(ProcessMemoryInfo {
+                    pid,
+                    name,
+                    working_set_bytes: spi.working_set_size as u64,
+                    private_bytes,
+                    peak_working_set_bytes: spi.peak_working_set_size as u64,
+                    page_fault_count: spi.page_fault_count,
+                    thread_count: spi.number_of_threads,
+                    handle_count: spi.handle_count,
+                    is_foreground: pid == fg_pid,
+                    is_suspended,
+                });
+            }
+
+            if spi.next_entry_offset == 0 {
+                break;
+            }
+            let next = offset.saturating_add(spi.next_entry_offset as usize);
+            if next <= offset {
+                break;
+            }
+            offset = next;
+        }
+
+        self.last_count = result.len();
+        Ok(result)
+    }
+
+    /// Lightweight single-syscall scan collecting only `(pid, working_set_bytes)` sorted by PID
+    /// for `O(log N)` binary-search lookups with zero `String` or `HashMap` allocations.
+    fn scan_working_sets_into(&mut self, out: &mut Vec<(u32, u64)>) -> Result<()> {
+        out.clear();
+        let min_cap = self.last_count.max(INITIAL_PROCESS_CAPACITY);
+        if out.capacity() < min_cap {
+            out.reserve(min_cap);
+        }
+        let valid_len = self.query_raw()?;
+        let buf = &self.buf[..valid_len];
+        let mut offset: usize = 0;
+
+        while offset.saturating_add(size_of::<SystemProcessInformation>()) <= valid_len {
+            let entry_ptr = unsafe { buf.as_ptr().add(offset) as *const SystemProcessInformation };
+            let next_entry_offset =
+                unsafe { std::ptr::addr_of!((*entry_ptr).next_entry_offset).read_unaligned() };
+            let pid =
+                unsafe { std::ptr::addr_of!((*entry_ptr).unique_process_id).read_unaligned() }
+                    as u32;
+
+            if pid > 0 {
+                let ws =
+                    unsafe { std::ptr::addr_of!((*entry_ptr).working_set_size).read_unaligned() }
+                        as u64;
+                out.push((pid, ws));
+            }
+
+            if next_entry_offset == 0 {
+                break;
+            }
+            let next = offset.saturating_add(next_entry_offset as usize);
+            if next <= offset {
+                break;
+            }
+            offset = next;
+        }
+
+        self.last_count = out.len();
+        out.sort_unstable_by_key(|&(pid, _)| pid);
+        Ok(())
+    }
+}
+
+#[inline]
+fn image_name_utf16_slice<'a>(us: &UnicodeString, buf: &'a [u8]) -> Option<&'a [u16]> {
+    if us.buffer.is_null() || us.length < 2 {
+        return None;
+    }
+    let byte_len = (us.length as usize) & !1;
+    let buf_start = buf.as_ptr() as usize;
+    let buf_end = buf_start.saturating_add(buf.len());
+    let ptr_addr = us.buffer as usize;
+    if ptr_addr >= buf_start
+        && ptr_addr.saturating_add(byte_len) <= buf_end
+        && (ptr_addr & 1) == 0
+    {
+        // SAFETY: `us.buffer` points within `buf`, is 2-byte aligned, and `byte_len` is even.
+        Some(unsafe { std::slice::from_raw_parts(us.buffer, byte_len / 2) })
+    } else {
+        None
+    }
+}
+
+/// Fast-path UTF-16 -> `String` decoding: uses a branchless ASCII check and single-allocation
+/// narrowing copy when all code units are `< 128`, falling back to `String::from_utf16_lossy`.
+#[inline]
+fn decode_utf16_fast(slice: &[u16]) -> String {
+    let mut or_all: u16 = 0;
+    for &unit in slice {
+        or_all |= unit;
+    }
+    if or_all < 0x80 {
+        let bytes: Vec<u8> = slice.iter().map(|&u| u as u8).collect();
+        // SAFETY: `or_all < 0x80` guarantees every narrowed byte is valid 7-bit ASCII (valid UTF-8).
+        return unsafe { String::from_utf8_unchecked(bytes) };
+    }
+    String::from_utf16_lossy(slice)
+}
+
+/// Decode UTF-16 `slice` into a reusable `String` scratch buffer using the ASCII fast path.
+#[inline]
+fn decode_utf16_into(slice: &[u16], out: &mut String) {
+    out.clear();
+    let mut or_all: u16 = 0;
+    for &unit in slice {
+        or_all |= unit;
+    }
+    out.reserve(slice.len());
+    if or_all < 0x80 {
+        // SAFETY: `or_all < 0x80` guarantees every narrowed byte is valid 7-bit ASCII (valid UTF-8).
+        let bytes = unsafe { out.as_mut_vec() };
+        bytes.extend(slice.iter().map(|&u| u as u8));
+    } else {
+        for ch in char::decode_utf16(slice.iter().copied()) {
+            out.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
+        }
+    }
+}
+
+#[inline]
+fn extract_image_name(us: &UnicodeString, pid: u32, buf: &[u8]) -> String {
+    if let Some(slice) = image_name_utf16_slice(us, buf) {
+        return decode_utf16_fast(slice);
+    }
+    if pid == 4 {
+        "System".to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn detect_suspended(buf: &[u8], threads_offset: usize, entry_end: usize, num_threads: u32) -> bool {
+    if num_threads == 0 {
+        return false;
+    }
+    let thread_stride = size_of::<SystemThreadInformation>();
+    let total_thread_bytes = match (num_threads as usize).checked_mul(thread_stride) {
+        Some(n) => n,
+        None => return false,
+    };
+    let limit = entry_end.min(buf.len());
+    if threads_offset.saturating_add(total_thread_bytes) > limit {
+        return false;
+    }
+
+    let mut t_ptr = unsafe { buf.as_ptr().add(threads_offset) };
+    for _ in 0..(num_threads as usize) {
+        let sti_ptr = t_ptr as *const SystemThreadInformation;
+        let state = unsafe { std::ptr::addr_of!((*sti_ptr).thread_state).read_unaligned() };
+        if state != KTHREAD_STATE_WAITING {
+            return false;
+        }
+        let reason = unsafe { std::ptr::addr_of!((*sti_ptr).wait_reason).read_unaligned() };
+        if reason != KWAIT_REASON_SUSPENDED {
+            return false;
+        }
+        t_ptr = unsafe { t_ptr.add(thread_stride) };
+    }
+    true
+}
+
+#[inline]
+fn strip_exe_suffix_ascii(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &s[..bytes.len() - 4]
+    } else {
+        s
+    }
+}
+
+#[inline]
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    if n.len() > h.len() {
+        return false;
+    }
+    let first = n[0].to_ascii_lowercase();
+    let tail = &n[1..];
+    h.windows(n.len())
+        .any(|w| w[0].to_ascii_lowercase() == first && w[1..].eq_ignore_ascii_case(tail))
+}
+
+#[inline]
+fn matches_target_name(proc_name: &str, proc_stem: &str, target: &str) -> bool {
+    strip_exe_suffix_ascii(target).eq_ignore_ascii_case(proc_stem)
+        || contains_ignore_ascii_case(proc_name, target)
+}
+
+#[inline]
+fn lookup_ws(sorted_ws: &[(u32, u64)], pid: u32) -> Option<u64> {
+    sorted_ws
+        .binary_search_by_key(&pid, |&(p, _)| p)
+        .ok()
+        .map(|idx| sorted_ws[idx].1)
+}
+
+#[inline]
+fn should_retrim_next_pass(cur_ws: u64, pass_reclaimed: u64, min_ws_bytes: u64) -> bool {
+    let exceeds_threshold = min_ws_bytes > 0 && cur_ws >= min_ws_bytes;
+    let showed_reclaim_potential =
+        cur_ws > MIN_RECLAIM_POTENTIAL_BYTES && pass_reclaimed >= MIN_RECLAIM_POTENTIAL_BYTES;
+    exceeds_threshold || showed_reclaim_potential
+}
+
+/// Enumerate all processes along with their memory footprint in a single NT syscall.
+pub fn list_processes_memory() -> Result<Vec<ProcessMemoryInfo>> {
+    let mut scanner = ProcessScanner::new();
+    scanner.scan()
+}
+
+/// Check if any of the given process names (case-insensitive) are currently running using an existing scanner.
+pub fn find_running_matching_with(scanner: &mut ProcessScanner, names: &[String]) -> Vec<String> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let Ok(valid_len) = scanner.query_raw() else {
+        return Vec::new();
+    };
+
+    let buf = &scanner.buf[..valid_len];
+    let mut found: Vec<String> = Vec::new();
+    let mut name_buf = String::with_capacity(64);
+    let mut offset: usize = 0;
+
+    while offset.saturating_add(size_of::<SystemProcessInformation>()) <= valid_len {
+        let entry_ptr = unsafe { buf.as_ptr().add(offset) as *const SystemProcessInformation };
+        let next_entry_offset =
+            unsafe { std::ptr::addr_of!((*entry_ptr).next_entry_offset).read_unaligned() };
+        let pid =
+            unsafe { std::ptr::addr_of!((*entry_ptr).unique_process_id).read_unaligned() } as u32;
+
+        if pid > 0 {
+            let us = unsafe { std::ptr::addr_of!((*entry_ptr).image_name).read_unaligned() };
+            let proc_name: &str = if let Some(slice) = image_name_utf16_slice(&us, buf) {
+                decode_utf16_into(slice, &mut name_buf);
+                name_buf.as_str()
+            } else if pid == 4 {
+                "System"
+            } else {
+                ""
+            };
+
+            let p_stem = strip_exe_suffix_ascii(proc_name);
+            if names
+                .iter()
+                .any(|target| strip_exe_suffix_ascii(target).eq_ignore_ascii_case(p_stem))
+                && !found.iter().any(|existing| existing == proc_name)
+            {
+                found.push(proc_name.to_string());
+            }
+        }
+
+        if next_entry_offset == 0 {
+            break;
+        }
+        let next = offset.saturating_add(next_entry_offset as usize);
+        if next <= offset {
+            break;
+        }
+        offset = next;
+    }
+
+    found
+}
+
+/// Get the PID owning the currently focused foreground window, if any.
+pub fn get_foreground_pid() -> Option<u32> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid > 0 {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+}
+
+/// Options for surgical per-process working set trimming.
+#[derive(Debug, Clone)]
+pub struct TrimOptions {
+    pub pids: Vec<u32>,
+    pub names: Vec<String>,
+    pub exclude_names: Vec<String>,
+    pub protect_foreground: bool,
+    pub suspended_only: bool,
+    pub hard_trim: bool,
+    pub passes: u32,
+    pub min_ws_bytes: u64,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessTrimItem {
+    pub pid: u32,
+    pub name: String,
+    pub before_ws_bytes: u64,
+    pub after_ws_bytes: u64,
+    pub reclaimed_bytes: u64,
+    pub succeeded: bool,
+    pub is_suspended: bool,
+    pub skipped_reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessTrimReport {
+    pub trimmed_count: usize,
+    pub skipped_count: usize,
+    pub failed_count: usize,
+    pub total_reclaimed_bytes: u64,
+    pub foreground_pid: Option<u32>,
+    pub items: Vec<ProcessTrimItem>,
+}
+
+/// Surgically trim working sets of matching processes using 1 syscall before and 1 syscall after.
+pub fn trim_processes(opts: &TrimOptions) -> Result<ProcessTrimReport> {
+    let self_pid = std::process::id();
+    let fg_pid = get_foreground_pid();
+    let mut scanner = ProcessScanner::new();
+    let before_procs = scanner.scan()?;
+
+    let mut report = ProcessTrimReport {
+        trimmed_count: 0,
+        skipped_count: 0,
+        failed_count: 0,
+        total_reclaimed_bytes: 0,
+        foreground_pid: fg_pid,
+        items: Vec::new(),
+    };
+
+    let has_explicit_filter = !opts.pids.is_empty() || !opts.names.is_empty();
+    let mut eligible: Vec<ProcessMemoryInfo> = Vec::new();
+
+    for p in before_procs {
+        if p.pid == self_pid || p.pid <= 4 {
+            continue;
+        }
+
+        if opts.suspended_only && !p.is_suspended {
+            continue;
+        }
+
+        let explicit_pid = !opts.pids.is_empty() && opts.pids.contains(&p.pid);
+
+        if has_explicit_filter {
+            if !explicit_pid {
+                let p_stem = strip_exe_suffix_ascii(&p.name);
+                if !opts
+                    .names
+                    .iter()
+                    .any(|target| matches_target_name(&p.name, p_stem, target))
+                {
+                    continue;
+                }
+            }
+        } else if p.working_set_bytes < opts.min_ws_bytes {
+            continue;
+        }
+
+        // Foreground protection
+        if opts.protect_foreground && fg_pid == Some(p.pid) && !explicit_pid {
+            report.skipped_count += 1;
+            report.items.push(ProcessTrimItem {
+                pid: p.pid,
+                name: p.name,
+                before_ws_bytes: p.working_set_bytes,
+                after_ws_bytes: p.working_set_bytes,
+                reclaimed_bytes: 0,
+                succeeded: false,
+                is_suspended: p.is_suspended,
+                skipped_reason: Some("Protected (foreground window)".into()),
+            });
+            continue;
+        }
+
+        // Exclusion list (zero-alloc ASCII stem matching)
+        if !opts.exclude_names.is_empty() {
+            let p_stem = strip_exe_suffix_ascii(&p.name);
+            if opts
+                .exclude_names
+                .iter()
+                .any(|ex| strip_exe_suffix_ascii(ex).eq_ignore_ascii_case(p_stem))
+            {
+                report.skipped_count += 1;
+                report.items.push(ProcessTrimItem {
+                    pid: p.pid,
+                    name: p.name,
+                    before_ws_bytes: p.working_set_bytes,
+                    after_ws_bytes: p.working_set_bytes,
+                    reclaimed_bytes: 0,
+                    succeeded: false,
+                    is_suspended: p.is_suspended,
+                    skipped_reason: Some("Excluded by rule".into()),
+                });
+                continue;
+            }
+        }
+
+        if opts.dry_run {
+            report.trimmed_count += 1;
+            report.items.push(ProcessTrimItem {
+                pid: p.pid,
+                name: p.name,
+                before_ws_bytes: p.working_set_bytes,
+                after_ws_bytes: p.working_set_bytes,
+                reclaimed_bytes: 0,
+                succeeded: true,
+                is_suspended: p.is_suspended,
+                skipped_reason: Some("Dry-run (would trim)".into()),
+            });
+            continue;
+        }
+
+        eligible.push(p);
+    }
+
+    if !opts.dry_run && !eligible.is_empty() {
+        let passes = opts.passes.max(1);
+        let mut results: Vec<std::result::Result<(), u32>> = vec![Err(0); eligible.len()];
+        let mut ws_table: Vec<(u32, u64)> = Vec::new();
+        let mut ws_table_fresh = false;
+
+        if passes == 1 {
+            for (res, p) in results.iter_mut().zip(&eligible) {
+                *res = trim_pid_once(p.pid, opts.hard_trim);
+            }
+        } else {
+            let mut prev_ws: Vec<u64> = eligible.iter().map(|p| p.working_set_bytes).collect();
+            let mut active: Vec<bool> = vec![true; eligible.len()];
+
+            for pass in 0..passes {
+                if pass > 0 {
+                    if !active.contains(&true) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+
+                    if scanner.scan_working_sets_into(&mut ws_table).is_ok() {
+                        ws_table_fresh = true;
+                        let mut any_remaining = false;
+                        for (idx, p) in eligible.iter().enumerate() {
+                            if !active[idx] {
+                                continue;
+                            }
+                            match lookup_ws(&ws_table, p.pid) {
+                                Some(cur_ws) => {
+                                    let pass_reclaimed = prev_ws[idx].saturating_sub(cur_ws);
+                                    prev_ws[idx] = cur_ws;
+                                    if should_retrim_next_pass(
+                                        cur_ws,
+                                        pass_reclaimed,
+                                        opts.min_ws_bytes,
+                                    ) {
+                                        any_remaining = true;
+                                    } else {
+                                        active[idx] = false;
+                                    }
+                                }
+                                None => {
+                                    active[idx] = false;
+                                }
+                            }
+                        }
+                        if !any_remaining {
+                            break;
+                        }
+                    }
+                }
+
+                let mut trimmed_any = false;
+                for (idx, p) in eligible.iter().enumerate() {
+                    if !active[idx] {
+                        continue;
+                    }
+                    trimmed_any = true;
+                    match trim_pid_once(p.pid, opts.hard_trim) {
+                        Ok(()) => results[idx] = Ok(()),
+                        Err(code) => {
+                            if results[idx].is_err() {
+                                results[idx] = Err(code);
+                            }
+                            if matches!(code, 5 | 87) {
+                                active[idx] = false;
+                            }
+                        }
+                    }
+                }
+                if trimmed_any {
+                    ws_table_fresh = false;
+                }
+            }
+        }
+
+        // Single lightweight NT syscall after trimming (sorted Vec<(u32, u64)> + O(log N) binary search)
+        if !ws_table_fresh && results.iter().any(std::result::Result::is_ok) {
+            let _ = scanner.scan_working_sets_into(&mut ws_table);
+        }
+
+        report.items.reserve(eligible.len());
+        for (p, res) in eligible.into_iter().zip(results) {
+            match res {
+                Ok(()) => {
+                    let after_ws = lookup_ws(&ws_table, p.pid).unwrap_or(p.working_set_bytes);
+                    let reclaimed = p.working_set_bytes.saturating_sub(after_ws);
+                    report.trimmed_count += 1;
+                    report.total_reclaimed_bytes =
+                        report.total_reclaimed_bytes.saturating_add(reclaimed);
+                    report.items.push(ProcessTrimItem {
+                        pid: p.pid,
+                        name: p.name,
+                        before_ws_bytes: p.working_set_bytes,
+                        after_ws_bytes: after_ws,
+                        reclaimed_bytes: reclaimed,
+                        succeeded: true,
+                        is_suspended: p.is_suspended,
+                        skipped_reason: None,
+                    });
+                }
+                Err(code) => {
+                    report.failed_count += 1;
+                    report.items.push(ProcessTrimItem {
+                        pid: p.pid,
+                        name: p.name,
+                        before_ws_bytes: p.working_set_bytes,
+                        after_ws_bytes: p.working_set_bytes,
+                        reclaimed_bytes: 0,
+                        succeeded: false,
+                        is_suspended: p.is_suspended,
+                        skipped_reason: Some(if code == 5 {
+                            "Access denied (needs Admin / PPL)".into()
+                        } else {
+                            format!("Win32 error {}", code)
+                        }),
+                    });
+                }
+            }
+        }
+    }
+
+    // Sort items by reclaimed descending, then before_ws descending
+    report.items.sort_unstable_by(|a, b| {
+        b.reclaimed_bytes
+            .cmp(&a.reclaimed_bytes)
+            .then_with(|| b.before_ws_bytes.cmp(&a.before_ws_bytes))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+
+    Ok(report)
+}
+
+fn trim_pid_once(pid: u32, hard_trim: bool) -> std::result::Result<(), u32> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, 0, pid);
+        if h.is_null() {
+            return Err(GetLastError());
+        }
+
+        let ok1 = K32EmptyWorkingSet(h);
+        let err1 = if ok1 == 0 { GetLastError() } else { 0 };
+
+        let ok2 = SetProcessWorkingSetSizeEx(h, usize::MAX, usize::MAX, 0);
+        let err2 = if ok1 == 0 && ok2 == 0 {
+            GetLastError()
+        } else {
+            0
+        };
+
+        let succeeded = ok1 != 0 || ok2 != 0;
+        if hard_trim && succeeded {
+            K32EmptyWorkingSet(h);
+            SetProcessWorkingSetSizeEx(h, usize::MAX, usize::MAX, 0);
+        }
+
+        CloseHandle(h);
+
+        if succeeded {
+            Ok(())
+        } else if err1 != 0 {
+            Err(err1)
+        } else {
+            Err(err2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        contains_ignore_ascii_case, decode_utf16_fast, decode_utf16_into, grow_buf_exact,
+        lookup_ws, matches_target_name, should_retrim_next_pass, strip_exe_suffix_ascii,
+        MIN_RECLAIM_POTENTIAL_BYTES,
+    };
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn nt_process_and_thread_struct_sizes_match_x64_abi() {
+        use super::{SystemProcessInformation, SystemThreadInformation};
+        use std::mem::size_of;
+
+        assert_eq!(size_of::<SystemProcessInformation>(), 256);
+        assert_eq!(size_of::<SystemThreadInformation>(), 80);
+    }
+
+    #[test]
+    fn decode_utf16_handles_ascii_unicode_and_unpaired_surrogates() {
+        let ascii: Vec<u16> = "svchost.exe".encode_utf16().collect();
+        assert_eq!(decode_utf16_fast(&ascii), "svchost.exe");
+
+        let unicode: Vec<u16> = "アプリ_über.exe".encode_utf16().collect();
+        assert_eq!(decode_utf16_fast(&unicode), "アプリ_über.exe");
+
+        let invalid = [b'a' as u16, 0xD800, b'b' as u16];
+        assert_eq!(decode_utf16_fast(&invalid), "a\u{FFFD}b");
+
+        let mut scratch = String::with_capacity(32);
+        decode_utf16_into(&ascii, &mut scratch);
+        assert_eq!(scratch, "svchost.exe");
+        decode_utf16_into(&unicode, &mut scratch);
+        assert_eq!(scratch, "アプリ_über.exe");
+        decode_utf16_into(&invalid, &mut scratch);
+        assert_eq!(scratch, "a\u{FFFD}b");
+    }
+
+    #[test]
+    fn zero_alloc_ascii_name_matching_matches_case_and_stems() {
+        assert_eq!(strip_exe_suffix_ascii("Chrome.EXE"), "Chrome");
+        assert_eq!(strip_exe_suffix_ascii("System"), "System");
+        assert!(contains_ignore_ascii_case("SvcHost.exe", "host"));
+        assert!(!contains_ignore_ascii_case("svchost.exe", "chrome"));
+
+        let stem = strip_exe_suffix_ascii("MsMpEng.EXE");
+        assert!(matches_target_name("MsMpEng.EXE", stem, "msmpeng"));
+        assert!(matches_target_name("MsMpEng.EXE", stem, "MSMPENG.exe"));
+        assert!(matches_target_name("MsMpEng.EXE", stem, "mpeng"));
+        assert!(!matches_target_name("MsMpEng.EXE", stem, "explorer"));
+    }
+
+    #[test]
+    fn binary_search_ws_lookup_and_exact_buffer_growth() {
+        let table = [(4u32, 1024u64), (120, 4096), (9000, 8192)];
+        assert_eq!(lookup_ws(&table, 4), Some(1024));
+        assert_eq!(lookup_ws(&table, 120), Some(4096));
+        assert_eq!(lookup_ws(&table, 9000), Some(8192));
+        assert_eq!(lookup_ws(&table, 500), None);
+        assert_eq!(lookup_ws(&[], 4), None);
+
+        let mut buf = Vec::new();
+        grow_buf_exact(&mut buf, 1024);
+        assert_eq!(buf.len(), 1024);
+        assert!(buf.capacity() >= 1024);
+        grow_buf_exact(&mut buf, 1024 + 16_384);
+        assert_eq!(buf.len(), 17_408);
+        assert!(buf.capacity() >= 17_408);
+    }
+
+    #[test]
+    fn multipass_retrim_predicate_filters_exhausted_processes() {
+        let min_ws = 10 * 1024 * 1024;
+        // Still exceeds threshold -> retrim
+        assert!(should_retrim_next_pass(12 * 1024 * 1024, 0, min_ws));
+        // Below threshold, but showed reclaim potential and still above floor -> retrim
+        assert!(should_retrim_next_pass(
+            2 * 1024 * 1024,
+            MIN_RECLAIM_POTENTIAL_BYTES,
+            min_ws
+        ));
+        // Below threshold and negligible reclaim -> stop
+        assert!(!should_retrim_next_pass(2 * 1024 * 1024, 4096, min_ws));
+        // Already drained below floor -> stop
+        assert!(!should_retrim_next_pass(
+            32 * 1024,
+            MIN_RECLAIM_POTENTIAL_BYTES * 4,
+            min_ws
+        ));
+        // Zero threshold with zero reclaim -> stop
+        assert!(!should_retrim_next_pass(2 * 1024 * 1024, 0, 0));
+    }
+}

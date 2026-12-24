@@ -1,0 +1,8 @@
+/target/
+*.bmp
+*.log
+*.pdb
+readme-preview.html
+assets/logo-concepts/
+.DS_Store
+Thumbs.db

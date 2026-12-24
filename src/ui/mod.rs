@@ -1,0 +1,1649 @@
+//! Compact Win32 GUI in the classic Mem Reduct style: grouped two-column memory view,
+//! split "Clean memory" button, numeric tray icon and auto-clean. Pure `std` + FFI.
+//!
+//! All state lives in one thread-local [`App`]. It is only ever borrowed through [`with`],
+//! and never across a call that runs a modal loop (menus, message boxes, UAC).
+
+mod ffi;
+mod menu;
+mod paint;
+mod prefs;
+mod settings;
+mod tray;
+
+use crate::config::AppConfig;
+use crate::engine::{execute_clean, CleanReport};
+use crate::error::{MemError, Result};
+use crate::format::{format_bytes, format_duration_ms};
+use crate::history::HistoryStore;
+use crate::winapi::elevate::relaunch_exe_elevated_detached;
+use crate::winapi::memory::{query_memory_snapshot, MemorySnapshot};
+use crate::winapi::memory_pressure::{analyze_memory_health, analyze_with_snapshot};
+use crate::winapi::privileges::is_elevated;
+use crate::winapi::processes::ProcessScanner;
+use crate::winapi::scheduler::{gui_task_installed, install_gui_task, uninstall_gui_task};
+use crate::winapi::{self_trim_footprint, to_wide};
+use ffi::*;
+use paint::{
+    paint_buffered, render, Canvas, Fonts, Group, Hit, Layout, Level, Row, View,
+    COLOR_DANGER, COLOR_OK, COLOR_WARNING,
+};
+use prefs::{build_request, AutoClean, CleanWhat, Prefs};
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
+use tray::Tray;
+
+const CLASS: &str = "RamZeroGuiWindow";
+const TITLE: &str = "RamZero";
+const MUTEX: &str = "Local\\RamZeroGui";
+const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+
+const WM_APP_CLEAN_DONE: u32 = WM_APP + 2;
+/// Sent by a second launch: bring the running window forward.
+const WM_APP_SHOW: u32 = WM_APP + 3;
+/// Sent by an elevated launch: a non-elevated instance exits and replies 1.
+const WM_APP_TAKEOVER: u32 = WM_APP + 4;
+
+const TIMER_ID: usize = 1;
+const HOTKEY_ID: i32 = 1;
+const TICK_MS: u32 = 1000;
+/// Health analysis walks every process, so it runs less often than the memory counters.
+const HEALTH_EVERY_TICKS: u32 = 5;
+
+/// Executable name of the windowed front end, installed beside `ramzero.exe`.
+pub const GUI_EXE: &str = "ramzero-gui.exe";
+
+/// Command-line options shared by `ramzero gui` and `ramzero-gui.exe`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GuiOptions {
+    pub minimized: bool,
+    pub screenshot: Option<PathBuf>,
+    pub config: Option<PathBuf>,
+}
+
+impl GuiOptions {
+    pub fn parse(args: &[String]) -> Result<Self> {
+        let mut out = Self::default();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            let (flag, inline) = match arg.split_once('=') {
+                Some((f, v)) => (f, Some(v.to_string())),
+                None => (arg.as_str(), None),
+            };
+            if flag == "--minimized" {
+                out.minimized = true;
+                continue;
+            }
+            let slot = match flag {
+                "--config" => &mut out.config,
+                "--screenshot-bmp" => &mut out.screenshot,
+                _ => {
+                    return Err(MemError::InvalidInput(format!(
+                        "Unknown argument '{arg}'. Supported: --minimized, --config <PATH>, --screenshot-bmp <PATH>"
+                    )))
+                }
+            };
+            let value = inline
+                .or_else(|| args.next().cloned())
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| MemError::InvalidInput(format!("Missing value for '{flag}'")))?;
+            *slot = Some(PathBuf::from(value));
+        }
+        Ok(out)
+    }
+
+    /// Arguments to hand to `ramzero-gui.exe`.
+    pub fn to_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if self.minimized {
+            args.push("--minimized".to_string());
+        }
+        if let Some(config) = &self.config {
+            // The elevated or detached child may start in a different directory.
+            let full = std::path::absolute(config).unwrap_or_else(|_| config.clone());
+            args.push("--config".to_string());
+            args.push(full.to_string_lossy().into_owned());
+        }
+        args
+    }
+}
+
+/// Path of the `ramzero-gui.exe` installed next to the running executable.
+pub fn gui_exe_path() -> Result<PathBuf> {
+    let path = std::env::current_exe()?.with_file_name(GUI_EXE);
+    if !path.is_file() {
+        return Err(MemError::InvalidInput(format!(
+            "'{}' not found. Build or copy {GUI_EXE} next to ramzero.exe.",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
+/// Start `ramzero-gui.exe` detached from this console.
+pub fn spawn_gui(options: &GuiOptions) -> Result<()> {
+    let exe = gui_exe_path()?;
+    // A long-lived GUI must not keep the caller's pipes open.
+    stop_inheriting_std_handles();
+    std::process::Command::new(exe)
+        .args(options.to_args())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
+}
+
+pub fn error_box(message: &str) {
+    message_box(
+        ptr::null_mut(),
+        message,
+        MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+    );
+}
+
+fn message_box(owner: Handle, message: &str, kind: u32) -> i32 {
+    let message = to_wide(message);
+    let title = to_wide(TITLE);
+    unsafe { MessageBoxW(owner, message.as_ptr(), title.as_ptr(), kind) }
+}
+
+#[derive(Clone)]
+struct Health {
+    grade: &'static str,
+    score: u8,
+    reclaimable: u64,
+}
+
+struct Readings {
+    snap: MemorySnapshot,
+    health: Option<Health>,
+}
+
+struct App {
+    hwnd: Handle,
+    cfg: AppConfig,
+    options: GuiOptions,
+    prefs: Prefs,
+    prefs_path: PathBuf,
+    admin: bool,
+    fonts: Fonts,
+    readings: Option<Readings>,
+    scanner: ProcessScanner,
+    ticks: u32,
+    auto: AutoClean,
+    cleaning: bool,
+    /// A message box or menu owned by us is open; ignore further clean requests.
+    modal: bool,
+    status: String,
+    hover: Hit,
+    pressed: Hit,
+    tray: Tray,
+    hotkey: bool,
+    instance: Handle,
+    startup_task: Option<bool>,
+    settings: Handle,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static DARK: Cell<bool> = const { Cell::new(true) };
+}
+
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+/// Hand-off slot from the cleaning thread; the window message carries no pointer.
+static OUTCOME: Mutex<Option<std::result::Result<CleanReport, String>>> = Mutex::new(None);
+
+/// Run `f` on the app state. Returns `None` before creation or during re-entrant messages.
+fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+fn hwnd() -> Handle {
+    with(|app| app.hwnd).unwrap_or(ptr::null_mut())
+}
+
+fn invalidate() {
+    let handle = hwnd();
+    if !handle.is_null() {
+        unsafe {
+            InvalidateRect(handle, ptr::null(), 0);
+        }
+    }
+}
+
+fn percent_text(value: f64) -> String {
+    format!("{value:.1}%")
+}
+
+fn memory_rows(usage: f64, available: u64, total: u64) -> Vec<Row> {
+    vec![
+        Row {
+            label: "Usage",
+            value: percent_text(usage),
+        },
+        Row {
+            label: "Available",
+            value: format_bytes(available),
+        },
+        Row {
+            label: "Total available",
+            value: format_bytes(total),
+        },
+    ]
+}
+
+/// System working set usage against its peak, as the classic tool reports it.
+fn cache_usage(snap: &MemorySnapshot) -> (f64, u64, u64) {
+    let cache = &snap.system_cache;
+    let total = cache.peak_bytes.max(cache.current_bytes);
+    let percent = if total == 0 {
+        0.0
+    } else {
+        cache.current_bytes as f64 * 100.0 / total as f64
+    };
+    (percent, total - cache.current_bytes, total)
+}
+
+fn build_view(
+    readings: Option<&Readings>,
+    prefs: &Prefs,
+    admin: bool,
+    cleaning: bool,
+    status: &str,
+) -> View {
+    let level = |p: f64| Level::of(p, f64::from(prefs.warning), f64::from(prefs.danger));
+    let group = |index: usize, title, percent: Option<f64>, rows| Group {
+        title,
+        level: percent.map_or(Level::Normal, level),
+        collapsed: prefs.collapsed[index],
+        rows,
+    };
+
+    let mut groups = match readings {
+        Some(Readings { snap, .. }) => {
+            let phys = &snap.physical;
+            let commit = &snap.commit;
+            let (cache_pct, cache_free, cache_total) = cache_usage(snap);
+            vec![
+                group(
+                    0,
+                    "Physical memory",
+                    Some(phys.percent),
+                    memory_rows(phys.percent, phys.available_bytes, phys.total_bytes),
+                ),
+                group(
+                    1,
+                    "Pagefile / Commit",
+                    Some(commit.percent),
+                    memory_rows(commit.percent, commit.available_bytes, commit.limit_bytes),
+                ),
+                group(
+                    2,
+                    "System working set",
+                    Some(cache_pct),
+                    memory_rows(cache_pct, cache_free, cache_total),
+                ),
+            ]
+        }
+        None => ["Physical memory", "Pagefile / Commit", "System working set"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, title)| group(i, title, None, memory_rows(0.0, 0, 0)))
+            .collect(),
+    };
+
+    if prefs.show_health {
+        let standby = readings
+            .and_then(|r| r.snap.page_lists.as_ref())
+            .map_or_else(
+                || "n/a".to_string(),
+                |pl| {
+                    format!(
+                        "{} / {}",
+                        format_bytes(pl.standby_total_bytes),
+                        format_bytes(pl.modified_bytes)
+                    )
+                },
+            );
+        let health = readings.and_then(|r| r.health.as_ref());
+        let rows = vec![
+            Row {
+                label: "Standby / Mod",
+                value: standby,
+            },
+            Row {
+                label: "Health",
+                value: health.map_or_else(
+                    || "...".to_string(),
+                    |h| format!("Grade {} ({}/100)", h.grade, h.score),
+                ),
+            },
+            Row {
+                label: "Reclaimable",
+                value: health.map_or_else(
+                    || "...".to_string(),
+                    |h| format!("~{}", format_bytes(h.reclaimable)),
+                ),
+            },
+        ];
+        groups.push(group(3, "Standby & Health", None, rows));
+    }
+
+    View {
+        dark: prefs.dark,
+        groups,
+        button: if cleaning {
+            "Cleaning..."
+        } else {
+            "Clean memory"
+        },
+        shield: !admin,
+        status: status.to_string(),
+        hover: Hit::None,
+        pressed: Hit::None,
+    }
+}
+
+fn idle_status(admin: bool) -> &'static str {
+    if admin {
+        "Administrator \u{b7} Ctrl+F1 cleans memory"
+    } else {
+        "Standard user \u{b7} elevate for a full clean"
+    }
+}
+
+fn health_of(report: &crate::winapi::memory_pressure::MemoryHealthReport) -> Health {
+    Health {
+        grade: report.grade,
+        score: report.score,
+        reclaimable: report.estimated_reclaimable_bytes,
+    }
+}
+
+impl App {
+    fn view(&self) -> View {
+        let mut view = build_view(
+            self.readings.as_ref(),
+            &self.prefs,
+            self.admin,
+            self.cleaning,
+            &self.status,
+        );
+        view.hover = self.hover;
+        view.pressed = self.pressed;
+        view
+    }
+
+    fn layout(&self) -> Layout {
+        Layout::for_view(&self.view(), self.fonts.dpi)
+    }
+
+    fn visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 }
+    }
+
+    /// Read the memory counters, and periodically the health analysis.
+    fn sample(&mut self, force_health: bool) {
+        let Ok(snap) = query_memory_snapshot() else {
+            return;
+        };
+        let mut health = self.readings.take().and_then(|r| r.health);
+        let due = force_health || health.is_none() || self.ticks % HEALTH_EVERY_TICKS == 0;
+        if self.prefs.show_health && due && (force_health || self.visible()) {
+            if let Ok(procs) = self.scanner.scan() {
+                health = Some(health_of(&analyze_with_snapshot(&snap, &procs)));
+            }
+        }
+        self.readings = Some(Readings { snap, health });
+    }
+
+    fn update_tray(&mut self) {
+        let Some(Readings { snap, .. }) = &self.readings else {
+            return;
+        };
+        let percent = snap.physical.percent;
+        let color = match Level::of(
+            percent,
+            f64::from(self.prefs.warning),
+            f64::from(self.prefs.danger),
+        ) {
+            Level::Normal => COLOR_OK,
+            Level::Warning => COLOR_WARNING,
+            Level::Danger => COLOR_DANGER,
+        };
+        let mut tip = format!(
+            "Physical: {:.1}%\nPagefile: {:.1}%\nSystem cache: {:.1}%",
+            percent,
+            snap.commit.percent,
+            cache_usage(snap).0
+        );
+        if let Some(pl) = &snap.page_lists {
+            tip.push_str("\nStandby: ");
+            tip.push_str(&format_bytes(pl.standby_total_bytes));
+        }
+        const SM_CXSMICON: i32 = 49;
+        let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+        self.tray
+            .update(self.hwnd, size, percent as u32, color, &tip);
+    }
+
+    fn auto_trigger(&mut self) -> Option<CleanWhat> {
+        if self.cleaning || self.modal {
+            return None;
+        }
+        let snap = &self.readings.as_ref()?.snap;
+        self.auto
+            .decide(
+                &self.prefs,
+                self.cfg.daemon.hysteresis_percent,
+                Instant::now(),
+                snap.physical.percent,
+                snap.page_lists.as_ref().map(|pl| pl.standby_total_bytes),
+            )
+            .map(CleanWhat::Auto)
+    }
+
+    fn register_hotkey(&mut self) {
+        if !self.hotkey {
+            const VK_F1_CODE: u32 = VK_F1 as u32;
+            self.hotkey = unsafe {
+                RegisterHotKey(self.hwnd, HOTKEY_ID, MOD_CONTROL | MOD_NOREPEAT, VK_F1_CODE) != 0
+            };
+        }
+    }
+
+    fn save_prefs(&mut self) {
+        if let Err(e) = self.prefs.save(&self.prefs_path) {
+            self.status = format!("Could not save settings: {e}");
+        }
+    }
+
+    fn remember_position(&mut self) {
+        let mut rect = Rect::default();
+        unsafe {
+            if IsIconic(self.hwnd) == 0 && GetWindowRect(self.hwnd, &mut rect) != 0 {
+                self.prefs.position = Some((rect.left, rect.top));
+            }
+        }
+    }
+}
+
+fn on_tick() {
+    let auto = with(|app| {
+        app.ticks = app.ticks.wrapping_add(1);
+        app.sample(false);
+        app.update_tray();
+        if app.ticks <= 5 {
+            app.register_hotkey();
+        }
+        app.auto_trigger()
+    })
+    .flatten();
+    if let Some(what) = auto {
+        start_clean(what);
+    }
+    if with(|app| app.visible()) == Some(true) {
+        invalidate();
+    }
+    self_trim_footprint();
+}
+
+/// Run a cleanup on a worker thread so the window stays responsive.
+fn start_clean(what: CleanWhat) {
+    let job = with(|app| {
+        if app.cleaning {
+            return None;
+        }
+        app.cleaning = true;
+        app.status = "Cleaning memory...".to_string();
+        let history = (app.prefs.log_results).then_some(app.cfg.general.max_history_entries);
+        Some((
+            app.hwnd as usize,
+            build_request(&app.prefs, &app.cfg, what),
+            history,
+        ))
+    })
+    .flatten();
+    let Some((target, request, history)) = job else {
+        return;
+    };
+    invalidate();
+
+    std::thread::spawn(move || {
+        let outcome = execute_clean(&request).map_err(|e| e.to_string());
+        if let (Ok(report), Some(max_entries)) = (&outcome, history) {
+            let _ = HistoryStore::open(max_entries).append(report);
+        }
+        if let Ok(mut slot) = OUTCOME.lock() {
+            *slot = Some(outcome);
+        }
+        unsafe {
+            PostMessageW(target as Handle, WM_APP_CLEAN_DONE, 0, 0);
+        }
+    });
+}
+
+fn on_clean_done() {
+    let Some(outcome) = OUTCOME.lock().ok().and_then(|mut slot| slot.take()) else {
+        return;
+    };
+    with(|app| {
+        app.cleaning = false;
+        app.auto.cleaned(Instant::now());
+        let (message, warning) = match outcome {
+            Ok(report) => {
+                let failed = report
+                    .steps
+                    .iter()
+                    .filter(|s| !s.succeeded && !s.skipped)
+                    .count();
+                let mut message = format!(
+                    "Memory was released: {} ({:.1}% -> {:.1}%) in {}",
+                    format_bytes(report.physical_reclaimed_bytes),
+                    report.before.physical.percent,
+                    report.after.physical.percent,
+                    format_duration_ms(report.total_duration_ms),
+                );
+                if failed > 0 {
+                    message.push_str(&format!(" \u{b7} {failed} failed"));
+                }
+                (message, failed > 0)
+            }
+            Err(e) => (format!("Cleaning failed: {e}"), true),
+        };
+        app.status = message.clone();
+        app.sample(true);
+        app.update_tray();
+        if app.prefs.balloon {
+            app.tray.balloon(app.hwnd, TITLE, &message, warning);
+        }
+    });
+    invalidate();
+    self_trim_footprint();
+}
+
+/// Show a modal message box without letting a second clean request slip in behind it.
+fn ask(message: &str, kind: u32) -> i32 {
+    let owner = hwnd();
+    with(|app| app.modal = true);
+    let answer = message_box(owner, message, kind | MB_SETFOREGROUND);
+    with(|app| app.modal = false);
+    answer
+}
+
+/// A user-initiated cleanup, with the elevation and confirmation prompts it needs.
+fn request_clean(what: CleanWhat, may_confirm: bool) {
+    let Some((admin, busy, confirm, areas)) = with(|app| {
+        (
+            app.admin,
+            app.cleaning || app.modal,
+            app.prefs.confirm,
+            app.prefs.regions.len(),
+        )
+    }) else {
+        return;
+    };
+    if busy {
+        return;
+    }
+    if let CleanWhat::Region(region) = what {
+        if region.requires_admin() && !admin {
+            let question = format!(
+                "\"{}\" requires Administrator privileges.\n\nElevate RamZero now?",
+                region.display_name()
+            );
+            if ask(&question, MB_YESNO | MB_ICONQUESTION) == IDYES {
+                elevate();
+            }
+            return;
+        }
+    }
+    if what == CleanWhat::Selected && areas == 0 {
+        ask(
+            "No memory areas are selected. Pick some under Settings > Clean areas.",
+            MB_OK | MB_ICONINFORMATION,
+        );
+        return;
+    }
+    if may_confirm && confirm {
+        let question = "Are you sure you want to clean the memory?";
+        if ask(question, MB_YESNO | MB_ICONQUESTION) != IDYES {
+            return;
+        }
+    }
+    start_clean(what);
+}
+
+/// Relaunch this executable through UAC and close only if the new instance started.
+fn elevate() {
+    let Some((owner, args)) = with(|app| {
+        if app.admin || app.cleaning {
+            return None;
+        }
+        app.remember_position();
+        app.save_prefs();
+        // Release the hotkey and single-instance mutex so the elevated copy can claim them.
+        if app.hotkey {
+            unsafe {
+                UnregisterHotKey(app.hwnd, HOTKEY_ID);
+            }
+            app.hotkey = false;
+        }
+        if !app.instance.is_null() {
+            unsafe {
+                CloseHandle(app.instance);
+            }
+            app.instance = ptr::null_mut();
+        }
+        let options = GuiOptions {
+            config: app.options.config.clone(),
+            ..GuiOptions::default()
+        };
+        app.modal = true;
+        Some((app.hwnd, options.to_args()))
+    })
+    .flatten() else {
+        return;
+    };
+
+    let launched = std::env::current_exe()
+        .map_err(MemError::from)
+        .and_then(|exe| relaunch_exe_elevated_detached(&exe, &args, owner, SW_SHOW));
+
+    match launched {
+        Ok(()) => quit(),
+        Err(e) => {
+            with(|app| {
+                app.modal = false;
+                app.instance = create_mutex().0;
+                app.register_hotkey();
+                app.status = match e {
+                    MemError::InsufficientPrivileges { .. } => "Elevation cancelled".to_string(),
+                    other => format!("Elevation failed: {other}"),
+                };
+            });
+            invalidate();
+        }
+    }
+}
+
+fn quit() {
+    let owner = hwnd();
+    if !owner.is_null() {
+        unsafe {
+            DestroyWindow(owner);
+        }
+    }
+}
+
+fn show_window() {
+    let Some(owner) = with(|app| {
+        app.sample(true);
+        app.hwnd
+    }) else {
+        return;
+    };
+    unsafe {
+        ShowWindow(owner, SW_SHOW);
+        ShowWindow(owner, SW_RESTORE);
+        SetForegroundWindow(owner);
+    }
+    invalidate();
+}
+
+fn hide_window() {
+    let Some(owner) = with(|app| {
+        app.remember_position();
+        app.save_prefs();
+        app.hwnd
+    }) else {
+        return;
+    };
+    unsafe {
+        ShowWindow(owner, SW_HIDE);
+    }
+    self_trim_footprint();
+}
+
+fn toggle_window() {
+    if with(|app| app.visible()) == Some(true) {
+        hide_window();
+    } else {
+        show_window();
+    }
+}
+
+/// Fit the window to the current number of groups and DPI.
+fn resize_window() {
+    let Some((owner, width, height, dpi)) = with(|app| {
+        let layout = app.layout();
+        (app.hwnd, layout.width, layout.height, app.fonts.dpi)
+    }) else {
+        return;
+    };
+    let (w, h) = outer_size(width, height, STYLE, true, dpi);
+    unsafe {
+        SetWindowPos(
+            owner,
+            ptr::null_mut(),
+            0,
+            0,
+            w,
+            h,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        InvalidateRect(owner, ptr::null(), 0);
+    }
+}
+
+fn apply_theme() {
+    let Some((owner, settings, dark)) = with(|app| (app.hwnd, app.settings, app.prefs.dark)) else {
+        return;
+    };
+    DARK.set(dark);
+    set_menu_theme(dark);
+    for window in [owner, settings] {
+        if window.is_null() {
+            continue;
+        }
+        set_dark_title_bar(window, dark);
+        unsafe {
+            SetWindowPos(
+                window,
+                ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            InvalidateRect(window, ptr::null(), 0);
+        }
+    }
+    unsafe {
+        DrawMenuBar(owner);
+    }
+}
+
+fn apply_on_top() {
+    let Some((owner, on_top)) = with(|app| (app.hwnd, app.prefs.on_top)) else {
+        return;
+    };
+    unsafe {
+        SetWindowPos(
+            owner,
+            if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST },
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Persist and re-apply everything after any preference change.
+fn prefs_changed() {
+    with(|app| {
+        app.save_prefs();
+        app.update_tray();
+    });
+    apply_theme();
+    apply_on_top();
+    resize_window();
+}
+
+fn change(f: impl FnOnce(&mut Prefs)) {
+    with(|app| f(&mut app.prefs));
+    prefs_changed();
+}
+
+/// Whether the logon task exists. `schtasks.exe` is only queried once, on demand.
+fn startup_task_installed() -> bool {
+    if let Some(known) = with(|app| app.startup_task).flatten() {
+        return known;
+    }
+    let installed = gui_task_installed().unwrap_or(false);
+    with(|app| app.startup_task = Some(installed));
+    installed
+}
+
+fn toggle_startup_task() {
+    let installed = startup_task_installed();
+    if with(|app| app.admin) != Some(true) {
+        let question = "Changing the Skip-UAC startup task requires Administrator privileges.\n\nElevate RamZero now?";
+        if ask(question, MB_YESNO | MB_ICONQUESTION) == IDYES {
+            elevate();
+        }
+        return;
+    }
+    let result = if installed {
+        uninstall_gui_task()
+    } else {
+        std::env::current_exe()
+            .map_err(MemError::from)
+            .and_then(|exe| install_gui_task(&exe))
+    };
+    match result {
+        Ok(()) => {
+            with(|app| {
+                app.startup_task = Some(!installed);
+                app.status = if installed {
+                    "Startup task removed".to_string()
+                } else {
+                    "Starts elevated in the tray at logon".to_string()
+                };
+            });
+            invalidate();
+        }
+        Err(e) => {
+            ask(&format!("Startup task: {e}"), MB_OK | MB_ICONERROR);
+        }
+    }
+}
+
+fn open_settings() {
+    let Some((owner, existing, dark, on_top)) =
+        with(|app| (app.hwnd, app.settings, app.prefs.dark, app.prefs.on_top))
+    else {
+        return;
+    };
+    if existing.is_null() {
+        let window = settings::open(owner, dark, on_top);
+        with(|app| app.settings = window);
+    } else {
+        unsafe {
+            SetForegroundWindow(existing);
+        }
+    }
+}
+
+fn about() {
+    let message = format!(
+        "RamZero {}\n\
+         Zero-dependency Windows memory cleaner written in Rust.\n\n\
+         Inspired by Mem Reduct by Henry++\n\
+         https://github.com/henrypp/memreduct\n\
+         for its Native NT API cleaning approach and compact classic layout.\n\
+         RamZero is an independent project and is not affiliated with Henry++.\n\n\
+         Ctrl+F1 cleans memory \u{b7} F2 settings",
+        env!("CARGO_PKG_VERSION")
+    );
+    ask(&message, MB_OK | MB_ICONINFORMATION);
+}
+
+/// Freeze-prone areas ask before being switched on.
+fn toggle_area(index: usize) {
+    let region = menu::AREAS[index].0;
+    let enabling = with(|app| !app.prefs.regions.contains(&region)) == Some(true);
+    if enabling && region.is_freeze_risk() {
+        let question = "Enabling \"Standby list\" or \"Modified page list\" may freeze your computer for a while during cleaning.\n\nEnable it anyway?";
+        if ask(question, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
+            return;
+        }
+    }
+    change(|p| p.toggle_region(region));
+}
+
+fn command(id: u32) {
+    let index = |base: u32, len: usize| {
+        id.checked_sub(base)
+            .map(|i| i as usize)
+            .filter(|&i| i < len)
+    };
+
+    match id {
+        menu::SETTINGS => open_settings(),
+        menu::ELEVATE => elevate(),
+        menu::EXIT => quit(),
+        menu::ON_TOP => change(|p| p.on_top = !p.on_top),
+        menu::DARK => change(|p| p.dark = !p.dark),
+        menu::HEALTH => {
+            change(|p| p.show_health = !p.show_health);
+            with(|app| app.sample(true));
+            invalidate();
+        }
+        menu::CONFIRM => change(|p| p.confirm = !p.confirm),
+        menu::PROTECT_FG => change(|p| p.protect_foreground = !p.protect_foreground),
+        menu::HARD_TRIM => change(|p| p.hard_trim = !p.hard_trim),
+        menu::STARTUP_TASK => toggle_startup_task(),
+        menu::LOG => change(|p| p.log_results = !p.log_results),
+        menu::ABOUT => about(),
+        menu::TRAY_SHOW => toggle_window(),
+        menu::TRAY_CLEAN => request_clean(CleanWhat::Selected, true),
+        _ => {
+            if let Some(i) = index(menu::AREA, menu::AREAS.len()) {
+                toggle_area(i);
+            } else if let Some(i) = index(menu::PRESET, menu::PRESETS.len()) {
+                change(|p| p.select_preset(menu::PRESETS[i].0));
+            } else if let Some(i) = index(menu::ABOVE, menu::ABOVE_VALUES.len()) {
+                change(|p| p.above = menu::ABOVE_VALUES[i]);
+            } else if let Some(i) = index(menu::EVERY, menu::EVERY_VALUES.len()) {
+                change(|p| p.every = menu::EVERY_VALUES[i]);
+                with(|app| app.auto.reset_interval(Instant::now()));
+            } else if let Some(i) = index(menu::ONCE_PRESET, menu::PRESETS.len()) {
+                request_clean(CleanWhat::Preset(menu::PRESETS[i].0), true);
+            } else if let Some(i) = index(menu::ONCE_AREA, menu::AREAS.len()) {
+                request_clean(CleanWhat::Region(menu::AREAS[i].0), true);
+            }
+        }
+    }
+}
+
+/// Track a popup menu at (`x`, `y`) and run the chosen command.
+fn popup(menu_handle: Handle, x: i32, y: i32, flags: u32) {
+    let owner = hwnd();
+    let choice = unsafe {
+        // Required so the menu closes when the user clicks elsewhere.
+        SetForegroundWindow(owner);
+        let choice = TrackPopupMenu(
+            menu_handle,
+            flags | TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            x,
+            y,
+            0,
+            owner,
+            ptr::null(),
+        );
+        PostMessageW(owner, WM_NULL, 0, 0);
+        DestroyMenu(menu_handle);
+        choice
+    };
+    if choice > 0 {
+        command(choice as u32);
+    }
+}
+
+fn show_tray_menu() {
+    let Some((admin, prefs)) = with(|app| (app.admin, app.prefs.clone())) else {
+        return;
+    };
+    let handle = menu::tray_menu(admin);
+    menu::sync(handle, &prefs, false); // The startup task item is menu-bar only.
+    let mut cursor = Point::default();
+    unsafe {
+        GetCursorPos(&mut cursor);
+    }
+    popup(handle, cursor.x, cursor.y, TPM_BOTTOMALIGN);
+}
+
+fn show_dropdown() {
+    let Some((owner, admin, anchor)) = with(|app| {
+        let layout = app.layout();
+        (app.hwnd, app.admin, (layout.button.left, layout.button.bottom))
+    }) else {
+        return;
+    };
+    let mut point = Point {
+        x: anchor.0,
+        y: anchor.1,
+    };
+    unsafe {
+        ClientToScreen(owner, &mut point);
+    }
+    popup(menu::dropdown_menu(admin), point.x, point.y, 0);
+}
+
+fn mouse_point(l: isize) -> (i32, i32) {
+    (
+        i32::from(l as u16 as i16),
+        i32::from((l >> 16) as u16 as i16),
+    )
+}
+
+fn on_mouse_move(owner: Handle, l: isize) {
+    const TME_LEAVE: u32 = 2;
+    let (x, y) = mouse_point(l);
+    let changed = with(|app| {
+        let hit = app.layout().hit(x, y);
+        std::mem::replace(&mut app.hover, hit) != hit
+    });
+    let mut track = TrackMouseEventData {
+        cb_size: std::mem::size_of::<TrackMouseEventData>() as u32,
+        flags: TME_LEAVE,
+        hwnd: owner,
+        hover_time: 0,
+    };
+    unsafe {
+        TrackMouseEvent(&mut track);
+    }
+    if changed == Some(true) {
+        invalidate();
+    }
+}
+
+fn on_left_down(owner: Handle, l: isize) {
+    let (x, y) = mouse_point(l);
+    let Some(hit) = with(|app| {
+        let hit = app.layout().hit(x, y);
+        app.pressed = hit;
+        hit
+    }) else {
+        return;
+    };
+    invalidate();
+    if hit == Hit::Arrow {
+        show_dropdown();
+        with(|app| {
+            app.pressed = Hit::None;
+            app.hover = Hit::None;
+        });
+        invalidate();
+    } else if hit != Hit::None {
+        unsafe {
+            SetCapture(owner);
+        }
+    }
+}
+
+fn on_left_up(l: isize) {
+    let (x, y) = mouse_point(l);
+    unsafe {
+        ReleaseCapture();
+    }
+    let Some(clicked) = with(|app| {
+        let pressed = std::mem::replace(&mut app.pressed, Hit::None);
+        (pressed == app.layout().hit(x, y)).then_some(pressed)
+    })
+    .flatten() else {
+        invalidate();
+        return;
+    };
+    invalidate();
+    match clicked {
+        Hit::Button => request_clean(CleanWhat::Selected, true),
+        Hit::Header(i) => {
+            with(|app| {
+                app.prefs.collapsed[i] = !app.prefs.collapsed[i];
+                app.save_prefs();
+            });
+            invalidate();
+        }
+        Hit::Arrow | Hit::None => {}
+    }
+}
+
+/// Paint the menu bar dark via the `WM_UAHDRAWMENU*` messages; light mode stays native.
+unsafe fn draw_dark_menu_bar(owner: Handle, msg: u32, l: isize) {
+    let theme = paint::Theme::DARK;
+    if msg == WM_UAHDRAWMENU {
+        let info = &*(l as *const UahMenu);
+        let mut bar: MenuBarInfo = std::mem::zeroed();
+        bar.cb_size = std::mem::size_of::<MenuBarInfo>() as u32;
+        const OBJID_MENU: i32 = -3;
+        let mut window = Rect::default();
+        if GetMenuBarInfo(owner, OBJID_MENU, 0, &mut bar) != 0
+            && GetWindowRect(owner, &mut window) != 0
+        {
+            let r = Rect::new(
+                bar.bar.left - window.left,
+                bar.bar.top - window.top,
+                bar.bar.right - window.left,
+                bar.bar.bottom - window.top,
+            );
+            paint::fill(info.hdc, r, theme.bg);
+        }
+        return;
+    }
+
+    let info = &*(l as *const UahDrawMenuItem);
+    let mut label = [0u16; 64];
+    let len = GetMenuStringW(
+        info.menu.menu,
+        info.position as u32,
+        label.as_mut_ptr(),
+        label.len() as i32,
+        MF_BYPOSITION,
+    );
+    let state = info.dis.item_state;
+    let background = if state & (ODS_HOTLIGHT | ODS_SELECTED) != 0 {
+        theme.button_hot
+    } else {
+        theme.bg
+    };
+    paint::fill(info.menu.hdc, info.dis.rc_item, background);
+    SetBkMode(info.menu.hdc, TRANSPARENT);
+    SetTextColor(
+        info.menu.hdc,
+        if state & ODS_GRAYED != 0 {
+            theme.dim
+        } else {
+            theme.text
+        },
+    );
+    let mut rect = info.dis.rc_item;
+    let mut format = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
+    if state & ODS_NOACCEL != 0 {
+        format |= DT_HIDEPREFIX;
+    }
+    DrawTextW(info.menu.hdc, label.as_ptr(), len, &mut rect, format);
+}
+
+/// Cover the bright 1px line Windows draws between a menu bar and the client area.
+unsafe fn cover_menu_line(owner: Handle) {
+    let mut client = Rect::default();
+    let mut window = Rect::default();
+    GetClientRect(owner, &mut client);
+    GetWindowRect(owner, &mut window);
+    let mut corners = [
+        Point {
+            x: client.left,
+            y: client.top,
+        },
+        Point {
+            x: client.right,
+            y: client.bottom,
+        },
+    ];
+    MapWindowPoints(owner, ptr::null_mut(), corners.as_mut_ptr(), 2);
+    let top = corners[0].y - window.top;
+    let line = Rect::new(
+        corners[0].x - window.left,
+        top - 1,
+        corners[1].x - window.left,
+        top,
+    );
+    let hdc = GetWindowDC(owner);
+    paint::fill(hdc, line, paint::Theme::DARK.bg);
+    ReleaseDC(owner, hdc);
+}
+
+unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) -> isize {
+    if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) {
+        with(|app| {
+            app.tray.reset();
+            app.update_tray();
+        });
+        return 0;
+    }
+    match msg {
+        WM_PAINT => {
+            let view = with(|app| {
+                let view = app.view();
+                let layout = Layout::for_view(&view, app.fonts.dpi);
+                (view, layout, Fonts::new(app.fonts.dpi))
+            });
+            paint_buffered(owner, |hdc| {
+                if let Some((view, layout, fonts)) = &view {
+                    render(hdc, view, layout, fonts);
+                }
+            });
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_TIMER => {
+            on_tick();
+            0
+        }
+        WM_APP_CLEAN_DONE => {
+            on_clean_done();
+            0
+        }
+        WM_APP_SHOW => {
+            show_window();
+            0
+        }
+        WM_APP_TAKEOVER => {
+            if with(|app| !app.admin) == Some(true) {
+                PostMessageW(owner, WM_COMMAND, menu::EXIT as usize, 0);
+                1
+            } else {
+                show_window();
+                0
+            }
+        }
+        WM_COMMAND => {
+            command((w & 0xFFFF) as u32);
+            0
+        }
+        WM_INITMENUPOPUP => {
+            // Only the menu bar needs syncing here; popups are synced before tracking.
+            // The scheduled task is queried only when the popup that lists it opens.
+            let lists_task =
+                GetMenuState(w as Handle, menu::STARTUP_TASK, MF_BYCOMMAND) != u32::MAX;
+            let installed = if lists_task {
+                startup_task_installed()
+            } else {
+                with(|app| app.startup_task).flatten().unwrap_or(false)
+            };
+            if let Some(prefs) = with(|app| app.prefs.clone()) {
+                let bar = GetMenu(owner);
+                if !bar.is_null() {
+                    menu::sync(bar, &prefs, installed);
+                }
+            }
+            0
+        }
+        WM_HOTKEY => {
+            request_clean(CleanWhat::Selected, false);
+            0
+        }
+        tray::CALLBACK => {
+            match (l as u32) & 0xFFFF {
+                NIN_SELECT | NIN_KEYSELECT => toggle_window(),
+                WM_MBUTTONUP => request_clean(CleanWhat::Selected, true),
+                WM_CONTEXTMENU => show_tray_menu(),
+                _ => {}
+            }
+            0
+        }
+        WM_MOUSEMOVE => {
+            on_mouse_move(owner, l);
+            0
+        }
+        WM_MOUSELEAVE => {
+            with(|app| app.hover = Hit::None);
+            invalidate();
+            0
+        }
+        WM_LBUTTONDOWN => {
+            on_left_down(owner, l);
+            0
+        }
+        WM_LBUTTONUP => {
+            on_left_up(l);
+            0
+        }
+        WM_KEYDOWN => {
+            match w {
+                VK_F1 => about(),
+                VK_F2 => open_settings(),
+                VK_ESCAPE => {
+                    if with(|app| app.tray.added) == Some(true) {
+                        hide_window();
+                    }
+                }
+                VK_RETURN | VK_SPACE => request_clean(CleanWhat::Selected, true),
+                _ => {}
+            }
+            0
+        }
+        WM_SYSCOMMAND
+            if (w & 0xFFF0) == SC_MINIMIZE
+                && with(|app| app.prefs.close_to_tray && app.tray.added) == Some(true) =>
+        {
+            hide_window();
+            0
+        }
+        WM_CLOSE => {
+            if with(|app| app.prefs.close_to_tray && app.tray.added) == Some(true) {
+                hide_window();
+            } else {
+                quit();
+            }
+            0
+        }
+        WM_QUERYENDSESSION => {
+            with(|app| {
+                app.remember_position();
+                app.save_prefs();
+            });
+            1
+        }
+        WM_DPICHANGED => {
+            let suggested = *(l as *const Rect);
+            with(|app| app.fonts = Fonts::new((w & 0xFFFF) as u32));
+            SetWindowPos(
+                owner,
+                ptr::null_mut(),
+                suggested.left,
+                suggested.top,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            resize_window();
+            0
+        }
+        WM_UAHDRAWMENU | WM_UAHDRAWMENUITEM if DARK.get() => {
+            draw_dark_menu_bar(owner, msg, l);
+            0
+        }
+        WM_NCPAINT | WM_NCACTIVATE if DARK.get() => {
+            let result = DefWindowProcW(owner, msg, w, l);
+            cover_menu_line(owner);
+            result
+        }
+        WM_DESTROY => {
+            with(|app| {
+                app.remember_position();
+                app.save_prefs();
+                app.tray.remove(app.hwnd);
+                if app.hotkey {
+                    UnregisterHotKey(app.hwnd, HOTKEY_ID);
+                    app.hotkey = false;
+                }
+            });
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(owner, msg, w, l),
+    }
+}
+
+/// `(handle, already_exists)`. A null handle with `true` means an elevated instance owns it.
+fn create_mutex() -> (Handle, bool) {
+    let name = to_wide(MUTEX);
+    unsafe {
+        let handle = CreateMutexW(ptr::null(), 0, name.as_ptr());
+        let error = GetLastError();
+        let exists = error == ERROR_ALREADY_EXISTS || (handle.is_null() && error == ERROR_ACCESS_DENIED);
+        (handle, exists)
+    }
+}
+
+/// Claim the single-instance mutex, or surface the running window and return `None`.
+fn claim_instance(admin: bool) -> Option<Handle> {
+    let (handle, exists) = create_mutex();
+    if !exists {
+        return Some(handle);
+    }
+    if !handle.is_null() {
+        unsafe {
+            CloseHandle(handle);
+        }
+    }
+    const SMTO_ABORTIFHUNG: u32 = 2;
+    let class = to_wide(CLASS);
+    let mut reply = 0usize;
+    unsafe {
+        let other = FindWindowW(class.as_ptr(), ptr::null());
+        if other.is_null() {
+            return None;
+        }
+        let message = if admin { WM_APP_TAKEOVER } else { WM_APP_SHOW };
+        SendMessageTimeoutW(other, message, 0, 0, SMTO_ABORTIFHUNG, 2000, &mut reply);
+    }
+    if !admin || reply != 1 {
+        return None;
+    }
+    // The non-elevated instance is exiting; wait for its mutex to disappear.
+    for _ in 0..30 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let (handle, exists) = create_mutex();
+        if !exists {
+            return Some(handle);
+        }
+        if !handle.is_null() {
+            unsafe {
+                CloseHandle(handle);
+            }
+        }
+    }
+    None
+}
+
+/// Saved position if it is still on a monitor, else the centre of the primary work area.
+fn initial_position(saved: Option<(i32, i32)>, width: i32, height: i32) -> (i32, i32) {
+    if let Some((x, y)) = saved {
+        let title = Rect::new(x + 20, y + 5, x + width - 20, y + 25);
+        if !unsafe { MonitorFromRect(&title, 0) }.is_null() {
+            return (x, y);
+        }
+    }
+    const SPI_GETWORKAREA: u32 = 0x30;
+    let mut area = Rect::default();
+    unsafe {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, ptr::addr_of_mut!(area).cast(), 0);
+    }
+    (
+        area.left + (area.right - area.left - width) / 2,
+        area.top + (area.bottom - area.top - height) / 2,
+    )
+}
+
+fn create_window(instance: Handle, admin: bool, dark: bool) -> Result<Handle> {
+    const IDC_ARROW: usize = 32512;
+    let class_name = to_wide(CLASS);
+    let title = to_wide(TITLE);
+    set_menu_theme(dark);
+    let cursor = unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) };
+    settings::register(instance, cursor);
+    let class = WndClassExW {
+        cb_size: std::mem::size_of::<WndClassExW>() as u32,
+        style: 0,
+        wnd_proc,
+        cls_extra: 0,
+        wnd_extra: 0,
+        instance,
+        icon: tray::app_icon(32),
+        cursor,
+        background: ptr::null_mut(),
+        menu_name: ptr::null(),
+        class_name: class_name.as_ptr(),
+        icon_sm: tray::app_icon(16),
+    };
+    let window = unsafe {
+        RegisterClassExW(&class);
+        CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            STYLE,
+            0,
+            0,
+            360,
+            440,
+            ptr::null_mut(),
+            menu::menu_bar(admin),
+            instance,
+            ptr::null_mut(),
+        )
+    };
+    if window.is_null() {
+        return Err(MemError::Win32 {
+            operation: "CreateWindowExW",
+            code: unsafe { GetLastError() },
+        });
+    }
+    set_dark_title_bar(window, dark);
+    Ok(window)
+}
+
+fn load_config(options: &GuiOptions) -> Result<AppConfig> {
+    Ok(AppConfig::load(options.config.as_deref())?.0)
+}
+
+/// Run the GUI until the user exits, or export one frame when `options.screenshot` is set.
+pub fn run(options: GuiOptions) -> Result<()> {
+    if let Some(path) = &options.screenshot {
+        return export_screenshot(&options, path);
+    }
+    enable_dpi_awareness();
+    let admin = is_elevated();
+    let Some(instance_mutex) = claim_instance(admin) else {
+        return Ok(());
+    };
+
+    let cfg = load_config(&options)?;
+    let prefs_path = Prefs::path();
+    let prefs = Prefs::load(&prefs_path, &cfg);
+    DARK.set(prefs.dark);
+
+    let module = unsafe { GetModuleHandleW(ptr::null()) };
+    let window = create_window(module, admin, prefs.dark)?;
+    let minimized = options.minimized || prefs.start_minimized;
+    let saved_position = prefs.position;
+
+    let app = App {
+        hwnd: window,
+        cfg,
+        options,
+        prefs,
+        prefs_path,
+        admin,
+        fonts: Fonts::new(window_dpi(window)),
+        readings: None,
+        scanner: ProcessScanner::new(),
+        ticks: 0,
+        auto: AutoClean::new(Instant::now()),
+        cleaning: false,
+        modal: false,
+        status: idle_status(admin).to_string(),
+        hover: Hit::None,
+        pressed: Hit::None,
+        tray: Tray::default(),
+        hotkey: false,
+        instance: instance_mutex,
+        startup_task: None,
+        settings: ptr::null_mut(),
+    };
+    APP.with(|cell| *cell.borrow_mut() = Some(app));
+
+    let name = to_wide("TaskbarCreated");
+    let taskbar = unsafe { RegisterWindowMessageW(name.as_ptr()) };
+    TASKBAR_CREATED.store(taskbar, Ordering::Relaxed);
+    const MSGFLT_ALLOW: u32 = 1;
+    unsafe {
+        // Let unprivileged Explorer and second launches reach an elevated window.
+        ChangeWindowMessageFilterEx(window, taskbar, MSGFLT_ALLOW, ptr::null_mut());
+        ChangeWindowMessageFilterEx(window, WM_APP_SHOW, MSGFLT_ALLOW, ptr::null_mut());
+    }
+
+    // Size, then place, using the DPI of the monitor the window lands on.
+    resize_window();
+    let mut rect = Rect::default();
+    unsafe {
+        GetWindowRect(window, &mut rect);
+    }
+    let (x, y) = initial_position(saved_position, rect.right - rect.left, rect.bottom - rect.top);
+    unsafe {
+        SetWindowPos(
+            window,
+            ptr::null_mut(),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    resize_window();
+    apply_on_top();
+
+    with(|app| {
+        app.sample(true);
+        app.update_tray();
+        app.register_hotkey();
+    });
+    unsafe {
+        SetTimer(window, TIMER_ID, TICK_MS, ptr::null());
+        // Without a tray icon a hidden window could never be reached again.
+        if !minimized || with(|app| app.tray.added) != Some(true) {
+            ShowWindow(window, SW_SHOW);
+            UpdateWindow(window);
+            SetForegroundWindow(window);
+        }
+    }
+    self_trim_footprint();
+
+    let mut msg: Msg = unsafe { std::mem::zeroed() };
+    loop {
+        match unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) } {
+            0 => break,
+            -1 => {
+                return Err(MemError::Win32 {
+                    operation: "GetMessageW",
+                    code: unsafe { GetLastError() },
+                })
+            }
+            _ => unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            },
+        }
+    }
+    APP.with(|cell| cell.borrow_mut().take());
+    Ok(())
+}
+
+/// Render one live frame of the window's client area to a BMP file without showing a window.
+pub fn export_screenshot(options: &GuiOptions, path: &Path) -> Result<()> {
+    enable_dpi_awareness();
+    let cfg = load_config(options)?;
+    let prefs = Prefs::load(&Prefs::path(), &cfg);
+    let admin = is_elevated();
+    let readings = Readings {
+        snap: query_memory_snapshot()?,
+        health: analyze_memory_health().ok().map(|r| health_of(&r)),
+    };
+    let view = build_view(
+        Some(&readings),
+        &prefs,
+        admin,
+        false,
+        idle_status(admin),
+    );
+    // At least 150% scale so the exported image stays crisp.
+    let fonts = Fonts::new(system_dpi().max(144));
+    let layout = Layout::for_view(&view, fonts.dpi);
+    let mut canvas = Canvas::new(layout.width, layout.height).ok_or_else(|| MemError::Win32 {
+        operation: "CreateDIBSection",
+        code: unsafe { GetLastError() },
+    })?;
+    render(canvas.dc, &view, &layout, &fonts);
+    canvas.save_bmp(path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn gui_options_parse_and_forward() {
+        let opts = GuiOptions::parse(&args(&["--minimized", "--screenshot-bmp=a.bmp"])).unwrap();
+        assert!(opts.minimized);
+        assert_eq!(opts.screenshot, Some(PathBuf::from("a.bmp")));
+        assert_eq!(opts.to_args(), args(&["--minimized"]));
+        assert!(GuiOptions::parse(&args(&["--config"])).is_err());
+        assert!(GuiOptions::parse(&args(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn menu_command_ranges_do_not_overlap() {
+        let ranges = [
+            (menu::AREA, menu::AREAS.len()),
+            (menu::PRESET, menu::PRESETS.len()),
+            (menu::ABOVE, menu::ABOVE_VALUES.len()),
+            (menu::EVERY, menu::EVERY_VALUES.len()),
+            (menu::ONCE_PRESET, menu::PRESETS.len()),
+            (menu::ONCE_AREA, menu::AREAS.len()),
+        ];
+        let singles = [
+            menu::SETTINGS,
+            menu::ELEVATE,
+            menu::EXIT,
+            menu::ON_TOP,
+            menu::DARK,
+            menu::HEALTH,
+            menu::CONFIRM,
+            menu::PROTECT_FG,
+            menu::HARD_TRIM,
+            menu::STARTUP_TASK,
+            menu::LOG,
+            menu::ABOUT,
+            menu::TRAY_SHOW,
+            menu::TRAY_CLEAN,
+        ];
+        let mut ids: Vec<u32> = ranges
+            .iter()
+            .flat_map(|&(base, len)| base..base + len as u32)
+            .chain(singles)
+            .collect();
+        let total = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), total);
+    }
+}

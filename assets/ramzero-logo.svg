@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none" role="img" aria-label="RamZero Zero Aperture">
+  <title>RamZero Zero Aperture</title>
+  <defs>
+    <!-- White liquid glass tile -->
+    <linearGradient id="glass" x1="110" y1="16" x2="402" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="0.5" stop-color="#F7FAFE"/>
+      <stop offset="1" stop-color="#E6EEF8"/>
+    </linearGradient>
+    <radialGradient id="refract-sky" cx="96" cy="120" r="270" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#BFDBFE" stop-opacity="0.75"/>
+      <stop offset="1" stop-color="#DBEAFE" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="refract-mint" cx="420" cy="410" r="280" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#A7F3D0" stop-opacity="0.5"/>
+      <stop offset="1" stop-color="#D1FAE5" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="refract-pearl" cx="420" cy="80" r="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#DDD6FE" stop-opacity="0.5"/>
+      <stop offset="1" stop-color="#EDE9FE" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sheen" x1="256" y1="16" x2="256" y2="250" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="bevel" x1="256" y1="16" x2="256" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#DCE5F1"/>
+      <stop offset="0.5" stop-color="#C6D3E4"/>
+      <stop offset="1" stop-color="#A6B7CD"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="140" y1="20" x2="372" y2="492" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="0.45" stop-color="#FFFFFF" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.95"/>
+    </linearGradient>
+    <clipPath id="tile"><path d="M 156 16 L 356 16 C 452 16 496 60 496 156 L 496 356 C 496 452 452 496 356 496 L 156 496 C 60 496 16 452 16 356 L 16 156 C 16 60 60 16 156 16 Z"/></clipPath>
+    <filter id="tile-shadow" x="-10%" y="-10%" width="120%" height="124%">
+      <feDropShadow dx="0" dy="6" stdDeviation="5" flood-color="#0F172A" flood-opacity="0.2"/>
+    </filter>
+    <filter id="soft" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="9"/></filter>
+    <filter id="fine" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="2.5"/></filter>
+    <clipPath id="blade-clip"><path d="M 302.26 205.55 A 150 150 0 0 0 132.9 108.66 A 192 192 0 0 0 64.15 263.64 A 162.5 162.5 0 0 1 302.26 205.55 Z"/></clipPath>
+    <linearGradient id="blade" x1="73.78" y1="241.94" x2="302.26" y2="205.55" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0F3B57"/>
+      <stop offset="0.2" stop-color="#0E7490"/>
+      <stop offset="0.46" stop-color="#059669"/>
+      <stop offset="0.72" stop-color="#10B981"/>
+      <stop offset="0.9" stop-color="#22D3EE"/>
+      <stop offset="1" stop-color="#7DD3FC"/>
+    </linearGradient>
+    <linearGradient id="blade-gloss" x1="150" y1="104" x2="196" y2="226" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.62"/>
+      <stop offset="0.42" stop-color="#FFFFFF" stop-opacity="0.12"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="blade-lead" x1="132.9" y1="108.66" x2="302.26" y2="205.55" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.5"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.95"/>
+    </linearGradient>
+    <radialGradient id="zero" cx="256" cy="244" r="74" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="0.72" stop-color="#F8FBFF"/>
+      <stop offset="1" stop-color="#D5E2F1"/>
+    </radialGradient>
+    <g id="blade-shape">
+      <path d="M 302.26 205.55 A 150 150 0 0 0 132.9 108.66 A 192 192 0 0 0 64.15 263.64 A 162.5 162.5 0 0 1 302.26 205.55 Z" fill="url(#blade)"/>
+      <g clip-path="url(#blade-clip)">
+        <path d="M 302.26 205.55 A 150 150 0 0 0 132.9 108.66 A 192 192 0 0 0 64.15 263.64 A 162.5 162.5 0 0 1 302.26 205.55 Z" fill="url(#blade-gloss)"/>
+        <path d="M 302.26 205.55 A 150 150 0 0 0 132.9 108.66" stroke="url(#blade-lead)" stroke-width="5"/>
+        <path d="M 132.9 108.66 A 192 192 0 0 0 64.15 263.64" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="4"/>
+        <path d="M 64.15 263.64 A 162.5 162.5 0 0 1 302.26 205.55" stroke="#083344" stroke-opacity="0.35" stroke-width="3"/>
+      </g>
+    </g>
+    <g id="aperture">
+      <use href="#blade-shape" transform="rotate(6.08 256 256)"/>
+      <use href="#blade-shape" transform="rotate(66.08 256 256)"/>
+      <use href="#blade-shape" transform="rotate(126.08 256 256)"/>
+      <use href="#blade-shape" transform="rotate(186.08 256 256)"/>
+      <use href="#blade-shape" transform="rotate(246.08 256 256)"/>
+      <use href="#blade-shape" transform="rotate(306.08 256 256)"/>
+    </g>
+  </defs>
+
+  <!-- Tile: drop shadow, pearl body, refracted color, top sheen -->
+  <path d="M 156 16 L 356 16 C 452 16 496 60 496 156 L 496 356 C 496 452 452 496 356 496 L 156 496 C 60 496 16 452 16 356 L 16 156 C 16 60 60 16 156 16 Z" fill="url(#glass)" filter="url(#tile-shadow)"/>
+  <g clip-path="url(#tile)">
+    <rect width="512" height="512" fill="url(#refract-sky)"/>
+    <rect width="512" height="512" fill="url(#refract-mint)"/>
+    <rect width="512" height="512" fill="url(#refract-pearl)"/>
+    <path d="M 0 0 H 512 V 150 C 400 236 150 250 0 196 Z" fill="url(#sheen)"/>
+  </g>
+
+  <!-- Open zero at the center, then six glass blades floating above the tile -->
+  <circle cx="256" cy="256" r="74" fill="url(#zero)"/>
+  <g transform="translate(256 256) scale(0.93) translate(-256 -256)">
+    <use href="#aperture" transform="translate(0 13)" opacity="0.38" filter="url(#soft)"/>
+    <use href="#aperture"/>
+  </g>
+
+  <!-- Cool-silver bevel and white specular rim -->
+  <path d="M 156 16 L 356 16 C 452 16 496 60 496 156 L 496 356 C 496 452 452 496 356 496 L 156 496 C 60 496 16 452 16 356 L 16 156 C 16 60 60 16 156 16 Z" stroke="url(#bevel)" stroke-width="3"/>
+  <path d="M 158 20 L 354 20 C 449 20 492 63 492 158 L 492 354 C 492 449 449 492 354 492 L 158 492 C 63 492 20 449 20 354 L 20 158 C 20 63 63 20 158 20 Z" stroke="url(#rim)" stroke-width="6"/>
+</svg>

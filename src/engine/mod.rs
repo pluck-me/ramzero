@@ -1,0 +1,935 @@
+//! Multi-stage Windows Native API memory reclamation engine.
+//! Zero external dependencies; UI-agnostic by design.
+
+pub mod daemon;
+
+use crate::error::{MemError, Result};
+use crate::format::{fmt_local_timestamp, format_bytes};
+use crate::winapi::memory::{query_memory_snapshot, MemorySnapshot};
+use crate::winapi::nt::{
+    combine_memory_lists, execute_memory_list_command, flush_dns_cache, flush_registry_cache,
+    flush_system_file_cache, MEMORY_EMPTY_WORKING_SETS, MEMORY_FLUSH_MODIFIED_LIST,
+    MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST, MEMORY_PURGE_STANDBY_LIST,
+};
+use crate::winapi::nt_ext::{lower_background_memory_priority, wait_for_modified_drain};
+use crate::winapi::privileges::{enable_all_memory_privileges, PrivilegeReport};
+use crate::winapi::processes::{trim_processes, TrimOptions};
+use crate::winapi::volumes::flush_all_volume_caches;
+use std::fmt::{self, Write as _};
+use std::time::{Duration, Instant};
+
+/// Individual memory regions supported by RamZero, ordered in optimal kernel execution order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MemoryRegion {
+    /// Deduplicate identical physical memory pages (Win 10+)
+    CombineMemoryLists,
+    /// Reconcile & flush Windows Registry Cache (Win 8.1+)
+    RegistryCache,
+    /// Flush modified file cache buffers across mounted disk volumes
+    ModifiedFileCache,
+    /// Windows System File Cache working set flush
+    SystemFileCache,
+    /// Flush Windows DNS Client Resolver Cache (no Admin required)
+    DnsCache,
+    /// Lower memory priority of background processes to Eco (no Admin required for user apps)
+    LowPriorityBackground,
+    /// Kernel-wide working set empty (all processes)
+    WorkingSet,
+    /// Smart per-process working set trim (respects exclusions & foreground protection; works without Admin for user apps)
+    SmartWorkingSet,
+    /// Trim suspended UWP / idle background apps (works without Admin for user apps)
+    SuspendedApps,
+    /// Flush Modified Page List to disk/pagefile (may cause brief pause)
+    ModifiedList,
+    /// Purge Priority-0 (lowest priority) Standby Page List (safe)
+    StandbyPriority0,
+    /// Purge entire Standby Page List (may cause brief pause / cold cache)
+    StandbyList,
+}
+
+impl MemoryRegion {
+    #[inline]
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::CombineMemoryLists => "Combine Memory Lists (Win10+)",
+            Self::RegistryCache => "Registry Cache (Win8.1+)",
+            Self::ModifiedFileCache => "Modified File Cache (Volumes)",
+            Self::SystemFileCache => "System File Cache",
+            Self::DnsCache => "DNS Resolver Cache",
+            Self::LowPriorityBackground => "Background Memory Priority (Eco)",
+            Self::WorkingSet => "Working Set (All Processes)",
+            Self::SmartWorkingSet => "Smart Working Set (Per-Process)",
+            Self::SuspendedApps => "Suspended Apps (UWP/Idle)",
+            Self::ModifiedList => "Modified Page List*",
+            Self::StandbyPriority0 => "Standby List (Priority 0)",
+            Self::StandbyList => "Standby Page List*",
+        }
+    }
+
+    #[inline]
+    pub fn slug(&self) -> &'static str {
+        match self {
+            Self::CombineMemoryLists => "combine-memory-lists",
+            Self::RegistryCache => "registry-cache",
+            Self::ModifiedFileCache => "modified-file-cache",
+            Self::SystemFileCache => "system-file-cache",
+            Self::DnsCache => "dns-cache",
+            Self::LowPriorityBackground => "low-prio-bg",
+            Self::WorkingSet => "working-set",
+            Self::SmartWorkingSet => "smart-working-set",
+            Self::SuspendedApps => "suspended-apps",
+            Self::ModifiedList => "modified-list",
+            Self::StandbyPriority0 => "standby-priority0",
+            Self::StandbyList => "standby-list",
+        }
+    }
+
+    pub fn from_slug(s: &str) -> Option<Self> {
+        let bytes = s.trim().as_bytes();
+        if bytes.is_empty() || bytes.len() > 24 {
+            return None;
+        }
+        let mut buf = [0u8; 24];
+        for (dst, &b) in buf.iter_mut().zip(bytes) {
+            *dst = b.to_ascii_lowercase();
+        }
+        match &buf[..bytes.len()] {
+            b"combine-memory-lists" | b"combine" => Some(Self::CombineMemoryLists),
+            b"registry-cache" | b"registry" => Some(Self::RegistryCache),
+            b"modified-file-cache" | b"vol-cache" => Some(Self::ModifiedFileCache),
+            b"system-file-cache" | b"file-cache" => Some(Self::SystemFileCache),
+            b"dns-cache" | b"dns" => Some(Self::DnsCache),
+            b"low-prio-bg" | b"eco-mem" | b"bg-prio" => Some(Self::LowPriorityBackground),
+            b"working-set" | b"ws" => Some(Self::WorkingSet),
+            b"smart-working-set" | b"smart-ws" => Some(Self::SmartWorkingSet),
+            b"suspended-apps" | b"suspended" => Some(Self::SuspendedApps),
+            b"modified-list" | b"modified" => Some(Self::ModifiedList),
+            b"standby-priority0" | b"standby-p0" => Some(Self::StandbyPriority0),
+            b"standby-list" | b"standby" => Some(Self::StandbyList),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn is_freeze_risk(&self) -> bool {
+        matches!(self, Self::ModifiedList | Self::StandbyList)
+    }
+
+    #[inline]
+    pub fn requires_admin(&self) -> bool {
+        !matches!(
+            self,
+            Self::DnsCache
+                | Self::LowPriorityBackground
+                | Self::SmartWorkingSet
+                | Self::SuspendedApps
+        )
+    }
+
+    /// All kernel-level (Admin-required) memory regions in optimal execution order.
+    pub fn all_kernel() -> Vec<Self> {
+        const KERNEL: &[MemoryRegion] = &[
+            MemoryRegion::CombineMemoryLists,
+            MemoryRegion::RegistryCache,
+            MemoryRegion::ModifiedFileCache,
+            MemoryRegion::SystemFileCache,
+            MemoryRegion::WorkingSet,
+            MemoryRegion::ModifiedList,
+            MemoryRegion::StandbyPriority0,
+            MemoryRegion::StandbyList,
+        ];
+        KERNEL.to_vec()
+    }
+
+    /// Static slice of all 12 supported memory region variants in optimal execution order.
+    #[inline]
+    pub fn all_variants() -> &'static [Self] {
+        const ALL: &[MemoryRegion] = &[
+            MemoryRegion::CombineMemoryLists,
+            MemoryRegion::RegistryCache,
+            MemoryRegion::ModifiedFileCache,
+            MemoryRegion::SystemFileCache,
+            MemoryRegion::DnsCache,
+            MemoryRegion::LowPriorityBackground,
+            MemoryRegion::WorkingSet,
+            MemoryRegion::SmartWorkingSet,
+            MemoryRegion::SuspendedApps,
+            MemoryRegion::ModifiedList,
+            MemoryRegion::StandbyPriority0,
+            MemoryRegion::StandbyList,
+        ];
+        ALL
+    }
+}
+
+impl fmt::Display for MemoryRegion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.display_name())
+    }
+}
+
+/// Curated cleaning presets for different workloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanPreset {
+    /// Zero-stutter safe cleanup: Combine, Registry, DNS, Suspended Apps, Smart WS (protects FG), Standby P0
+    Safe,
+    /// Standard non-freeze cleanup across kernel caches, DNS, Working Set, and Standby P0
+    Default,
+    /// Gaming / low-latency preset: purges bloated Standby list & suspended apps without emptying active game WS
+    Gaming,
+    /// Full single-pass reclamation including Modified & Standby Page Lists
+    Full,
+    /// Maximum multi-pass hard reclamation (2 passes with async Modified writer settle + hard WS trim)
+    Max,
+    /// Ultra multi-pass adaptive reclamation (up to 3 passes with Eco priority sweep, adaptive Modified drain, and early-stop)
+    Ultra,
+}
+
+impl CleanPreset {
+    #[inline]
+    fn region_slice(self) -> &'static [MemoryRegion] {
+        const SAFE: &[MemoryRegion] = &[
+            MemoryRegion::CombineMemoryLists,
+            MemoryRegion::RegistryCache,
+            MemoryRegion::DnsCache,
+            MemoryRegion::SuspendedApps,
+            MemoryRegion::SmartWorkingSet,
+            MemoryRegion::StandbyPriority0,
+        ];
+        const DEFAULT: &[MemoryRegion] = &[
+            MemoryRegion::CombineMemoryLists,
+            MemoryRegion::RegistryCache,
+            MemoryRegion::ModifiedFileCache,
+            MemoryRegion::SystemFileCache,
+            MemoryRegion::DnsCache,
+            MemoryRegion::WorkingSet,
+            MemoryRegion::StandbyPriority0,
+        ];
+        const GAMING: &[MemoryRegion] = &[
+            MemoryRegion::CombineMemoryLists,
+            MemoryRegion::DnsCache,
+            MemoryRegion::SuspendedApps,
+            MemoryRegion::StandbyPriority0,
+            MemoryRegion::StandbyList,
+        ];
+        const FULL: &[MemoryRegion] = &[
+            MemoryRegion::CombineMemoryLists,
+            MemoryRegion::RegistryCache,
+            MemoryRegion::ModifiedFileCache,
+            MemoryRegion::SystemFileCache,
+            MemoryRegion::DnsCache,
+            MemoryRegion::WorkingSet,
+            MemoryRegion::ModifiedList,
+            MemoryRegion::StandbyPriority0,
+            MemoryRegion::StandbyList,
+        ];
+        const MAX: &[MemoryRegion] = &[
+            MemoryRegion::CombineMemoryLists,
+            MemoryRegion::RegistryCache,
+            MemoryRegion::ModifiedFileCache,
+            MemoryRegion::SystemFileCache,
+            MemoryRegion::DnsCache,
+            MemoryRegion::WorkingSet,
+            MemoryRegion::SmartWorkingSet,
+            MemoryRegion::ModifiedList,
+            MemoryRegion::StandbyPriority0,
+            MemoryRegion::StandbyList,
+        ];
+        match self {
+            Self::Safe => SAFE,
+            Self::Default => DEFAULT,
+            Self::Gaming => GAMING,
+            Self::Full => FULL,
+            Self::Max => MAX,
+            Self::Ultra => MemoryRegion::all_variants(),
+        }
+    }
+
+    pub fn regions(&self) -> Vec<MemoryRegion> {
+        self.region_slice().to_vec()
+    }
+
+    #[inline]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Safe => "safe",
+            Self::Default => "default",
+            Self::Gaming => "gaming",
+            Self::Full => "full",
+            Self::Max => "max",
+            Self::Ultra => "ultra",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        let bytes = s.trim().as_bytes();
+        if bytes.is_empty() || bytes.len() > 8 {
+            return None;
+        }
+        let mut buf = [0u8; 8];
+        for (dst, &b) in buf.iter_mut().zip(bytes) {
+            *dst = b.to_ascii_lowercase();
+        }
+        match &buf[..bytes.len()] {
+            b"safe" => Some(Self::Safe),
+            b"default" => Some(Self::Default),
+            b"gaming" => Some(Self::Gaming),
+            b"full" => Some(Self::Full),
+            b"max" => Some(Self::Max),
+            b"ultra" => Some(Self::Ultra),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn default_passes(&self) -> u32 {
+        match self {
+            Self::Ultra => 3,
+            Self::Max => 2,
+            _ => 1,
+        }
+    }
+
+    #[inline]
+    pub fn default_hard_trim(&self) -> bool {
+        matches!(self, Self::Max | Self::Ultra)
+    }
+
+    #[inline]
+    pub fn allows_freeze(&self) -> bool {
+        matches!(self, Self::Gaming | Self::Full | Self::Max | Self::Ultra)
+    }
+
+    #[inline]
+    pub fn default_adaptive_drain_ms(&self) -> u64 {
+        match self {
+            Self::Ultra => 1200,
+            Self::Max => 500,
+            Self::Full => 300,
+            Self::Safe | Self::Default | Self::Gaming => 0,
+        }
+    }
+}
+
+impl fmt::Display for CleanPreset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Request parameters for executing a memory cleanup run.
+#[derive(Debug, Clone)]
+pub struct CleanRequest {
+    pub source: String,
+    pub preset_label: String,
+    pub regions: Vec<MemoryRegion>,
+    pub dry_run: bool,
+    pub allow_freeze_regions: bool,
+    pub protect_foreground: bool,
+    pub excluded_processes: Vec<String>,
+    pub trim_min_mb: u64,
+    pub hard_trim: bool,
+    pub passes: u32,
+    pub non_admin_fallback: bool,
+    pub adaptive_drain_ms: u64,
+}
+
+/// Per-region execution telemetry.
+#[derive(Debug, Clone)]
+pub struct CleanStepResult {
+    pub pass: u32,
+    pub region: MemoryRegion,
+    pub region_name: String,
+    pub freeze_risk: bool,
+    pub succeeded: bool,
+    pub skipped: bool,
+    pub duration_ms: u64,
+    pub before_used_bytes: u64,
+    pub after_used_bytes: u64,
+    /// Positive means RAM was freed; negative means system allocated slightly more during this step.
+    pub delta_reclaimed_bytes: i64,
+    pub detail: String,
+}
+
+/// Full report returned by `execute_clean`.
+#[derive(Debug, Clone)]
+pub struct CleanReport {
+    pub timestamp: String,
+    pub source: String,
+    pub preset: String,
+    pub dry_run: bool,
+    pub passes: u32,
+    pub privileges: PrivilegeReport,
+    pub before: MemorySnapshot,
+    pub after: MemorySnapshot,
+    pub physical_reclaimed_bytes: u64,
+    pub standby_reclaimed_bytes: Option<i64>,
+    pub total_duration_ms: u64,
+    pub steps: Vec<CleanStepResult>,
+    pub warnings: Vec<String>,
+}
+
+/// Lightweight `Copy` snapshot cursor carried between consecutive steps and passes
+/// so skipped steps make zero kernel queries and executed steps query only once (after).
+#[derive(Clone, Copy)]
+struct SnapCursor {
+    used_bytes: u64,
+    standby_bytes: Option<u64>,
+    page_size: u64,
+}
+
+impl SnapCursor {
+    #[inline]
+    fn from_snapshot(snap: &MemorySnapshot) -> Self {
+        Self {
+            used_bytes: snap.physical.used_bytes,
+            standby_bytes: snap.page_lists.as_ref().map(|pl| pl.standby_total_bytes),
+            page_size: snap.counts.page_size,
+        }
+    }
+
+    #[inline]
+    fn update_from(&mut self, snap: &MemorySnapshot) {
+        self.used_bytes = snap.physical.used_bytes;
+        self.standby_bytes = snap.page_lists.as_ref().map(|pl| pl.standby_total_bytes);
+    }
+}
+
+/// Execute a multi-stage memory reclamation run with per-step telemetry.
+pub fn execute_clean(req: &CleanRequest) -> Result<CleanReport> {
+    const NON_ADMIN_FALLBACKS: [MemoryRegion; 4] = [
+        MemoryRegion::DnsCache,
+        MemoryRegion::LowPriorityBackground,
+        MemoryRegion::SuspendedApps,
+        MemoryRegion::SmartWorkingSet,
+    ];
+
+    let privileges = enable_all_memory_privileges();
+    let total_start = Instant::now();
+    let before = query_memory_snapshot()?;
+    let mut cursor = SnapCursor::from_snapshot(&before);
+    let mut warnings = Vec::new();
+    let effective_passes = req.passes.max(1);
+
+    let use_fallback = !privileges.is_elevated && req.non_admin_fallback;
+    let fallback_count = if use_fallback {
+        warnings.push(
+            "Not running as Administrator: kernel-level regions require elevation. Falling back to user-space DNS cache, Eco background priority, Suspended Apps, and Smart Working Set trim."
+                .to_string(),
+        );
+        NON_ADMIN_FALLBACKS
+            .iter()
+            .filter(|fb| !req.regions.contains(fb))
+            .count()
+    } else {
+        0
+    };
+
+    let extra_capacity = if effective_passes >= 2 && !req.dry_run {
+        let per_pass = if privileges.is_elevated {
+            if req.allow_freeze_regions { 4 } else { 2 }
+        } else {
+            1
+        };
+        (effective_passes as usize - 1).saturating_mul(per_pass)
+    } else {
+        0
+    };
+    let mut steps = Vec::with_capacity(req.regions.len() + fallback_count + extra_capacity);
+
+    // Pass 1: run all requested regions without cloning `req.regions`
+    for &region in &req.regions {
+        steps.push(execute_region_step(1, region, req, &privileges, &mut cursor));
+    }
+    if use_fallback {
+        for fb in NON_ADMIN_FALLBACKS {
+            if !req.regions.contains(&fb) {
+                steps.push(execute_region_step(1, fb, req, &privileges, &mut cursor));
+            }
+        }
+    }
+
+    // Pass 2..=N: wait for Modified page writer drain (or yield), then perform targeted drain passes
+    // with adaptive early-stop when diminishing returns are reached.
+    let mut executed_passes: u32 = if req.dry_run { effective_passes } else { 1 };
+    if effective_passes >= 2 && !req.dry_run {
+        const EARLY_STOP_PHYS_BYTES: u64 = 16 * 1024 * 1024;
+        const EARLY_STOP_STANDBY_BYTES: u64 = 32 * 1024 * 1024;
+        const ELEVATED_DRAIN_REGIONS: &[MemoryRegion] = &[
+            MemoryRegion::WorkingSet,
+            MemoryRegion::ModifiedList,
+            MemoryRegion::StandbyList,
+            MemoryRegion::CombineMemoryLists,
+        ];
+        const USER_DRAIN_REGIONS: &[MemoryRegion] = &[MemoryRegion::SmartWorkingSet];
+
+        let drain_regions = if privileges.is_elevated {
+            ELEVATED_DRAIN_REGIONS
+        } else {
+            USER_DRAIN_REGIONS
+        };
+
+        if drain_regions
+            .iter()
+            .any(|r| !r.is_freeze_risk() || req.allow_freeze_regions)
+        {
+            let mut prev_pass_start = SnapCursor::from_snapshot(&before);
+
+            for pass in 2..=effective_passes {
+                let prev_phys_freed = prev_pass_start
+                    .used_bytes
+                    .saturating_sub(cursor.used_bytes);
+                let prev_standby_freed = match (prev_pass_start.standby_bytes, cursor.standby_bytes)
+                {
+                    (Some(b), Some(a)) => b.saturating_sub(a),
+                    _ => 0,
+                };
+
+                if prev_phys_freed < EARLY_STOP_PHYS_BYTES
+                    && prev_standby_freed < EARLY_STOP_STANDBY_BYTES
+                {
+                    break;
+                }
+
+                prev_pass_start = cursor;
+
+                if privileges.is_elevated {
+                    if req.adaptive_drain_ms > 0 {
+                        let _ = wait_for_modified_drain(req.adaptive_drain_ms.min(600));
+                    } else {
+                        std::thread::sleep(Duration::from_millis(60));
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+
+                for &region in drain_regions {
+                    if region.is_freeze_risk() && !req.allow_freeze_regions {
+                        continue;
+                    }
+                    steps.push(execute_region_step(
+                        pass,
+                        region,
+                        req,
+                        &privileges,
+                        &mut cursor,
+                    ));
+                }
+
+                executed_passes = pass;
+            }
+        }
+    }
+
+    // Trim RamZero's own working set before capturing the post-clean snapshot
+    crate::winapi::self_trim_footprint();
+
+    let after = if req.dry_run {
+        before.clone()
+    } else {
+        query_memory_snapshot()?
+    };
+
+    let total_duration_ms = total_start.elapsed().as_millis() as u64;
+    let physical_reclaimed_bytes = if req.dry_run {
+        0
+    } else {
+        before
+            .physical
+            .used_bytes
+            .saturating_sub(after.physical.used_bytes)
+    };
+
+    let standby_reclaimed_bytes = if req.dry_run {
+        Some(0)
+    } else {
+        match (&before.page_lists, &after.page_lists) {
+            (Some(b), Some(a)) => {
+                Some(b.standby_total_bytes as i64 - a.standby_total_bytes as i64)
+            }
+            _ => None,
+        }
+    };
+
+    Ok(CleanReport {
+        timestamp: fmt_local_timestamp(),
+        source: req.source.clone(),
+        preset: req.preset_label.clone(),
+        dry_run: req.dry_run,
+        passes: executed_passes,
+        privileges,
+        before,
+        after,
+        physical_reclaimed_bytes,
+        standby_reclaimed_bytes,
+        total_duration_ms,
+        steps,
+        warnings,
+    })
+}
+
+fn skipped_step(
+    pass: u32,
+    region: MemoryRegion,
+    used_bytes: u64,
+    succeeded: bool,
+    detail: &'static str,
+) -> CleanStepResult {
+    CleanStepResult {
+        pass,
+        region,
+        region_name: region.display_name().to_string(),
+        freeze_risk: region.is_freeze_risk(),
+        succeeded,
+        skipped: true,
+        duration_ms: 0,
+        before_used_bytes: used_bytes,
+        after_used_bytes: used_bytes,
+        delta_reclaimed_bytes: 0,
+        detail: detail.to_string(),
+    }
+}
+
+fn execute_region_step(
+    pass: u32,
+    region: MemoryRegion,
+    req: &CleanRequest,
+    privileges: &PrivilegeReport,
+    cursor: &mut SnapCursor,
+) -> CleanStepResult {
+    if region.is_freeze_risk() && !req.allow_freeze_regions {
+        return skipped_step(
+            pass,
+            region,
+            cursor.used_bytes,
+            false,
+            "Skipped (freeze-risk region disabled)",
+        );
+    }
+
+    if region.requires_admin() && !privileges.is_elevated {
+        return skipped_step(
+            pass,
+            region,
+            cursor.used_bytes,
+            false,
+            "Requires Administrator privileges",
+        );
+    }
+
+    if req.dry_run {
+        return skipped_step(
+            pass,
+            region,
+            cursor.used_bytes,
+            true,
+            "Dry-run (would execute)",
+        );
+    }
+
+    let before_used = cursor.used_bytes;
+    let step_start = Instant::now();
+    let mut exec_res = run_single_region(region, req, cursor.page_size);
+
+    // Right after ModifiedList succeeds, adaptively wait for MiModifiedPageWriter to drain
+    // dirty pages into Standby so StandbyList immediately converts them into Free/Zeroed RAM.
+    if region == MemoryRegion::ModifiedList && req.adaptive_drain_ms > 0 {
+        if let Ok(ref mut detail) = exec_res {
+            let drain_budget = if pass == 1 {
+                req.adaptive_drain_ms
+            } else {
+                req.adaptive_drain_ms.min(400)
+            };
+            let drain = wait_for_modified_drain(drain_budget);
+            if drain.settled {
+                let _ = write!(
+                    detail,
+                    " (drained {} in {}ms)",
+                    format_bytes(drain.drained_bytes),
+                    drain.wait_ms
+                );
+            } else {
+                let _ = write!(
+                    detail,
+                    " (drained {} in {}ms, {} remaining)",
+                    format_bytes(drain.drained_bytes),
+                    drain.wait_ms,
+                    format_bytes(drain.final_modified_bytes)
+                );
+            }
+        }
+    }
+
+    let duration_ms = step_start.elapsed().as_millis() as u64;
+    if let Ok(snap_after) = query_memory_snapshot() {
+        cursor.update_from(&snap_after);
+    }
+    let after_used = cursor.used_bytes;
+    let delta = before_used as i64 - after_used as i64;
+
+    let (succeeded, detail) = match exec_res {
+        Ok(detail) => (true, detail),
+        Err(err) => (false, err.to_string()),
+    };
+
+    CleanStepResult {
+        pass,
+        region,
+        region_name: region.display_name().to_string(),
+        freeze_risk: region.is_freeze_risk(),
+        succeeded,
+        skipped: false,
+        duration_ms,
+        before_used_bytes: before_used,
+        after_used_bytes: after_used,
+        delta_reclaimed_bytes: delta,
+        detail,
+    }
+}
+
+fn run_single_region(
+    region: MemoryRegion,
+    req: &CleanRequest,
+    page_size: u64,
+) -> std::result::Result<String, MemError> {
+    match region {
+        MemoryRegion::CombineMemoryLists => {
+            let pages = combine_memory_lists()?;
+            let saved_bytes = (pages as u64).saturating_mul(page_size);
+            Ok(format!(
+                "Combined {} identical page(s) ({})",
+                pages,
+                format_bytes(saved_bytes)
+            ))
+        }
+        MemoryRegion::RegistryCache => {
+            flush_registry_cache()?;
+            Ok("Reconciled & flushed registry cache".to_string())
+        }
+        MemoryRegion::ModifiedFileCache => {
+            let vrep = flush_all_volume_caches()?;
+            let mut out = String::with_capacity(64);
+            let _ = write!(out, "Flushed {} volume(s)", vrep.flushed_count);
+            let mut any_mount = false;
+            for m in vrep
+                .items
+                .iter()
+                .filter(|v| v.flushed)
+                .flat_map(|v| v.mount_points.iter())
+            {
+                out.push_str(if any_mount { ", " } else { " [" });
+                out.push_str(m);
+                any_mount = true;
+            }
+            if any_mount {
+                out.push(']');
+            }
+            let _ = write!(
+                out,
+                ", {} skipped, {} failed",
+                vrep.skipped_count, vrep.failed_count
+            );
+            Ok(out)
+        }
+        MemoryRegion::SystemFileCache => {
+            flush_system_file_cache()?;
+            Ok("Flushed system file cache working set".to_string())
+        }
+        MemoryRegion::DnsCache => {
+            flush_dns_cache()?;
+            Ok("Flushed DNS resolver cache".to_string())
+        }
+        MemoryRegion::LowPriorityBackground => {
+            let rep = lower_background_memory_priority(
+                &req.excluded_processes,
+                req.protect_foreground,
+                req.trim_min_mb.saturating_mul(1024 * 1024),
+                req.dry_run,
+            )?;
+            Ok(format!(
+                "Lowered memory priority on {} background proc(s) ({} skipped, {} denied)",
+                rep.lowered_count, rep.skipped_count, rep.failed_count
+            ))
+        }
+        MemoryRegion::WorkingSet => {
+            execute_memory_list_command(MEMORY_EMPTY_WORKING_SETS, "MemoryEmptyWorkingSets")?;
+            Ok("Emptied global working sets".to_string())
+        }
+        MemoryRegion::SmartWorkingSet => {
+            let trim_opts = TrimOptions {
+                pids: Vec::new(),
+                names: Vec::new(),
+                exclude_names: req.excluded_processes.clone(),
+                protect_foreground: req.protect_foreground,
+                min_ws_bytes: req.trim_min_mb.saturating_mul(1024 * 1024),
+                suspended_only: false,
+                hard_trim: req.hard_trim,
+                passes: 1,
+                dry_run: req.dry_run,
+            };
+            let rep = trim_processes(&trim_opts)?;
+            let mode_note = if req.hard_trim { " [hard]" } else { "" };
+            let mut out = String::with_capacity(96);
+            let _ = write!(
+                out,
+                "Trimmed {} proc(s){}, freed {} WS ({} skipped, {} denied",
+                rep.trimmed_count,
+                mode_note,
+                format_bytes(rep.total_reclaimed_bytes),
+                rep.skipped_count,
+                rep.failed_count,
+            );
+            if req.protect_foreground {
+                if let Some(pid) = rep.foreground_pid {
+                    let _ = write!(out, ", protected FG PID {}", pid);
+                }
+            }
+            out.push(')');
+            Ok(out)
+        }
+        MemoryRegion::SuspendedApps => {
+            let trim_opts = TrimOptions {
+                pids: Vec::new(),
+                names: Vec::new(),
+                exclude_names: req.excluded_processes.clone(),
+                protect_foreground: req.protect_foreground,
+                min_ws_bytes: 0,
+                suspended_only: true,
+                hard_trim: req.hard_trim,
+                passes: 1,
+                dry_run: req.dry_run,
+            };
+            let rep = trim_processes(&trim_opts)?;
+            Ok(format!(
+                "Trimmed {} suspended app(s), freed {} WS ({} skipped, {} denied)",
+                rep.trimmed_count,
+                format_bytes(rep.total_reclaimed_bytes),
+                rep.skipped_count,
+                rep.failed_count
+            ))
+        }
+        MemoryRegion::ModifiedList => {
+            execute_memory_list_command(MEMORY_FLUSH_MODIFIED_LIST, "MemoryFlushModifiedList")?;
+            Ok("Flushed modified page list".to_string())
+        }
+        MemoryRegion::StandbyPriority0 => {
+            execute_memory_list_command(
+                MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST,
+                "MemoryPurgeLowPriorityStandbyList",
+            )?;
+            Ok("Purged priority-0 standby list".to_string())
+        }
+        MemoryRegion::StandbyList => {
+            execute_memory_list_command(MEMORY_PURGE_STANDBY_LIST, "MemoryPurgeStandbyList")?;
+            Ok("Purged standby page list".to_string())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_region_slugs_and_aliases() {
+        for &region in MemoryRegion::all_variants() {
+            assert_eq!(MemoryRegion::from_slug(region.slug()), Some(region));
+        }
+        assert_eq!(MemoryRegion::from_slug("ws"), Some(MemoryRegion::WorkingSet));
+        assert_eq!(
+            MemoryRegion::from_slug("smart-ws"),
+            Some(MemoryRegion::SmartWorkingSet)
+        );
+        assert_eq!(
+            MemoryRegion::from_slug("file-cache"),
+            Some(MemoryRegion::SystemFileCache)
+        );
+        assert_eq!(
+            MemoryRegion::from_slug("vol-cache"),
+            Some(MemoryRegion::ModifiedFileCache)
+        );
+        assert_eq!(MemoryRegion::from_slug("dns"), Some(MemoryRegion::DnsCache));
+        assert_eq!(
+            MemoryRegion::from_slug("low-prio-bg"),
+            Some(MemoryRegion::LowPriorityBackground)
+        );
+        assert_eq!(
+            MemoryRegion::from_slug("eco-mem"),
+            Some(MemoryRegion::LowPriorityBackground)
+        );
+        assert_eq!(
+            MemoryRegion::from_slug("bg-prio"),
+            Some(MemoryRegion::LowPriorityBackground)
+        );
+        assert!(!MemoryRegion::LowPriorityBackground.is_freeze_risk());
+        assert!(!MemoryRegion::LowPriorityBackground.requires_admin());
+        assert_eq!(
+            MemoryRegion::LowPriorityBackground.display_name(),
+            "Background Memory Priority (Eco)"
+        );
+        assert_eq!(MemoryRegion::all_variants().len(), 12);
+        assert_eq!(
+            MemoryRegion::from_slug("suspended"),
+            Some(MemoryRegion::SuspendedApps)
+        );
+        assert_eq!(
+            MemoryRegion::from_slug("modified"),
+            Some(MemoryRegion::ModifiedList)
+        );
+        assert_eq!(
+            MemoryRegion::from_slug("standby"),
+            Some(MemoryRegion::StandbyList)
+        );
+        assert_eq!(
+            MemoryRegion::from_slug("standby-p0"),
+            Some(MemoryRegion::StandbyPriority0)
+        );
+        assert_eq!(
+            MemoryRegion::from_slug("registry"),
+            Some(MemoryRegion::RegistryCache)
+        );
+        assert_eq!(
+            MemoryRegion::from_slug("combine"),
+            Some(MemoryRegion::CombineMemoryLists)
+        );
+        assert_eq!(
+            MemoryRegion::from_slug("  COMBINE-MEMORY-LISTS  "),
+            Some(MemoryRegion::CombineMemoryLists)
+        );
+        assert_eq!(MemoryRegion::from_slug(""), None);
+        assert_eq!(
+            MemoryRegion::from_slug("definitely-not-a-valid-memory-region-slug"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_preset_properties() {
+        assert_eq!(CleanPreset::from_name("max"), Some(CleanPreset::Max));
+        assert_eq!(CleanPreset::from_name("ultra"), Some(CleanPreset::Ultra));
+        assert_eq!(CleanPreset::from_name("  DEFAULT "), Some(CleanPreset::Default));
+        assert_eq!(CleanPreset::from_name(""), None);
+        assert_eq!(CleanPreset::from_name("extremely-long-invalid-preset"), None);
+        assert_eq!(CleanPreset::Ultra.name(), "ultra");
+        assert_eq!(CleanPreset::Ultra.default_passes(), 3);
+        assert!(CleanPreset::Ultra.default_hard_trim());
+        assert!(CleanPreset::Ultra.allows_freeze());
+        assert_eq!(CleanPreset::Ultra.default_adaptive_drain_ms(), 1200);
+        assert_eq!(CleanPreset::Ultra.regions(), MemoryRegion::all_variants());
+
+        assert_eq!(CleanPreset::Max.default_passes(), 2);
+        assert!(CleanPreset::Max.default_hard_trim());
+        assert!(CleanPreset::Max.allows_freeze());
+        assert_eq!(CleanPreset::Max.default_adaptive_drain_ms(), 500);
+
+        assert_eq!(CleanPreset::Full.default_adaptive_drain_ms(), 300);
+        assert_eq!(CleanPreset::Safe.default_adaptive_drain_ms(), 0);
+        assert_eq!(CleanPreset::Default.default_adaptive_drain_ms(), 0);
+        assert_eq!(CleanPreset::Gaming.default_adaptive_drain_ms(), 0);
+
+        assert!(!CleanPreset::Safe.allows_freeze());
+        assert!(!CleanPreset::Default.allows_freeze());
+        assert!(CleanPreset::Gaming.allows_freeze());
+        assert!(CleanPreset::Full.allows_freeze());
+    }
+}
