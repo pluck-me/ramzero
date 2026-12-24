@@ -6,6 +6,8 @@ use std::ptr;
 
 pub const CALLBACK: u32 = WM_APP + 1;
 const ICON_ID: u32 = 1;
+/// Seconds until the tooltip is refreshed although the number on the icon is still the same.
+const TIP_EVERY: u32 = 10;
 
 /// Sentinel pixel turned fully transparent by `into_icon`.
 const CLEAR: u32 = rgb(0xFF, 0x00, 0xFF);
@@ -117,9 +119,32 @@ pub struct Tray {
     badge: (i32, u32, u32),
     /// Balloon that the next update shows: the text, and whether it is a warning.
     pub balloon: Option<(String, bool)>,
+    /// Seconds since the tooltip was refreshed.
+    tip_age: u32,
+    /// Seconds in which the tooltip stays live, because the pointer was over the icon.
+    watched: u32,
 }
 
 impl Tray {
+    /// Asked every second: does the icon need an update? Each one makes Explorer work more than a
+    /// whole second of RamZero does, so a new tooltip that nobody looks at can wait.
+    pub fn due(&mut self, percent: u32, color: u32) -> bool {
+        self.tip_age += 1;
+        let watched = self.watched > 0;
+        self.watched = self.watched.saturating_sub(1);
+        watched
+            || !self.added
+            || (self.badge.1, self.badge.2) != (percent, color)
+            || self.balloon.is_some()
+            || self.tip_age >= TIP_EVERY
+    }
+
+    /// The pointer moves over the icon. Returns whether the tooltip is out of date.
+    pub fn watch(&mut self) -> bool {
+        self.watched = TIP_EVERY;
+        self.tip_age > 0
+    }
+
     /// Add or refresh the icon. The badge is only redrawn when its size, number or
     /// colour changes.
     pub fn update(&mut self, hwnd: Handle, size: i32, percent: u32, color: u32, tip: &str) {
@@ -128,6 +153,7 @@ impl Tray {
         if hangs(taskbar(), 100) {
             return;
         }
+        self.tip_age = 0;
         let badge = (size, percent, color);
         let mut retired = None;
         if self.icon.is_none() || self.badge != badge {
@@ -216,6 +242,43 @@ mod tests {
         let mut empty = [0xFFFFu16; 4];
         copy_wide(&mut empty, "");
         assert_eq!(empty[0], 0);
+    }
+
+    #[test]
+    fn explorer_is_only_called_for_news_or_a_watched_tooltip() {
+        let mut tray = Tray {
+            added: true,
+            badge: (16, 50, COLOR),
+            ..Tray::default()
+        };
+        const COLOR: u32 = 7;
+        // Seconds out of `count` in which the icon is updated.
+        let updates = |tray: &mut Tray, percent, count| {
+            let mut updates = Vec::new();
+            for second in 1..=count {
+                if tray.due(percent, COLOR) {
+                    updates.push(second);
+                    tray.tip_age = 0;
+                    tray.badge.1 = percent;
+                    tray.balloon = None;
+                }
+            }
+            updates
+        };
+        assert_eq!(updates(&mut tray, 50, 25), [10, 20]);
+        assert_eq!(updates(&mut tray, 51, 9), [1]);
+
+        assert!(tray.watch());
+        assert_eq!(updates(&mut tray, 51, 15), Vec::from_iter(1..=10));
+        // One more move in the second of an update finds a fresh tooltip.
+        tray.tip_age = 0;
+        assert!(!tray.watch());
+        tray.watched = 0;
+
+        tray.balloon = Some((String::new(), false));
+        assert_eq!(updates(&mut tray, 51, 5), [1]);
+        tray.reset();
+        assert!(tray.due(51, COLOR) && tray.due(51, COLOR));
     }
 
     #[test]
