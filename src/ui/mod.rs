@@ -19,6 +19,7 @@ use crate::history::HistoryStore;
 use crate::winapi::elevate::relaunch_exe_elevated_detached;
 use crate::winapi::memory::{query_memory_snapshot, MemorySnapshot};
 use crate::winapi::memory_pressure::{analyze_memory_health, analyze_with_snapshot};
+use crate::winapi::nt_ext::EcoLedger;
 use crate::winapi::privileges::is_elevated;
 use crate::winapi::processes::ProcessScanner;
 use crate::winapi::scheduler::{gui_task_installed, install_gui_task, uninstall_gui_task};
@@ -184,6 +185,7 @@ struct App {
     scanner: ProcessScanner,
     ticks: u32,
     auto: AutoClean,
+    eco: EcoLedger,
     cleaning: bool,
     /// A message box of ours is open; ignore further requests from the user.
     modal: bool,
@@ -214,7 +216,7 @@ struct Handoff {
     /// Window to notify, 0 once it is gone. The thread holds the lock while it writes the history
     /// and posts, so it can neither reach a recycled handle nor be killed halfway through a write.
     window: usize,
-    outcome: Option<Outcome>,
+    outcome: Option<(Outcome, EcoLedger)>,
 }
 
 static HANDOFF: Mutex<Handoff> = Mutex::new(Handoff {
@@ -524,6 +526,7 @@ impl App {
 fn on_tick() {
     let Some((auto, stranded)) = with(|app| {
         app.ticks = app.ticks.wrapping_add(1);
+        app.eco.restore_foreground();
         app.sample(false);
         app.update_tray();
         if app.ticks <= HOTKEY_TRIES {
@@ -567,7 +570,8 @@ fn start_clean(what: CleanWhat) {
     invalidate();
 
     let worker = std::thread::Builder::new().spawn(move || {
-        let outcome = execute_clean(&request).map_err(|e| e.to_string());
+        let mut eco = EcoLedger::default();
+        let outcome = execute_clean(&request, Some(&mut eco)).map_err(|e| e.to_string());
         let mut handoff = handoff();
         if handoff.window == 0 {
             return;
@@ -575,26 +579,27 @@ fn start_clean(what: CleanWhat) {
         if let (Ok(report), Some(max_entries)) = (&outcome, history) {
             let _ = HistoryStore::open(max_entries).append(report);
         }
-        handoff.outcome = Some(outcome);
+        handoff.outcome = Some((outcome, eco));
         unsafe {
             PostMessageW(handoff.window as Handle, WM_APP_CLEAN_DONE, 0, 0);
         }
     });
     // Starting a thread can fail when memory is exhausted, which is when people clean it.
     if let Err(e) = worker {
-        finish_clean(Err(e.to_string()));
+        finish_clean(Err(e.to_string()), EcoLedger::default());
     }
 }
 
 fn on_clean_done() {
     let outcome = handoff().outcome.take();
-    if let Some(outcome) = outcome {
-        finish_clean(outcome);
+    if let Some((outcome, eco)) = outcome {
+        finish_clean(outcome, eco);
     }
 }
 
-fn finish_clean(outcome: Outcome) {
+fn finish_clean(outcome: Outcome, eco: EcoLedger) {
     with(|app| {
+        app.eco.absorb(eco);
         app.cleaning = false;
         app.auto.cleaned(Instant::now());
         let (message, warning) = match outcome {
@@ -1430,11 +1435,18 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
         WM_DESTROY => {
             KillTimer(owner, TIMER_ID);
             // Waits for a history write in progress; a clean that ends later is dropped.
-            handoff().window = 0;
+            let unread = {
+                let mut handoff = handoff();
+                handoff.window = 0;
+                handoff.outcome.take()
+            };
+            drop(unread);
             with(|app| {
                 app.remember_position();
                 app.save_prefs();
                 app.tray.remove(app.hwnd);
+                // The app state itself is never dropped, so restore lowered priorities here.
+                app.eco = EcoLedger::default();
                 if app.hotkey {
                     UnregisterHotKey(app.hwnd, HOTKEY_ID);
                     app.hotkey = false;
@@ -1601,6 +1613,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
         scanner: ProcessScanner::new(),
         ticks: 0,
         auto: AutoClean::new(Instant::now()),
+        eco: EcoLedger::default(),
         cleaning: false,
         modal: false,
         elevating: false,

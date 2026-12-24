@@ -1220,8 +1220,8 @@ OPTIONS:
   -r, --regions <CSV>           Explicit comma-separated regions (overrides --preset):
                                   combine-memory-lists, registry-cache, modified-file-cache,
                                   system-file-cache, dns-cache, working-set, smart-working-set,
-                                  suspended-apps, low-prio-bg, modified-list, standby-priority0,
-                                  standby-list
+                                  suspended-apps, modified-list, standby-priority0, standby-list,
+                                  low-prio-bg (only in watch, daemon and the tray app)
       --allow-freeze            Allow freeze-prone regions (standby-list, modified-list)
       --protect-foreground      Protect currently focused foreground window from trimming
       --no-protect-foreground   Do not protect foreground window (overrides config)

@@ -7,6 +7,7 @@ use crate::engine::{execute_clean, CleanPreset, CleanReport, CleanRequest, Memor
 use crate::error::Result;
 use crate::history::HistoryStore;
 use crate::winapi::memory::{query_memory_snapshot, MemorySnapshot};
+use crate::winapi::nt_ext::EcoLedger;
 use crate::winapi::privileges::enable_all_memory_privileges;
 use crate::winapi::processes::{find_running_matching_with, ProcessScanner};
 use crate::winapi::{get_self_memory_bytes, self_trim_footprint};
@@ -69,6 +70,7 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
 
     // Single reusable process scanner across the lifetime of the daemon.
     let mut scanner = ProcessScanner::new();
+    let mut eco = EcoLedger::default();
 
     // Immediately shed startup working-set pages so resident footprint starts < 1 MiB.
     self_trim_footprint();
@@ -112,7 +114,7 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
             Err(e) => {
                 on_event(DaemonEvent::Error(e.to_string()));
                 self_trim_footprint();
-                sleep_interruptible(poll, &running);
+                sleep_interruptible(poll, &running, &mut eco);
                 continue;
             }
         };
@@ -150,7 +152,7 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
                     last_pause_notified = true;
                 }
                 self_trim_footprint();
-                sleep_interruptible(poll, &running);
+                sleep_interruptible(poll, &running, &mut eco);
                 continue;
             }
             last_pause_notified = false;
@@ -306,7 +308,7 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
                 adaptive_drain_ms,
             };
 
-            let result = execute_clean(&req);
+            let result = execute_clean(&req, Some(&mut eco));
             // Back off after a failure too, or a persistent error would retry on every poll.
             let done_at = Instant::now();
             last_clean = Some(done_at);
@@ -336,7 +338,7 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
 
         // Shed any pages faulted in during this poll tick before sleeping.
         self_trim_footprint();
-        sleep_interruptible(poll, &running);
+        sleep_interruptible(poll, &running, &mut eco);
     }
 
     on_event(DaemonEvent::Stopped);
@@ -384,10 +386,13 @@ fn build_daemon_source(reason: &str) -> String {
     source
 }
 
-fn sleep_interruptible(total: Duration, running: &AtomicBool) {
+/// Sleep until the next poll. An app at Eco priority is restored as soon as the user switches to
+/// it, however long the poll interval is.
+fn sleep_interruptible(total: Duration, running: &AtomicBool, eco: &mut EcoLedger) {
     const STEP: Duration = Duration::from_millis(200);
     let mut elapsed = Duration::ZERO;
     while elapsed < total && running.load(Ordering::Relaxed) {
+        eco.restore_foreground();
         let remaining = total.saturating_sub(elapsed);
         let s = remaining.min(STEP);
         thread::sleep(s);
@@ -490,8 +495,9 @@ mod tests {
     #[test]
     fn sleep_is_cut_short_when_stopped() {
         let start = Instant::now();
-        sleep_interruptible(Duration::from_secs(u64::MAX), &AtomicBool::new(false));
-        sleep_interruptible(Duration::from_millis(20), &AtomicBool::new(true));
+        let mut eco = EcoLedger::default();
+        sleep_interruptible(Duration::from_secs(u64::MAX), &AtomicBool::new(false), &mut eco);
+        sleep_interruptible(Duration::from_millis(20), &AtomicBool::new(true), &mut eco);
         let elapsed = start.elapsed();
         assert!(elapsed >= Duration::from_millis(20) && elapsed < Duration::from_secs(5));
     }

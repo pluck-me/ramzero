@@ -11,7 +11,9 @@ use crate::winapi::nt::{
     flush_system_file_cache, MEMORY_EMPTY_WORKING_SETS, MEMORY_FLUSH_MODIFIED_LIST,
     MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST, MEMORY_PURGE_STANDBY_LIST,
 };
-use crate::winapi::nt_ext::{lower_background_memory_priority, wait_for_modified_drain};
+use crate::winapi::nt_ext::{
+    lower_background_memory_priority, wait_for_modified_drain, EcoLedger,
+};
 use crate::winapi::privileges::{enable_all_memory_privileges, PrivilegeReport};
 use crate::winapi::processes::{trim_processes, TrimOptions};
 use crate::winapi::volumes::flush_all_volume_caches;
@@ -35,7 +37,8 @@ pub enum MemoryRegion {
     SystemFileCache,
     /// Flush Windows DNS Client Resolver Cache (no Admin required)
     DnsCache,
-    /// Lower memory priority of background processes to Eco (no Admin required for user apps)
+    /// Lower memory priority of background processes to Eco until they are used again
+    /// (no Admin required for user apps)
     LowPriorityBackground,
     /// Kernel-wide working set empty (all processes)
     WorkingSet,
@@ -472,10 +475,12 @@ fn drain_regions(
 }
 
 /// Execute a multi-stage memory reclamation run with per-step telemetry.
-pub fn execute_clean(req: &CleanRequest) -> Result<CleanReport> {
-    const NON_ADMIN_FALLBACKS: [MemoryRegion; 4] = [
+///
+/// `eco` receives the processes that `LowPriorityBackground` lowers. A caller that exits right
+/// after the run cannot restore them later and passes `None`, which skips that region.
+pub fn execute_clean(req: &CleanRequest, mut eco: Option<&mut EcoLedger>) -> Result<CleanReport> {
+    const NON_ADMIN_FALLBACKS: [MemoryRegion; 3] = [
         MemoryRegion::DnsCache,
-        MemoryRegion::LowPriorityBackground,
         MemoryRegion::SuspendedApps,
         MemoryRegion::SmartWorkingSet,
     ];
@@ -490,7 +495,7 @@ pub fn execute_clean(req: &CleanRequest) -> Result<CleanReport> {
     let use_fallback = !privileges.is_elevated && req.non_admin_fallback;
     let fallback_count = if use_fallback {
         warnings.push(
-            "Not running as Administrator: kernel-level regions require elevation. Falling back to user-space DNS cache, Eco background priority, Suspended Apps, and Smart Working Set trim."
+            "Not running as Administrator: kernel-level regions require elevation. Falling back to user-space DNS cache, Suspended Apps, and Smart Working Set trim."
                 .to_string(),
         );
         NON_ADMIN_FALLBACKS
@@ -517,12 +522,13 @@ pub fn execute_clean(req: &CleanRequest) -> Result<CleanReport> {
 
     // Pass 1: run all requested regions without cloning `req.regions`
     for &region in &req.regions {
-        steps.push(execute_region_step(1, region, req, &privileges, &mut cursor));
+        let eco = eco.as_deref_mut();
+        steps.push(execute_region_step(1, region, req, &privileges, &mut cursor, eco));
     }
     if use_fallback {
         for fb in NON_ADMIN_FALLBACKS {
             if !req.regions.contains(&fb) {
-                steps.push(execute_region_step(1, fb, req, &privileges, &mut cursor));
+                steps.push(execute_region_step(1, fb, req, &privileges, &mut cursor, None));
             }
         }
     }
@@ -570,6 +576,7 @@ pub fn execute_clean(req: &CleanRequest) -> Result<CleanReport> {
                     req,
                     &privileges,
                     &mut cursor,
+                    None,
                 ));
             }
 
@@ -651,6 +658,7 @@ fn execute_region_step(
     req: &CleanRequest,
     privileges: &PrivilegeReport,
     cursor: &mut SnapCursor,
+    eco: Option<&mut EcoLedger>,
 ) -> CleanStepResult {
     if region.is_freeze_risk() && !req.allow_freeze_regions {
         return skipped_step(
@@ -672,6 +680,16 @@ fn execute_region_step(
         );
     }
 
+    if region == MemoryRegion::LowPriorityBackground && eco.is_none() {
+        return skipped_step(
+            pass,
+            region,
+            cursor.used_bytes,
+            false,
+            "Only in watch, daemon and the tray app, which restore it later",
+        );
+    }
+
     if req.dry_run {
         return skipped_step(
             pass,
@@ -684,7 +702,7 @@ fn execute_region_step(
 
     let before_used = cursor.used_bytes;
     let step_start = Instant::now();
-    let mut exec_res = run_single_region(region, req, cursor.page_size);
+    let mut exec_res = run_single_region(region, req, cursor.page_size, eco);
 
     // Right after ModifiedList succeeds, adaptively wait for MiModifiedPageWriter to drain
     // dirty pages into Standby so StandbyList immediately converts them into Free/Zeroed RAM.
@@ -746,6 +764,7 @@ fn run_single_region(
     region: MemoryRegion,
     req: &CleanRequest,
     page_size: u64,
+    eco: Option<&mut EcoLedger>,
 ) -> std::result::Result<String, MemError> {
     match region {
         MemoryRegion::CombineMemoryLists => {
@@ -799,7 +818,7 @@ fn run_single_region(
                 &req.excluded_processes,
                 req.protect_foreground,
                 req.trim_min_mb.saturating_mul(1024 * 1024),
-                req.dry_run,
+                eco.unwrap_or(&mut EcoLedger::default()),
             )?;
             Ok(format!(
                 "Lowered memory priority on {} background proc(s) ({} skipped, {} denied)",
@@ -1055,7 +1074,7 @@ mod tests {
             non_admin_fallback: false,
             adaptive_drain_ms: 0,
         };
-        let mut report = execute_clean(&req).unwrap();
+        let mut report = execute_clean(&req, None).unwrap();
         assert!(report.ensure_any_succeeded().is_ok(), "dry run");
 
         // `(skipped, succeeded)` for each of the three steps.
@@ -1097,7 +1116,8 @@ mod tests {
             non_admin_fallback: true,
             adaptive_drain_ms: u64::MAX,
         };
-        let report = execute_clean(&req).unwrap();
+        let mut eco = EcoLedger::default();
+        let report = execute_clean(&req, Some(&mut eco)).unwrap();
         assert_eq!(report.passes, MAX_PASSES);
         assert_eq!(report.steps.len(), 12);
         assert!(report

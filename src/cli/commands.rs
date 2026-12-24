@@ -898,7 +898,7 @@ pub fn cmd_clean(args: &CleanArgs, cfg: &AppConfig, use_color: bool) -> Result<(
         adaptive_drain_ms: args.adaptive_drain_ms.unwrap_or(default_adaptive_drain_ms),
     };
 
-    let report = execute_clean(&req)?;
+    let report = execute_clean(&req, None)?;
     // Returned only after the report is printed, so the details are never lost.
     let outcome = report.ensure_any_succeeded();
 
@@ -2684,7 +2684,7 @@ mod tests {
 
     #[test]
     fn clean_health_and_history_json_survive_extreme_values() {
-        let mut report = execute_clean(&CleanRequest {
+        let request = CleanRequest {
             source: WEIRD.to_string(),
             preset_label: WEIRD.to_string(),
             regions: vec![MemoryRegion::DnsCache],
@@ -2697,8 +2697,8 @@ mod tests {
             passes: 1,
             non_admin_fallback: false,
             adaptive_drain_ms: 0,
-        })
-        .unwrap();
+        };
+        let mut report = execute_clean(&request, None).unwrap();
         report.steps[0].delta_reclaimed_bytes = i64::MIN;
         report.steps[0].detail = WEIRD.to_string();
         report.standby_reclaimed_bytes = Some(-4096);

@@ -16,6 +16,7 @@ use crate::winapi::memory::{query_memory_snapshot, MemorySnapshot};
 use crate::winapi::memory_pressure::{
     analyze_with_snapshot, MemoryHealthReport, PressureSeverity,
 };
+use crate::winapi::nt_ext::EcoLedger;
 use crate::winapi::privileges::enable_all_memory_privileges;
 use crate::winapi::processes::{ProcessMemoryInfo, ProcessScanner};
 use crate::winapi::{
@@ -118,6 +119,7 @@ pub fn cmd_watch(args: &WatchArgs, cfg: &AppConfig, use_color: bool) -> Result<(
     let mut frame = String::with_capacity(4096);
     let mut screen = String::with_capacity(4096);
     let mut scanner = ProcessScanner::new();
+    let mut eco = EcoLedger::default();
 
     let refresh = Duration::from_millis(args.interval_ms.max(250));
     // `None` requests a sample right away, even while paused.
@@ -144,6 +146,7 @@ pub fn cmd_watch(args: &WatchArgs, cfg: &AppConfig, use_color: bool) -> Result<(
     }
 
     while running.load(Ordering::Relaxed) {
+        eco.restore_foreground();
         if last_tick.is_none_or(|t| !paused && t.elapsed() >= refresh) {
             last_tick = Some(Instant::now());
             let sample = query_memory_snapshot();
@@ -234,7 +237,7 @@ pub fn cmd_watch(args: &WatchArgs, cfg: &AppConfig, use_color: bool) -> Result<(
                 }
                 Key::Char(c) => {
                     if let Some(preset) = hotkey_preset(c) {
-                        banner_msg = Some(Cow::Owned(run_inline_clean(preset, cfg)));
+                        banner_msg = Some(Cow::Owned(run_inline_clean(preset, cfg, &mut eco)));
                         last_tick = None;
                         force_redraw = true;
                         if drain_pending_keys(|| poll_key(0)) {
@@ -250,7 +253,7 @@ pub fn cmd_watch(args: &WatchArgs, cfg: &AppConfig, use_color: bool) -> Result<(
     Ok(())
 }
 
-fn run_inline_clean(preset: CleanPreset, cfg: &AppConfig) -> String {
+fn run_inline_clean(preset: CleanPreset, cfg: &AppConfig, eco: &mut EcoLedger) -> String {
     let req = CleanRequest {
         source: "watch".to_string(),
         preset_label: preset.name().to_string(),
@@ -266,7 +269,7 @@ fn run_inline_clean(preset: CleanPreset, cfg: &AppConfig) -> String {
         adaptive_drain_ms: preset.default_adaptive_drain_ms(),
     };
 
-    match execute_clean(&req) {
+    match execute_clean(&req, Some(eco)) {
         Ok(rep) => {
             if cfg.general.log_history {
                 let store = HistoryStore::open(cfg.general.max_history_entries);
