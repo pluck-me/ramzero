@@ -14,6 +14,8 @@
 
 ## Usage
 
+Download prebuilt binaries from [Releases](https://github.com/pluck-me/ramzero/releases), or [build from source](#build).
+
 ```powershell
 ramzero-gui.exe                 # tray app and compact window (F2 settings, Ctrl+F1 clean)
 ramzero status                  # show memory usage

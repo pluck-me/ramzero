@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binaries
+        run: cargo build --release --locked
+
+      - name: Package release archive & checksums
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $stage = "release-stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target\release\ramzero.exe $stage\
+          Copy-Item target\release\ramzero-gui.exe $stage\
+          Copy-Item LICENSE $stage\
+          Copy-Item README.md $stage\
+
+          $zip = "ramzero-$tag-x86_64-windows.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+
+          $artifacts = @(
+            $zip,
+            "target\release\ramzero.exe",
+            "target\release\ramzero-gui.exe"
+          )
+          $lines = foreach ($path in $artifacts) {
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $path).Hash.ToLowerInvariant()
+            $name = Split-Path -Leaf $path
+            "$hash  $name"
+          }
+          $lines | Set-Content -Encoding ascii -Path SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$env:GITHUB_REF_NAME" `
+            "ramzero-$env:GITHUB_REF_NAME-x86_64-windows.zip" `
+            "target\release\ramzero.exe" `
+            "target\release\ramzero-gui.exe" `
+            "SHA256SUMS.txt" `
+            --title "RamZero $env:GITHUB_REF_NAME" `
+            --generate-notes
