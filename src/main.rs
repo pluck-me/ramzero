@@ -11,13 +11,14 @@ use ramzero::winapi::elevate::{
     relaunch_elevated, relaunch_elevated_detached, relaunch_exe_elevated_detached, SW_SHOWNORMAL,
 };
 use ramzero::winapi::enable_vt_mode;
+use ramzero::winapi::output_pipe::open_output_pipe;
 use ramzero::winapi::privileges::is_elevated;
 use ramzero::winapi::stop_event::StopEvent;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::Write;
 use std::os::windows::io::IntoRawHandle;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
@@ -30,10 +31,10 @@ extern "system" {
     fn FreeConsole() -> i32;
 }
 
-/// Send stdout and stderr to `path`. The handle is deliberately never closed: the standard
+/// Send stdout and stderr to `output`. The handle is deliberately never closed: the standard
 /// library still flushes stdout through it after `main` returns.
-fn redirect_stdio_to_file(path: &Path) -> std::io::Result<()> {
-    let raw = File::create(path)?.into_raw_handle();
+fn redirect_stdio(output: File) -> std::io::Result<()> {
+    let raw = output.into_raw_handle();
     for std_handle in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
         if unsafe { SetStdHandle(std_handle, raw) } == 0 {
             return Err(std::io::Error::last_os_error());
@@ -64,14 +65,15 @@ fn exit_code(result: ramzero::error::Result<()>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("Error: {}", e);
+            // `eprintln!` panics when the process that started this elevated copy is gone.
+            let _ = writeln!(std::io::stderr(), "Error: {e}");
             ExitCode::FAILURE
         }
     }
 }
 
 /// Whether `error` is already told by the JSON report on stdout. In an elevated copy stderr
-/// goes to the same capture file, where an extra line would leave the caller with invalid JSON.
+/// goes to the same pipe, where an extra line would leave the caller with invalid JSON.
 fn is_reported_as_json(error: &MemError, command: Option<&Commands>, captured: bool) -> bool {
     captured
         && match (error, command) {
@@ -117,9 +119,9 @@ fn elevated_args(mut args: Vec<String>, no_color: bool) -> Vec<String> {
 }
 
 /// Whether to tell about mistakes in the config. An elevated copy stays quiet: its stderr goes into
-/// the same file as its JSON, and the process that started it has told already.
+/// the same pipe as its JSON, and the process that started it has told already.
 fn reports_config_mistakes(cli: &Cli) -> bool {
-    cli.out_file.is_none() && !tolerates_broken_config(cli.command.as_ref())
+    !cli.is_captured() && !tolerates_broken_config(cli.command.as_ref())
 }
 
 fn load_config(cli: &Cli) -> ramzero::error::Result<(AppConfig, PathBuf)> {
@@ -141,9 +143,15 @@ fn main() -> ExitCode {
         Err(e) => return exit_code(Err(e)),
     };
 
-    // The elevated child of `--elevate` hands its output back through `--out-file`.
-    if let Some(path) = cli.out_file.as_deref() {
-        if let Err(e) = redirect_stdio_to_file(path) {
+    // The elevated child of `--elevate` hands its output back through `--out-pipe`. If the user
+    // also wants an `--out-file`, the process that started the child writes it.
+    if let Some(id) = cli.out_pipe {
+        if let Err(e) = open_output_pipe(id).and_then(redirect_stdio) {
+            eprintln!("Error: failed to open the output pipe: {e}");
+            return ExitCode::FAILURE;
+        }
+    } else if let Some(path) = cli.out_file.as_deref() {
+        if let Err(e) = File::create(path).and_then(redirect_stdio) {
             eprintln!(
                 "Error: failed to open output capture file '{}': {}",
                 path.display(),
@@ -204,14 +212,14 @@ fn main() -> ExitCode {
             AppConfig::resolve_path(cli.config.as_deref()),
         ),
         Err(e) => {
-            eprintln!("Configuration error: {}", e);
+            let _ = writeln!(std::io::stderr(), "Configuration error: {e}");
             let _ = std::io::stdout().flush();
             let _ = std::io::stderr().flush();
             return ExitCode::FAILURE;
         }
     };
 
-    let use_color = (vt_ok || cli.out_file.is_some())
+    let use_color = (vt_ok || cli.is_captured())
         && !cli.no_color
         && cfg.display.color
         && std::env::var_os("NO_COLOR").is_none();
@@ -234,7 +242,7 @@ fn main() -> ExitCode {
     };
 
     let code = match res {
-        Err(ref e) if is_reported_as_json(e, cli.command.as_ref(), cli.out_file.is_some()) => {
+        Err(ref e) if is_reported_as_json(e, cli.command.as_ref(), cli.is_captured()) => {
             ExitCode::FAILURE
         }
         res => exit_code(res),
@@ -314,7 +322,11 @@ mod tests {
         for told in [&["status", "--json"][..], &["config", "show"], &["-E", "clean"], &[]] {
             assert!(reports_config_mistakes(&cli(told)), "{told:?}");
         }
-        for quiet in [&["--out-file", "x", "status", "--json"][..], &["config", "init"]] {
+        for quiet in [
+            &["--out-file", "x", "status", "--json"][..],
+            &["--out-pipe", "1", "status", "--json"],
+            &["config", "init"],
+        ] {
             assert!(!reports_config_mistakes(&cli(quiet)), "{quiet:?}");
         }
     }

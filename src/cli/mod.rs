@@ -10,6 +10,8 @@ use std::fmt::Write as FmtWrite;
 use std::path::PathBuf;
 
 /// Result of parsing command-line arguments.
+// There is one value per start, so boxing would only add an allocation.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum ParseOutcome {
     /// Execute the parsed CLI command.
@@ -26,6 +28,7 @@ pub struct Cli {
     pub no_color: bool,
     pub elevate: bool,
     pub out_file: Option<PathBuf>,
+    pub out_pipe: Option<u128>,
     pub command: Option<Commands>,
 }
 
@@ -236,9 +239,15 @@ struct GlobalOpts {
     no_color: bool,
     elevate: bool,
     out_file: Option<PathBuf>,
+    out_pipe: Option<u128>,
 }
 
 impl Cli {
+    /// Whether stdout and stderr go to the same file or pipe.
+    pub fn is_captured(&self) -> bool {
+        self.out_file.is_some() || self.out_pipe.is_some()
+    }
+
     /// Command-line arguments without the program name. Unlike `std::env::args()`, arguments
     /// that are not valid Unicode are an error instead of a panic.
     pub fn env_args() -> Result<Vec<String>> {
@@ -289,6 +298,7 @@ impl Cli {
                 no_color: globals.no_color,
                 elevate: globals.elevate,
                 out_file: globals.out_file,
+                out_pipe: globals.out_pipe,
                 command: None,
             }));
         }
@@ -350,6 +360,7 @@ impl Cli {
             no_color: globals.no_color,
             elevate: globals.elevate,
             out_file: globals.out_file,
+            out_pipe: globals.out_pipe,
             command: Some(command),
         }))
     }
@@ -430,7 +441,8 @@ fn ensure_no_inline_value(flag: &str, inline: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Try to consume a global option (`--config`, `--no-color`, `--elevate`/`-E`, `--out-file`).
+/// Try to consume a global option (`--config`, `--no-color`, `--elevate`/`-E`, `--out-file`,
+/// `--out-pipe`).
 fn try_parse_global(args: &[String], idx: &mut usize, globals: &mut GlobalOpts) -> Result<bool> {
     let (flag, inline) = split_flag(&args[*idx]);
     match flag {
@@ -454,6 +466,14 @@ fn try_parse_global(args: &[String], idx: &mut usize, globals: &mut GlobalOpts) 
         "--out-file" => {
             let v = take_value(flag, inline, args, idx)?;
             globals.out_file = Some(PathBuf::from(v));
+            Ok(true)
+        }
+        "--out-pipe" => {
+            let v = take_value(flag, inline, args, idx)?;
+            let id = u128::from_str_radix(v, 16).map_err(|_| {
+                MemError::InvalidInput(format!("Invalid number '{v}' for '{flag}'"))
+            })?;
+            globals.out_pipe = Some(id);
             Ok(true)
         }
         _ => Ok(false),
@@ -1490,6 +1510,15 @@ mod tests {
                 }
             }
             _ => panic!("expected Run outcome"),
+        }
+    }
+
+    #[test]
+    fn out_pipe_takes_a_number_and_no_path() {
+        let out = Cli::parse_slice(&vec_args(&["--out-pipe", "2a", "status"])).unwrap();
+        assert!(matches!(out, ParseOutcome::Run(Cli { out_pipe: Some(0x2a), .. })));
+        for path in [r"\\.\pipe\x", r"..\..\C:\x.txt", "x.txt"] {
+            assert!(error_for(&["--out-pipe", path, "status"]).contains("Invalid number"));
         }
     }
 
