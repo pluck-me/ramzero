@@ -243,16 +243,28 @@ impl AppConfig {
         portable_exe_dir().unwrap_or_else(env_data_dir)
     }
 
-    pub fn load(override_path: Option<&Path>) -> Result<(Self, PathBuf)> {
+    /// Returns the config, its path, and what the user should know about that file: parts of it
+    /// that have no effect, or that it does not exist although it was asked for.
+    pub fn load(override_path: Option<&Path>) -> Result<(Self, PathBuf, Vec<String>)> {
         let path = Self::resolve_path(override_path);
-        let raw = match fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Self::default(), path)),
-            Err(e) => return Err(e.into()),
+        let mut warnings = Vec::new();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if override_path.is_some() {
+                    warnings.push("file not found, using the default settings".to_string());
+                }
+                return Ok((Self::default(), path, warnings));
+            }
+            Err(e) => {
+                let named = format!("{}: {e}", path.display());
+                return Err(std::io::Error::new(e.kind(), named).into());
+            }
         };
-        let cfg = Self::from_toml(&raw)
+        let cfg = decode_text(bytes)
+            .and_then(|raw| Self::parse(&raw, &mut warnings))
             .map_err(|e| MemError::Parse(format!("Failed to parse {}: {}", path.display(), e)))?;
-        Ok((cfg, path))
+        Ok((cfg, path, warnings))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -405,10 +417,16 @@ impl AppConfig {
     /// Parse configuration from TOML text with zero external dependencies.
     /// Missing keys inherit defaults; unknown keys are ignored for forward compatibility.
     pub fn from_toml(raw: &str) -> Result<Self> {
+        Self::parse(raw, &mut Vec::new())
+    }
+
+    /// [`Self::from_toml`] that also lists the ignored keys and sections in `warnings`.
+    fn parse(raw: &str, warnings: &mut Vec<String>) -> Result<Self> {
         let mut cfg = Self::default();
         let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         let mut lines = text.lines().enumerate();
         let mut section = Section::None;
+        let mut section_name = "";
         let mut multi_buf = String::new();
 
         while let Some((idx, raw_line)) = lines.next() {
@@ -425,7 +443,11 @@ impl AppConfig {
                         line_no, stripped
                     )));
                 }
-                section = Section::parse(stripped[1..stripped.len() - 1].trim());
+                section_name = stripped[1..stripped.len() - 1].trim();
+                section = Section::parse(section_name);
+                if section == Section::Unknown {
+                    warnings.push(format!("line {line_no}: unknown section [{section_name}]"));
+                }
                 continue;
             }
 
@@ -468,7 +490,13 @@ impl AppConfig {
                 first_val
             };
 
-            apply_kv(&mut cfg, section, key, val, line_no)?;
+            let known = apply_kv(&mut cfg, section, key, val, line_no)?;
+            match section {
+                Section::None => warnings.push(format!("line {line_no}: '{key}' is not in a section")),
+                Section::Unknown => {}
+                _ if known => {}
+                _ => warnings.push(format!("line {line_no}: unknown key '{key}' in [{section_name}]")),
+            }
         }
 
         Ok(cfg)
@@ -513,16 +541,17 @@ fn lower_ascii_stack<'a>(s: &str, buf: &'a mut [u8; 32]) -> Option<&'a str> {
     std::str::from_utf8(&buf[..s.len()]).ok()
 }
 
+/// Set the value of one key. Returns whether `section` has such a key.
 fn apply_kv(
     cfg: &mut AppConfig,
     section: Section,
     raw_key: &str,
     val: &str,
     line_no: usize,
-) -> Result<()> {
+) -> Result<bool> {
     let mut key_buf = [0u8; 32];
     let Some(key) = lower_ascii_stack(raw_key, &mut key_buf) else {
-        return Ok(());
+        return Ok(false);
     };
 
     match (section, key) {
@@ -559,7 +588,11 @@ fn apply_kv(
             cfg.daemon.poll_interval_secs = parse_u64(val, key, line_no)?;
         }
         (Section::Daemon, "ram_threshold_percent") => {
-            cfg.daemon.ram_threshold_percent = parse_opt_f64(val, key, line_no)?;
+            cfg.daemon.ram_threshold_percent = match parse_opt_f64(val, key, line_no)? {
+                // The same range as `--threshold`. 0 turns the trigger off, like "none".
+                Some(v) if v != 0.0 => Some(parse_percent(val, key, line_no, 1.0)?),
+                off => off,
+            };
         }
         (Section::Daemon, "standby_threshold_mb") => {
             cfg.daemon.standby_threshold_mb = parse_opt_u64(val, key, line_no)?;
@@ -574,7 +607,7 @@ fn apply_kv(
             cfg.daemon.cooldown_secs = parse_u64(val, key, line_no)?;
         }
         (Section::Daemon, "hysteresis_percent") => {
-            cfg.daemon.hysteresis_percent = parse_f64(val, key, line_no)?;
+            cfg.daemon.hysteresis_percent = parse_percent(val, key, line_no, 0.0)?;
         }
         (Section::Daemon, "preset") => {
             cfg.daemon.preset = parse_preset(val, key, line_no)?;
@@ -603,9 +636,24 @@ fn apply_kv(
         }
 
         // Unknown keys / sections are ignored for forward/backward compatibility.
-        _ => {}
+        _ => return Ok(false),
     }
-    Ok(())
+    Ok(true)
+}
+
+/// Text of a config file. Windows PowerShell writes UTF-16 for `ramzero config show > file`, and
+/// Notepad can save it too. Both mark it with the first two bytes.
+fn decode_text(bytes: Vec<u8>) -> Result<String> {
+    let utf16 = |unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = bytes[2..].as_chunks().0.iter().map(|&pair| unit(pair)).collect();
+        String::from_utf16(&units).ok()
+    };
+    let text = match bytes[..] {
+        [0xff, 0xfe, ..] => utf16(u16::from_le_bytes),
+        [0xfe, 0xff, ..] => utf16(u16::from_be_bytes),
+        _ => String::from_utf8(bytes).ok(),
+    };
+    text.ok_or_else(|| MemError::Parse("not a UTF-8 file, save it with the encoding UTF-8".into()))
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -744,6 +792,17 @@ fn parse_f64(val: &str, key: &str, line_no: usize) -> Result<f64> {
         return Err(MemError::Parse(format!(
             "Line {}: non-finite float '{}' for '{}'",
             line_no, val, key
+        )));
+    }
+    Ok(parsed)
+}
+
+/// Parse a percentage from `min` to 100, for settings that do harm outside that range.
+fn parse_percent(val: &str, key: &str, line_no: usize, min: f64) -> Result<f64> {
+    let parsed = parse_f64(val, key, line_no)?;
+    if !(min..=100.0).contains(&parsed) {
+        return Err(MemError::Parse(format!(
+            "Line {line_no}: '{key}' must be between {min} and 100, not {val}"
         )));
     }
     Ok(parsed)
@@ -1137,6 +1196,80 @@ modified_threshold_mb = "none"
 "#;
         let parsed = AppConfig::from_toml(sample).expect("none sentinel should parse");
         assert_eq!(parsed.daemon.modified_threshold_mb, None);
+    }
+
+    #[test]
+    fn entries_without_effect_are_reported() {
+        let sample = "passes = 2\n[clean]\nprotect_foregound = true\npasses = 3\n[cleen]\n\
+                      hard_trim = true\n[Daemon]\ntrim_min_mb = 9\nPoll_Interval_Secs = 7\nm\u{fc}ll = 1\n";
+        let mut warnings = Vec::new();
+        let cfg = AppConfig::parse(sample, &mut warnings).unwrap();
+        assert_eq!((cfg.clean.passes, cfg.daemon.poll_interval_secs), (3, 7));
+        assert_eq!(
+            warnings,
+            [
+                "line 1: 'passes' is not in a section",
+                "line 3: unknown key 'protect_foregound' in [clean]",
+                "line 5: unknown section [cleen]",
+                "line 8: unknown key 'trim_min_mb' in [Daemon]",
+                "line 10: unknown key 'm\u{fc}ll' in [Daemon]",
+            ]
+        );
+
+        warnings.clear();
+        AppConfig::parse(&AppConfig::default().to_toml(), &mut warnings).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn percentages_that_the_daemon_cannot_use_are_refused() {
+        let load = |key: &str, value: &str| AppConfig::from_toml(&format!("[daemon]\n{key} = {value}\n"));
+        for (key, min, refused, accepted) in [
+            ("ram_threshold_percent", 1, ["0.85", "850", "-5", "100.1"], ["1", "85.5", "100", "0"]),
+            ("hysteresis_percent", 0, ["-5", "500", "-0.1", "100.1"], ["0", "0.5", "5", "100"]),
+        ] {
+            for value in refused {
+                let expected = format!("Line 2: '{key}' must be between {min} and 100, not {value}");
+                let error = load(key, value).unwrap_err().to_string();
+                assert!(error.ends_with(&expected), "{error}");
+            }
+            for value in accepted {
+                // What `config show` prints for such a file loads again.
+                let cfg = load(key, value).unwrap();
+                assert_eq!(AppConfig::from_toml(&cfg.to_toml()).unwrap(), cfg);
+            }
+        }
+        assert_eq!(load("ram_threshold_percent", "0").unwrap().daemon.ram_threshold_percent, Some(0.0));
+        assert_eq!(load("ram_threshold_percent", "\"none\"").unwrap().daemon.ram_threshold_percent, None);
+        // The color limits only pick a color, so any number is fine.
+        let colors = "[display]\nwarning_percent = 101\ndanger_percent = 0.9\n";
+        assert_eq!(AppConfig::from_toml(colors).unwrap().display.warning_percent, 101.0);
+    }
+
+    #[test]
+    fn load_reads_utf16_and_names_the_file_in_every_problem() {
+        let name = format!("ramzero_cfg_load_{}.toml", std::process::id());
+        let path = std::env::temp_dir().join(&name);
+        let text = "\u{feff}[clean]\r\npasses = 4\r\n";
+        let utf16 = |bytes: fn(u16) -> [u8; 2]| -> Vec<u8> {
+            text.encode_utf16().flat_map(bytes).collect()
+        };
+        for bytes in [text.into(), utf16(u16::to_le_bytes), utf16(u16::to_be_bytes)] {
+            fs::write(&path, bytes).unwrap();
+            let (cfg, _, warnings) = AppConfig::load(Some(&path)).unwrap();
+            assert_eq!((cfg.clean.passes, warnings.len()), (4, 0));
+        }
+
+        fs::write(&path, b"[clean] # f\xfcr\n").unwrap();
+        let error = AppConfig::load(Some(&path)).unwrap_err().to_string();
+        assert!(error.contains(&name) && error.contains("UTF-8"), "{error}");
+        fs::remove_file(&path).unwrap();
+        assert_eq!(AppConfig::load(Some(&path)).unwrap().2.len(), 1);
+
+        // A directory cannot be read as a file.
+        let dir = path.parent().unwrap();
+        let error = AppConfig::load(Some(dir)).unwrap_err().to_string();
+        assert!(error.contains(&*dir.to_string_lossy()), "{error}");
     }
 
     #[test]

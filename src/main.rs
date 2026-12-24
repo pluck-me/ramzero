@@ -17,7 +17,7 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io::Write;
 use std::os::windows::io::IntoRawHandle;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
@@ -81,9 +81,14 @@ fn ensure_no_second_daemon(command: Option<&Commands>) -> ramzero::error::Result
     Ok(())
 }
 
-/// `config path|init|reset` must work on a broken file: they are how the user repairs it.
+/// `config path|init|reset` must work on a broken file: they are how the user repairs it. A daemon
+/// must also stop, whatever the file says by now.
 fn tolerates_broken_config(command: Option<&Commands>) -> bool {
-    matches!(command, Some(Commands::Config(args)) if !matches!(args.action, ConfigAction::Show))
+    match command {
+        Some(Commands::Config(args)) => !matches!(args.action, ConfigAction::Show),
+        Some(Commands::Daemon(args)) => args.stop,
+        _ => false,
+    }
 }
 
 /// Arguments for the elevated copy. `--no-color` goes first: appended, it would land behind
@@ -93,6 +98,22 @@ fn elevated_args(mut args: Vec<String>, no_color: bool) -> Vec<String> {
         args.insert(0, "--no-color".to_string());
     }
     args
+}
+
+/// Whether to tell about mistakes in the config. An elevated copy stays quiet: its stderr goes into
+/// the same file as its JSON, and the process that started it has told already.
+fn reports_config_mistakes(cli: &Cli) -> bool {
+    cli.out_file.is_none() && !tolerates_broken_config(cli.command.as_ref())
+}
+
+fn load_config(cli: &Cli) -> ramzero::error::Result<(AppConfig, PathBuf)> {
+    let (cfg, path, warnings) = AppConfig::load(cli.config.as_deref())?;
+    if reports_config_mistakes(cli) {
+        for warning in warnings {
+            eprintln!("Warning: {}: {warning}", path.display());
+        }
+    }
+    Ok((cfg, path))
 }
 
 fn main() -> ExitCode {
@@ -143,18 +164,20 @@ fn main() -> ExitCode {
         if detached {
             // The new process cannot report a problem in this terminal, so check for them first.
             return exit_code(
-                AppConfig::load(cli.config.as_deref())
+                load_config(&cli)
                     .and_then(|_| ensure_no_second_daemon(cli.command.as_ref()))
                     .and_then(|()| relaunch_elevated_detached(&args)),
             );
         }
+        // An error is left to the elevated copy, which loads the config again.
+        let _ = load_config(&cli);
         return match relaunch_elevated(&args) {
             Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(u8::MAX)),
             Err(e) => exit_code(Err(e)),
         };
     }
 
-    let (cfg, cfg_path) = match AppConfig::load(cli.config.as_deref()) {
+    let (cfg, cfg_path) = match load_config(&cli) {
         Ok(res) => res,
         Err(_) if tolerates_broken_config(cli.command.as_ref()) => (
             AppConfig::default(),
@@ -203,7 +226,10 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{elevated_args, is_reported_as_json, runs_until_stopped, tolerates_broken_config};
+    use super::{
+        elevated_args, is_reported_as_json, reports_config_mistakes, runs_until_stopped,
+        tolerates_broken_config,
+    };
     use ramzero::cli::{Cli, Commands, ParseOutcome};
     use ramzero::error::MemError;
 
@@ -211,11 +237,15 @@ mod tests {
         items.iter().map(|s| s.to_string()).collect()
     }
 
-    fn command(items: &[&str]) -> Option<Commands> {
+    fn cli(items: &[&str]) -> Cli {
         match Cli::parse_slice(&args(items)).unwrap() {
-            ParseOutcome::Run(cli) => cli.command,
+            ParseOutcome::Run(cli) => cli,
             other => panic!("expected Run, got {other:?}"),
         }
+    }
+
+    fn command(items: &[&str]) -> Option<Commands> {
+        cli(items).command
     }
 
     #[test]
@@ -252,11 +282,23 @@ mod tests {
     }
 
     #[test]
+    fn config_mistakes_stay_out_of_captured_output_and_repairs() {
+        for told in [&["status", "--json"][..], &["config", "show"], &["-E", "clean"], &[]] {
+            assert!(reports_config_mistakes(&cli(told)), "{told:?}");
+        }
+        for quiet in [&["--out-file", "x", "status", "--json"][..], &["config", "init"]] {
+            assert!(!reports_config_mistakes(&cli(quiet)), "{quiet:?}");
+        }
+    }
+
+    #[test]
     fn broken_config_only_blocks_commands_that_need_it() {
         for repair in ["path", "init", "reset"] {
             assert!(tolerates_broken_config(command(&["config", repair]).as_ref()));
         }
-        assert!(!tolerates_broken_config(command(&["config", "show"]).as_ref()));
-        assert!(!tolerates_broken_config(command(&["clean"]).as_ref()));
+        assert!(tolerates_broken_config(command(&["daemon", "--stop"]).as_ref()));
+        for blocked in [&["config", "show"][..], &["daemon"], &["clean"]] {
+            assert!(!tolerates_broken_config(command(blocked).as_ref()), "{blocked:?}");
+        }
     }
 }
