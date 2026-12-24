@@ -5,13 +5,15 @@ on:
     tags:
       - "v*"
 
-permissions:
-  contents: write
-
 jobs:
   build-windows:
-    name: Build & Publish Windows Release
-    runs-on: windows-latest
+    name: Build (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: windows-latest }
+          - { arch: aarch64, runner: windows-11-arm }
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -25,10 +27,9 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --locked
 
-      - name: Package release archive & checksums
+      - name: Package release archive
         shell: pwsh
         run: |
-          $tag = $env:GITHUB_REF_NAME
           $stage = "release-stage"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item target\release\ramzero.exe $stage\
@@ -36,29 +37,49 @@ jobs:
           Copy-Item LICENSE $stage\
           Copy-Item README.md $stage\
 
-          $zip = "ramzero-$tag-x86_64-windows.zip"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $zip = "dist\ramzero-$env:GITHUB_REF_NAME-${{ matrix.arch }}-windows.zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
-
-          $artifacts = @(
-            $zip,
-            "target\release\ramzero.exe",
-            "target\release\ramzero-gui.exe"
-          )
-          $lines = foreach ($path in $artifacts) {
-            $hash = (Get-FileHash -Algorithm SHA256 -Path $path).Hash.ToLowerInvariant()
-            $name = Split-Path -Leaf $path
-            "$hash  $name"
+          if ("${{ matrix.arch }}" -eq "x86_64") {
+            Copy-Item target\release\ramzero.exe, target\release\ramzero-gui.exe dist\
           }
-          $lines | Set-Content -Encoding ascii -Path SHA256SUMS.txt
+
+      - name: Hand over to the release job
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build-windows
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Collect the binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Write checksums
+        shell: pwsh
+        run: |
+          $lines = foreach ($file in Get-ChildItem dist -File) {
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $file.FullName).Hash.ToLowerInvariant()
+            "$hash  $($file.Name)"
+          }
+          # `sha256sum -c` cannot read the file with Windows line endings.
+          [IO.File]::WriteAllText("$PWD\dist\SHA256SUMS.txt", ($lines -join "`n") + "`n")
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
         run: |
-          gh release create "$env:GITHUB_REF_NAME" `
-            "ramzero-$env:GITHUB_REF_NAME-x86_64-windows.zip" `
-            "target\release\ramzero.exe" `
-            "target\release\ramzero-gui.exe" `
-            "SHA256SUMS.txt" `
+          gh release create "$env:GITHUB_REF_NAME" (Get-ChildItem dist -File).FullName `
+            --repo "$env:GITHUB_REPOSITORY" `
             --title "RamZero $env:GITHUB_REF_NAME" `
             --generate-notes
