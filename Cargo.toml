@@ -1,6 +1,6 @@
 [package]
 name = "ramzero"
-version = "3.1.0"
+version = "3.2.0"
 edition = "2021"
 description = "Zero-footprint, zero-dependency Windows memory optimization, inspection, and deep reclamation CLI & engine in Rust"
 license = "MIT"
