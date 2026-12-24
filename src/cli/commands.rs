@@ -1117,6 +1117,24 @@ pub fn cmd_clean(args: &CleanArgs, cfg: &AppConfig, use_color: bool) -> Result<(
     flush_stdout(&out).and(outcome)
 }
 
+/// An error when Windows refused every process that was tried. If nothing matched, or if rules
+/// skipped every match, there was nothing to do.
+fn ensure_any_trimmed(report: &ProcessTrimReport) -> Result<()> {
+    if report.trimmed_count > 0 || report.failed_count == 0 {
+        return Ok(());
+    }
+    let first = report.items.iter().find_map(|it| {
+        let why = it.skipped_reason.as_deref()?;
+        // Not one that a rule skipped.
+        (why.starts_with("Access denied") || why.starts_with("Win32 error"))
+            .then(|| format!("{} (PID {}): {why}", DisplayTrunc(&it.name, 32), it.pid))
+    });
+    Err(MemError::TrimFailed {
+        failed: report.failed_count,
+        first: first.unwrap_or_default(),
+    })
+}
+
 pub fn cmd_trim(args: &TrimArgs, cfg: &AppConfig, use_color: bool) -> Result<()> {
     let _ = enable_all_memory_privileges();
 
@@ -1145,12 +1163,14 @@ pub fn cmd_trim(args: &TrimArgs, cfg: &AppConfig, use_color: bool) -> Result<()>
     };
 
     let report = trim_processes(&opts)?;
+    // Returned only after the report is printed, as for `clean`.
+    let outcome = ensure_any_trimmed(&report);
 
     if args.json {
         let mut out = String::with_capacity(1024 + report.items.len() * 200);
         write_json_trim_report(&mut out, &report);
         out.push('\n');
-        return flush_stdout(&out);
+        return flush_stdout(&out).and(outcome);
     }
 
     let title = if args.dry_run {
@@ -1237,7 +1257,7 @@ pub fn cmd_trim(args: &TrimArgs, cfg: &AppConfig, use_color: bool) -> Result<()>
     );
     out.push('\n');
 
-    flush_stdout(&out)
+    flush_stdout(&out).and(outcome)
 }
 
 pub fn cmd_top(args: &TopArgs, _cfg: &AppConfig, use_color: bool) -> Result<()> {
@@ -2613,6 +2633,7 @@ fn write_json_history(
 mod tests {
     use super::*;
     use crate::engine::MemoryRegion;
+    use crate::winapi::processes::ProcessTrimItem;
 
     /// Strict JSON syntax check: consumes one value and returns what follows it.
     fn json_value(s: &str) -> Option<&str> {
@@ -2784,6 +2805,39 @@ mod tests {
         out.clear();
         write_json_health_report(&mut out, &analyze_with_snapshot(&snap, &[]), false);
         assert_json(&out);
+    }
+
+    #[test]
+    fn a_trim_fails_only_when_windows_refused_every_process() {
+        const DENIED: &str = "Access denied (needs Admin / PPL)";
+        const RULE: &str = "Protected (foreground window)";
+        let outcome = |reasons: &[Option<&str>]| {
+            let count = |pick: fn(&Option<&str>) -> bool| reasons.iter().filter(|r| pick(r)).count();
+            let item = |(i, reason): (usize, &Option<&str>)| ProcessTrimItem {
+                pid: i as u32 + 8,
+                name: format!("app{i}.exe"),
+                before_ws_bytes: 0,
+                after_ws_bytes: 0,
+                reclaimed_bytes: 0,
+                succeeded: reason.is_none(),
+                is_suspended: false,
+                skipped_reason: reason.map(str::to_string),
+            };
+            ensure_any_trimmed(&ProcessTrimReport {
+                trimmed_count: count(|r| r.is_none()),
+                skipped_count: count(|r| *r == Some(RULE)),
+                failed_count: count(|r| *r == Some(DENIED)),
+                total_reclaimed_bytes: 0,
+                foreground_pid: None,
+                items: reasons.iter().enumerate().map(item).collect(),
+            })
+            .map_err(|e| e.to_string())
+        };
+        for fine in [&[][..], &[Some(RULE)], &[Some(DENIED), None]] {
+            assert_eq!(outcome(fine), Ok(()), "{fine:?}");
+        }
+        let error = outcome(&[Some(RULE), Some(DENIED), Some(DENIED)]).unwrap_err();
+        assert!(error.contains("2 failed") && error.contains("app1.exe (PID 9): Access denied"), "{error}");
     }
 
     #[test]
