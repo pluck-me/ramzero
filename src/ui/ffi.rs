@@ -36,6 +36,7 @@ pub const WM_INITMENUPOPUP: u32 = 0x0117;
 pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
 pub const WM_MBUTTONUP: u32 = 0x0208;
 pub const WM_CONTEXTMENU: u32 = 0x007B;
 pub const WM_CAPTURECHANGED: u32 = 0x0215;
