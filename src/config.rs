@@ -403,7 +403,7 @@ impl AppConfig {
         };
         let cfg = decode_text(bytes)
             .and_then(|raw| Self::parse(&raw, &mut warnings))
-            .map_err(|e| MemError::Parse(format!("Failed to parse {}: {}", path.display(), e)))?;
+            .map_err(|e| MemError::Parse(format!("{}: {e}", path.display())))?;
         Ok((cfg, path, warnings))
     }
 
@@ -586,7 +586,8 @@ impl AppConfig {
     }
 
     /// Parse configuration from TOML text with zero external dependencies.
-    /// Missing keys inherit defaults; unknown keys are ignored for forward compatibility.
+    /// Missing keys inherit defaults; unknown keys are ignored for forward compatibility, but not
+    /// one that may be a list of programs to leave alone.
     pub fn from_toml(raw: &str) -> Result<Self> {
         Self::parse(raw, &mut Vec::new())
     }
@@ -680,6 +681,12 @@ impl AppConfig {
                 place.array = Some(offset(first_val));
             }
             let known = apply_kv(&mut cfg, section, key, val, line_no)?;
+            if !known && may_be_a_list(key, val) {
+                return Err(MemError::Parse(format!(
+                    "Line {line_no}: '{key}' has no effect here. The lists of programs to leave alone are \
+                     'excluded_processes' in [clean] and 'pause_when_running' in [daemon]"
+                )));
+            }
             match section {
                 Section::None => warnings.push(format!("line {line_no}: '{key}' is not in a section")),
                 Section::Unknown => {}
@@ -734,8 +741,21 @@ fn lower_ascii_stack<'a>(s: &str, buf: &'a mut [u8; 32]) -> Option<&'a str> {
 /// list itself, or the title of its section.
 fn may_hide_a_list(line: &str) -> bool {
     let line = line.trim_start();
-    let is = |key: &str| line.get(..key.len()).is_some_and(|start| start.eq_ignore_ascii_case(key));
-    is("[") || is("excluded_processes") || is("pause_when_running")
+    let (key, val) = line.split_once('=').unwrap_or((line, ""));
+    line.starts_with('[') || may_be_a_list(key.trim_end(), val.trim_start())
+}
+
+/// Whether this is one of the two lists of programs that RamZero must leave alone, or may have been
+/// meant as one. A cleanup would flush these programs if a typing mistake only gave a warning.
+fn may_be_a_list(key: &str, val: &str) -> bool {
+    let starts = |word: &str| key.get(..word.len()).is_some_and(|k| k.eq_ignore_ascii_case(word));
+    let is_known = || {
+        [Section::General, Section::Clean, Section::Daemon, Section::Display]
+            .into_iter()
+            .any(|section| !matches!(apply_kv(&mut AppConfig::default(), section, key, "", 0), Ok(false)))
+    };
+    // No other key has a list as its value.
+    starts("exclud") || starts("pause") || (val.starts_with('[') && !is_known())
 }
 
 /// Set the value of one key. Returns whether `section` has such a key.
@@ -1603,6 +1623,30 @@ modified_threshold_mb = "none"
     }
 
     #[test]
+    fn a_list_that_would_be_ignored_is_refused() {
+        let path = std::env::temp_dir().join(format!("ramzero-lost-{}.toml", std::process::id()));
+        for raw in [
+            "excluded_processes = [\"game.exe\"]\n[clean]\npasses = 2\n",
+            "[cleen]\nexcluded_processes = [\"game.exe\"]\n",
+            "[daemon]\nexcluded_processes = [\"game.exe\"]\n",
+            "[clean]\nPause_when_running = [\"game.exe\"]\n",
+            "[clean]\nexcluded_process = \"game.exe\"\n",
+            "[clean]\nexlcuded_processes = [\n\"game.exe\"\n]\n",
+            "[daemon]\npausewhenrunning = [\"game.exe\"]\n",
+        ] {
+            let error = AppConfig::from_toml(raw).unwrap_err().to_string();
+            assert!(error.contains("has no effect here"), "{raw}: {error}");
+            fs::write(&path, raw).unwrap();
+            assert!(AppConfig::load_usable(&path).is_err(), "{raw}");
+        }
+        fs::remove_file(&path).unwrap();
+        // Other keys at the wrong place are only ignored.
+        for raw in ["[cleen]\npasses = 2\n", "[daemon]\nhard_trim = [maybe]\n", "[clean]\ntypo = 1\n"] {
+            assert_eq!(AppConfig::from_toml(raw).unwrap(), AppConfig::default());
+        }
+    }
+
+    #[test]
     fn a_changed_config_is_noticed_once_it_is_complete() {
         let path = std::env::temp_dir().join(format!("ramzero-watch-{}.toml", std::process::id()));
         let write = |second| {
@@ -1779,10 +1823,10 @@ modified_threshold_mb = "none"
             ),
             ("[clean]\nexcluded_processes = []", "[clean]\nexcluded_processes = [\"game.exe\"]"),
             ("[clean]\nexcluded_processes=[ a ,b, ]", "[clean]\nexcluded_processes=[ \"game.exe\", a ,b, ]"),
-            // The last one of a key counts, and an unknown key can have any array.
+            // The last one of a key counts.
             (
-                "[clean]\nexcluded_processes = [\"x\"]\nm = [[1,\n[2]],\n3]\nexcluded_processes = [\"y\"]\n",
-                "[clean]\nexcluded_processes = [\"x\"]\nm = [[1,\n[2]],\n3]\nexcluded_processes = [\"game.exe\", \"y\"]\n",
+                "[clean]\nexcluded_processes = [\"x\"]\nexcluded_processes = [\"y\"]\n",
+                "[clean]\nexcluded_processes = [\"x\"]\nexcluded_processes = [\"game.exe\", \"y\"]\n",
             ),
         ] {
             assert_eq!(edited(without, Excluded, "game.exe", true), with);
