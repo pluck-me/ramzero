@@ -818,7 +818,7 @@ pub fn cmd_gui(args: &GuiOptions, config: Option<&Path>) -> Result<()> {
     ui::spawn_gui(&options)
 }
 
-pub fn cmd_clean(args: &CleanArgs, cfg: &AppConfig, use_color: bool) -> Result<()> {
+fn clean_request(args: &CleanArgs, cfg: &AppConfig) -> CleanRequest {
     let (
         preset_label,
         mut regions,
@@ -875,15 +875,15 @@ pub fn cmd_clean(args: &CleanArgs, cfg: &AppConfig, use_color: bool) -> Result<(
         }
     }
 
-    // If user explicitly asked for foreground protection or exclusions alongside global WorkingSet,
-    // upgrade WorkingSet -> SmartWorkingSet so those protections are honored.
-    if args.protect_foreground || !args.exclude.is_empty() {
+    // If user explicitly asked for foreground protection, exclusions or a minimum size alongside
+    // global WorkingSet, upgrade WorkingSet -> SmartWorkingSet so those are honored.
+    if args.protect_foreground || !args.exclude.is_empty() || args.min_mb.is_some() {
         use_smart_working_set(&mut regions);
     } else if args.regions.is_empty() {
         regions = cfg.clean.honor_exclusions(regions);
     }
 
-    let req = CleanRequest {
+    CleanRequest {
         source: "cli".to_string(),
         preset_label,
         regions,
@@ -897,9 +897,11 @@ pub fn cmd_clean(args: &CleanArgs, cfg: &AppConfig, use_color: bool) -> Result<(
         passes: args.passes.unwrap_or(default_passes).clamp(1, 10),
         non_admin_fallback: !args.no_fallback,
         adaptive_drain_ms: args.adaptive_drain_ms.unwrap_or(default_adaptive_drain_ms),
-    };
+    }
+}
 
-    let report = execute_clean(&req, None)?;
+pub fn cmd_clean(args: &CleanArgs, cfg: &AppConfig, use_color: bool) -> Result<()> {
+    let report = execute_clean(&clean_request(args, cfg), None)?;
     // Returned only after the report is printed, so the details are never lost.
     let outcome = report.ensure_any_succeeded();
 
@@ -1119,6 +1121,8 @@ pub fn cmd_trim(args: &TrimArgs, cfg: &AppConfig, use_color: bool) -> Result<()>
             .min_mb
             .unwrap_or(cfg.clean.trim_min_mb)
             .saturating_mul(1024 * 1024),
+        // The configured minimum is not meant for processes that the user picked.
+        min_ws_for_picked: args.min_mb.is_some(),
         suspended_only: args.suspended_only,
         hard_trim: args.hard_trim || cfg.clean.hard_trim,
         passes: args.passes.unwrap_or(1).max(1),
@@ -2695,6 +2699,7 @@ mod tests {
             hard_trim: false,
             passes: 1,
             min_ws_bytes: 0,
+            min_ws_for_picked: false,
             dry_run: true,
         })
         .unwrap();
@@ -2764,6 +2769,21 @@ mod tests {
         out.clear();
         write_json_health_report(&mut out, &analyze_with_snapshot(&snap, &[]), false);
         assert_json(&out);
+    }
+
+    #[test]
+    fn a_minimum_size_replaces_the_global_flush() {
+        let flushes = |min_mb| {
+            let args = CleanArgs {
+                min_mb,
+                ..Default::default()
+            };
+            let regions = clean_request(&args, &AppConfig::default()).regions;
+            let has = |r| regions.contains(&r);
+            (has(MemoryRegion::WorkingSet), has(MemoryRegion::SmartWorkingSet))
+        };
+        assert_eq!(flushes(None), (true, false));
+        assert_eq!(flushes(Some(500)), (false, true));
     }
 
     #[test]

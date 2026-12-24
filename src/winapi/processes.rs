@@ -514,6 +514,8 @@ pub struct TrimOptions {
     pub hard_trim: bool,
     pub passes: u32,
     pub min_ws_bytes: u64,
+    /// Hold processes picked by `pids` or `names` to `min_ws_bytes` as well.
+    pub min_ws_for_picked: bool,
     pub dry_run: bool,
 }
 
@@ -564,6 +566,10 @@ pub fn trim_processes(opts: &TrimOptions) -> Result<ProcessTrimReport> {
         }
 
         if opts.suspended_only && !p.is_suspended {
+            continue;
+        }
+
+        if opts.min_ws_for_picked && p.working_set_bytes < opts.min_ws_bytes {
             continue;
         }
 
@@ -815,10 +821,12 @@ mod tests {
     use super::{
         contains_ignore_ascii_case, decode_utf16_fast, decode_utf16_into, detect_suspended,
         find_running_matching_with, grow_buf_exact, lookup_ws, matches_target_name,
-        should_retrim_next_pass, strip_exe_suffix_ascii, ProcessScanner, SystemThreadInformation,
-        KTHREAD_STATE_WAITING, KWAIT_REASON_SUSPENDED, MIN_RECLAIM_POTENTIAL_BYTES,
+        should_retrim_next_pass, strip_exe_suffix_ascii, trim_processes, ProcessScanner,
+        SystemThreadInformation, TrimOptions, KTHREAD_STATE_WAITING, KWAIT_REASON_SUSPENDED,
+        MIN_RECLAIM_POTENTIAL_BYTES,
     };
     use std::mem::size_of;
+    use std::process::{Command, Stdio};
 
     #[test]
     #[cfg(target_arch = "x86_64")]
@@ -873,6 +881,31 @@ mod tests {
         let mut scanner = ProcessScanner::new();
         let blanks = [String::new(), " ".into(), ".exe".into()];
         assert!(find_running_matching_with(&mut scanner, &blanks).is_empty());
+    }
+
+    #[test]
+    fn picked_processes_are_held_to_an_explicit_minimum_only() {
+        // Waits for input until its stdin is closed.
+        let mut child = Command::new("findstr").arg("x").stdin(Stdio::piped()).spawn().unwrap();
+        let matches = |min_ws_for_picked| {
+            let report = trim_processes(&TrimOptions {
+                pids: vec![child.id()],
+                names: Vec::new(),
+                exclude_names: Vec::new(),
+                protect_foreground: true,
+                suspended_only: false,
+                hard_trim: false,
+                passes: 1,
+                min_ws_bytes: u64::MAX,
+                min_ws_for_picked,
+                dry_run: true,
+            });
+            report.unwrap().trimmed_count
+        };
+        let found = (matches(false), matches(true));
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert_eq!(found, (1, 0));
     }
 
     #[test]
