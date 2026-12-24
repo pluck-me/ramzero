@@ -37,6 +37,7 @@ use std::ptr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tray::Tray;
 
@@ -186,6 +187,8 @@ struct App {
     ticks: u32,
     auto: AutoClean,
     eco: EcoLedger,
+    /// Thread of the last cleanup, which may still be running.
+    worker: Option<JoinHandle<()>>,
     cleaning: bool,
     /// A message box of ours is open; ignore further requests from the user.
     modal: bool,
@@ -585,9 +588,12 @@ fn start_clean(what: CleanWhat) {
             PostMessageW(handoff.window as Handle, WM_APP_CLEAN_DONE, 0, 0);
         }
     });
-    // Starting a thread can fail when memory is exhausted, which is when people clean it.
-    if let Err(e) = worker {
-        finish_clean(Err(e.to_string()), EcoLedger::default());
+    match worker {
+        Ok(worker) => {
+            with(|app| app.worker = Some(worker));
+        }
+        // Starting a thread can fail when memory is exhausted, which is when people clean it.
+        Err(e) => finish_clean(Err(e.to_string()), EcoLedger::default()),
     }
 }
 
@@ -1615,6 +1621,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
         ticks: 0,
         auto: AutoClean::new(Instant::now()),
         eco: EcoLedger::default(),
+        worker: None,
         cleaning: false,
         modal: false,
         elevating: false,
@@ -1684,10 +1691,15 @@ pub fn run(options: GuiOptions) -> Result<()> {
             },
         }
     }
-    APP.with(|cell| cell.borrow_mut().take());
-    // Last: a waiting elevated copy starts, and reads the saved settings, once this is released.
+    let app = APP.with(|cell| cell.borrow_mut().take());
+    // A waiting elevated copy starts, and reads the saved settings, once this is released.
     unsafe {
         CloseHandle(instance_mutex);
+    }
+    // A cleanup that is still running restores the memory priorities it lowered, but not before it
+    // ends. The window is gone and another RamZero can already start.
+    if let Some(worker) = app.and_then(|app| app.worker) {
+        let _ = worker.join();
     }
     Ok(())
 }
