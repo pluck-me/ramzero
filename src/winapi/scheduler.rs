@@ -170,7 +170,8 @@ fn check_schtasks_success(
 /// with a subcommand replace the default command.
 pub(crate) fn build_task_args(mode: TaskMode, extra_args: &[String]) -> Vec<String> {
     let prefix: &[&str] = match mode {
-        TaskMode::LogonDaemon => &["daemon"],
+        // Nobody reads its output here, and a daemon without any closes its console window.
+        TaskMode::LogonDaemon => &["daemon", "--out-file", "NUL"],
         TaskMode::OnDemandClean => {
             let has_preset = extra_args.iter().any(|a| {
                 matches!(a.split_once('=').map_or(a.as_str(), |(f, _)| f), "--preset" | "-p")
@@ -619,7 +620,7 @@ mod tests {
         let arguments = join_win_args(&build_task_args(TaskMode::LogonDaemon, &extra));
         let daemon = build_task_xml(exe, &arguments, r"PC\me", true);
         assert!(daemon.contains(
-            "<Arguments>daemon --pause-when-running &quot;a b.exe&quot;</Arguments>"
+            "<Arguments>daemon --out-file NUL --pause-when-running &quot;a b.exe&quot;</Arguments>"
         ));
         assert!(daemon.contains("<LogonTrigger>"));
         assert!(daemon.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
@@ -712,7 +713,7 @@ Task To Run:                          \"C:\\Program Files\\ramzero\\ramzero.exe\
     fn build_task_args_formats_modes() {
         use TaskMode::{LogonDaemon, OnDemandClean};
         for (mode, extra, expected) in [
-            (LogonDaemon, &["--interval", "300"][..], "daemon --interval 300"),
+            (LogonDaemon, &["--interval", "300"][..], "daemon --out-file NUL --interval 300"),
             (OnDemandClean, &[], "clean --preset max"),
             (OnDemandClean, &["--quiet"], "clean --preset max --quiet"),
             (OnDemandClean, &["--preset", "full"], "clean --preset full"),
@@ -765,6 +766,18 @@ Task To Run:                          \"C:\\Program Files\\ramzero\\ramzero.exe\
             TaskMode::LogonDaemon,
             &["--config".to_string(), "my.toml".to_string()],
         );
-        assert!(Path::new(&args[2]).is_absolute(), "{}", args[2]);
+        assert!(Path::new(&args[4]).is_absolute(), "{}", args[4]);
+    }
+
+    #[test]
+    fn logon_daemon_prints_nothing_unless_it_gets_a_file() {
+        for (extra, file) in [(&[][..], "NUL"), (&["--out-file", r"C:\ram.log"], r"C:\ram.log")] {
+            let extra: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
+            let args = build_task_args(TaskMode::LogonDaemon, &extra);
+            let ParseOutcome::Run(cli) = Cli::parse_slice(&args).unwrap() else {
+                panic!("{args:?} does not run");
+            };
+            assert_eq!(cli.out_file.as_deref(), Some(Path::new(file)));
+        }
     }
 }
