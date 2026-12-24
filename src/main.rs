@@ -26,6 +26,8 @@ const STD_ERROR_HANDLE: u32 = -12i32 as u32;
 #[link(name = "kernel32")]
 extern "system" {
     fn SetStdHandle(n_std_handle: u32, h_handle: *mut c_void) -> i32;
+    fn GetConsoleProcessList(lpdw_process_list: *mut u32, dw_process_count: u32) -> u32;
+    fn FreeConsole() -> i32;
 }
 
 /// Send stdout and stderr to `path`. The handle is deliberately never closed: the standard
@@ -38,6 +40,17 @@ fn redirect_stdio_to_file(path: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Close the console window if this is the only process in it. A terminal that the user typed the
+/// command into also has a shell, and stays open.
+fn leave_own_console() {
+    let mut pids = [0u32; 2];
+    unsafe {
+        if GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 {
+            FreeConsole();
+        }
+    }
 }
 
 /// Print without panicking when the reader is gone (`ramzero --help | more`, then quit).
@@ -134,6 +147,10 @@ fn main() -> ExitCode {
                 e
             );
             return ExitCode::FAILURE;
+        }
+        // The logon task starts the daemon in a new console, whose window would stay open and empty.
+        if runs_until_stopped(cli.command.as_ref()) {
+            leave_own_console();
         }
     }
 

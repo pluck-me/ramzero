@@ -18,6 +18,22 @@ function WaitFor([string] $what, [scriptblock] $condition) {
 }
 function HasTask([string] $name) { [bool] (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) }
 
+Add-Type -Namespace Win32 -Name User -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string cls, string title);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr window, System.Text.StringBuilder text, int size);
+[DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+[DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr window, uint message, IntPtr w, IntPtr l);
+
+public static bool AnyVisible(string title) {
+    var window = IntPtr.Zero;
+    while ((window = FindWindowExW(IntPtr.Zero, window, null, null)) != IntPtr.Zero) {
+        var text = new System.Text.StringBuilder(300);
+        if (IsWindowVisible(window) && GetWindowTextW(window, text, 300) > 0 && text.ToString().Contains(title)) return true;
+    }
+    return false;
+}
+'@
+
 # The program that a task starts, if only administrators can change it
 function ProtectedProgram([string] $task) {
     $program = (Get-ScheduledTask -TaskName $task).Actions[0].Execute
@@ -45,6 +61,9 @@ Check 'task install' (HasTask 'RamZeroElevated')
 $cliCopy = ProtectedProgram 'RamZeroElevated'
 & $exe task run
 WaitFor 'task run starts the daemon' { Get-Process ramzero -ErrorAction SilentlyContinue }
+Start-Sleep 3
+Check 'the daemon runs without a window' `
+    ((Get-Process ramzero -ErrorAction SilentlyContinue) -and -not [Win32.User]::AnyVisible('ramzero.exe'))
 
 # A normal user stops the elevated daemon
 $dir = Join-Path $env:PUBLIC 'ramzero-test'
@@ -62,13 +81,9 @@ Check 'task uninstall' (-not (HasTask 'RamZeroElevated'))
 Check 'its copy is gone' (-not (Test-Path $cliCopy))
 
 # The startup switch in the menu of the tray app
-Add-Type -Namespace Win32 -Name User -MemberDefinition @'
-[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls, string title);
-[DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr window, uint message, IntPtr w, IntPtr l);
-'@
 $WM_COMMAND, $STARTUP_TASK, $EXIT = 0x111, 72, 3
 $app = Start-Process $gui -ArgumentList '--minimized' -PassThru
-$window = { [Win32.User]::FindWindowW('RamZeroGuiWindow', [NullString]::Value) }
+$window = { [Win32.User]::FindWindowExW(0, 0, 'RamZeroGuiWindow', [NullString]::Value) }
 WaitFor 'the tray app starts' { (& $window) -ne 0 }
 [Win32.User]::PostMessageW((& $window), $WM_COMMAND, $STARTUP_TASK, 0) | Out-Null
 WaitFor 'startup switch on' { HasTask 'RamZeroGui' }
