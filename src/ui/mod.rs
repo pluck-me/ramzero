@@ -58,8 +58,8 @@ const HOTKEY_ID: i32 = 1;
 const TICK_MS: u32 = 1000;
 /// Health analysis walks every process, so it runs less often than the memory counters.
 const HEALTH_EVERY_TICKS: u32 = 5;
-/// Another program may still be releasing Ctrl+F1 when we start.
-const HOTKEY_TRIES: u32 = 5;
+/// Another program may still be releasing Ctrl+F1 when we start, so wait before we call it taken.
+const HOTKEY_GRACE_TICKS: u32 = 5;
 /// How long a hidden window waits for the taskbar (logon, Explorer restart) before reappearing.
 const TRAY_GRACE_TICKS: u32 = 30;
 
@@ -382,11 +382,12 @@ fn build_view(
     }
 }
 
-fn idle_status(admin: bool) -> &'static str {
-    if admin {
-        "Administrator \u{b7} Ctrl+F1 cleans memory"
-    } else {
-        "Standard user \u{b7} elevate for a full clean"
+fn idle_status(admin: bool, hotkey_taken: bool) -> &'static str {
+    match (admin, hotkey_taken) {
+        (true, false) => "Administrator \u{b7} Ctrl+F1 cleans memory",
+        (false, false) => "Standard user \u{b7} elevate for a full clean",
+        (true, true) => "Administrator \u{b7} Ctrl+F1 is taken by another program",
+        (false, true) => "Standard user \u{b7} Ctrl+F1 is taken by another program",
     }
 }
 
@@ -541,12 +542,11 @@ fn on_tick() {
         app.eco.restore_foreground();
         app.sample(false);
         app.update_tray();
-        if app.ticks <= HOTKEY_TRIES {
-            app.register_hotkey();
-            let promised = app.admin && app.status == idle_status(true);
-            if app.ticks == HOTKEY_TRIES && !app.hotkey && promised {
-                app.status = "Administrator \u{b7} Ctrl+F1 is taken by another program".to_string();
-            }
+        // The program that owns the hotkey can be closed at any time.
+        app.register_hotkey();
+        let taken = !app.hotkey && app.ticks >= HOTKEY_GRACE_TICKS;
+        if app.status == idle_status(app.admin, !taken) {
+            app.status = idle_status(app.admin, taken).to_string();
         }
         (app.auto_trigger(), app.stranded())
     }) else {
@@ -1635,7 +1635,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
         modal: false,
         elevating: false,
         unreachable_ticks: 0,
-        status: idle_status(admin).to_string(),
+        status: idle_status(admin, false).to_string(),
         hover: Hit::None,
         pressed: Hit::None,
         tray: Tray::default(),
@@ -1728,7 +1728,7 @@ pub fn export_screenshot(options: &GuiOptions, path: &Path) -> Result<()> {
         &prefs,
         admin,
         false,
-        idle_status(admin),
+        idle_status(admin, false),
     );
     // At least 150% scale so the exported image stays crisp.
     let fonts = Fonts::new(system_dpi().max(144));
