@@ -1,4 +1,4 @@
-//! The copy of RamZero that a task with administrator rights starts.
+//! The folder in Program Files for what a task with administrator rights needs.
 //!
 //! Every program of the user can replace files in a folder like Downloads. A task that started
 //! RamZero from there would run the replacement with administrator rights at the next logon,
@@ -55,9 +55,10 @@ fn program_files() -> io::Result<PathBuf> {
     Ok(PathBuf::from(from_wide_slice(&path)))
 }
 
-/// Whether only administrators can change `exe`, so that an elevated task may start it.
-pub fn is_protected(exe: &Path) -> io::Result<bool> {
-    is_below(&program_files()?, exe)
+/// The path of `exe` without links, if only administrators can change the file there. An elevated
+/// task may start this path, but not one through a link that others can point elsewhere.
+pub fn protected_path(exe: &Path) -> io::Result<Option<PathBuf>> {
+    protected_path_in(&program_files()?, exe)
 }
 
 /// Copy `exe` to a protected place and return the path of the copy. Needs administrator rights.
@@ -73,8 +74,34 @@ pub fn discard(name: &str) {
     }
 }
 
-fn is_below(program_files: &Path, exe: &Path) -> io::Result<bool> {
-    Ok(fs::canonicalize(exe)?.starts_with(fs::canonicalize(program_files)?))
+/// Write `content` to a file that only administrators can change, pass its path to `read`, and
+/// remove it again. Needs administrator rights.
+pub fn with_file<T>(name: &str, content: &[u8], read: impl FnOnce(&Path) -> T) -> io::Result<T> {
+    with_file_in(&program_files()?, name, content, read)
+}
+
+fn protected_path_in(program_files: &Path, exe: &Path) -> io::Result<Option<PathBuf>> {
+    let real = fs::canonicalize(exe)?;
+    if !real.starts_with(fs::canonicalize(program_files)?) {
+        return Ok(None);
+    }
+    // Task Scheduler does not know the prefix that `canonicalize` adds.
+    let text = real.to_string_lossy();
+    Ok(Some(PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))))
+}
+
+fn with_file_in<T>(
+    program_files: &Path,
+    name: &str,
+    content: &[u8],
+    read: impl FnOnce(&Path) -> T,
+) -> io::Result<T> {
+    let folder = program_files.join(FOLDER);
+    let path = folder.join(name);
+    fs::create_dir_all(&folder)?;
+    let result = fs::write(&path, content).map(|()| read(&path));
+    discard_in(program_files, name);
+    result
 }
 
 fn create_in(program_files: &Path, exe: &Path, name: &str) -> io::Result<PathBuf> {
@@ -114,7 +141,7 @@ fn discard_in(program_files: &Path, name: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{create_in, discard_in, is_below, program_files, FOLDER};
+    use super::{create_in, discard_in, program_files, protected_path_in, with_file_in, FOLDER};
     use std::fs;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
@@ -143,7 +170,9 @@ mod tests {
         let copy = create_in(&program_files, &exe, "ramzero.exe").unwrap();
         assert_eq!(copy, program_files.join(FOLDER).join("ramzero.exe"));
         assert_eq!(fs::read(&copy).unwrap(), fs::read(&exe).unwrap());
-        assert!(is_below(&program_files, &copy).unwrap() && !is_below(&program_files, &exe).unwrap());
+        assert_eq!(protected_path_in(&program_files, &exe).unwrap(), None);
+        let protected = protected_path_in(&program_files, &copy).unwrap().unwrap();
+        assert!(protected.is_file() && !protected.to_string_lossy().starts_with(r"\\"));
 
         let mut running = Command::new(&copy).arg("x").stdin(Stdio::piped()).spawn().unwrap();
         fs::write(&exe, "new version").unwrap();
@@ -153,6 +182,19 @@ mod tests {
         running.wait().unwrap();
 
         discard_in(&program_files, "ramzero.exe");
+        assert!(!program_files.join("RamZero").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_file_exists_only_while_it_is_read() {
+        let (root, program_files, _) = folders("file");
+        let read = with_file_in(&program_files, "task.xml", b"<Task/>", |path| {
+            (path.to_path_buf(), fs::read(path).unwrap())
+        });
+        let (path, content) = read.unwrap();
+        assert_eq!(content, b"<Task/>");
+        assert!(path.starts_with(&program_files) && !path.exists());
         assert!(!program_files.join("RamZero").exists());
         fs::remove_dir_all(root).unwrap();
     }

@@ -4,17 +4,14 @@ use crate::winapi::elevate::{absolutize_path_args, join_win_args};
 use crate::winapi::protected_copy;
 use std::borrow::Cow;
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io;
 use std::os::windows::ffi::OsStringExt;
-use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::ptr;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const FILE_SHARE_READ: u32 = 1;
 const CP_OEMCP: u32 = 1;
 const E_ACCESSDENIED: i32 = 0x8007_0005_u32 as i32;
 const HRESULT_FILE_NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
@@ -237,8 +234,8 @@ pub fn install_task(
     } else {
         combined
     };
-    if exe_path != current_exe {
-        message.push_str("\n  It starts a copy that no other program can change: ");
+    if !exe_path.as_os_str().eq_ignore_ascii_case(current_exe.as_os_str()) {
+        message.push_str("\n  It starts this file, which no other program can change: ");
         message.push_str(&exe_path.to_string_lossy());
     }
     Ok(message)
@@ -252,8 +249,8 @@ fn task_exe(
     operation: &'static str,
     required: &'static str,
 ) -> Result<PathBuf> {
-    if protected_copy::is_protected(exe)? {
-        return Ok(exe.to_path_buf());
+    if let Some(path) = protected_copy::protected_path(exe)? {
+        return Ok(path);
     }
     // The copy would not find the settings next to the original.
     if portable_exe_dir().is_some() {
@@ -262,10 +259,7 @@ fn task_exe(
                 .into(),
         ));
     }
-    protected_copy::create(exe, copy_name).map_err(|e| match e.kind() {
-        io::ErrorKind::PermissionDenied => MemError::InsufficientPrivileges { operation, required },
-        _ => e.into(),
-    })
+    protected_copy::create(exe, copy_name).map_err(|e| needs_admin(e, operation, required))
 }
 
 /// Remove the Skip-UAC scheduled task (`RamZeroElevated`).
@@ -476,39 +470,21 @@ fn register_task(
         bytes.extend_from_slice(&unit.to_le_bytes());
     }
 
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let xml_path = std::env::temp_dir().join(format!(
-        "ramzero-task-{}-{stamp}.xml",
-        std::process::id()
-    ));
-    let result = write_locked(&xml_path, &bytes)
-        .map_err(MemError::Io)
-        .and_then(|_locked| {
-            let path = xml_path.to_string_lossy();
-            run_schtasks(&["/Create", "/TN", name, "/XML", &path, "/F"])
-        })
-        .and_then(|output| check_schtasks_success(&output, "/Create", operation, required));
-    let _ = std::fs::remove_file(&xml_path);
-    result
+    // Not in the user's temp folder: other programs must not be able to change the definition of an
+    // elevated task before schtasks reads it.
+    let output = protected_copy::with_file(&format!("{name}.xml"), &bytes, |path| {
+        run_schtasks(&["/Create", "/TN", name, "/XML", &path.to_string_lossy(), "/F"])
+    })
+    .map_err(|e| needs_admin(e, operation, required))??;
+    check_schtasks_success(&output, "/Create", operation, required)
 }
 
-/// Write a new file that nobody can change, replace or delete while the returned handle is open:
-/// an unelevated process must not be able to swap the definition of an elevated task.
-///
-/// The handle has no write access, because schtasks does not share its read with a writer.
-fn write_locked(path: &Path, bytes: &[u8]) -> io::Result<File> {
-    let open = |options: &mut OpenOptions| options.share_mode(FILE_SHARE_READ).open(path);
-    open(OpenOptions::new().write(true).create_new(true))?.write_all(bytes)?;
-    let mut locked = open(OpenOptions::new().read(true))?;
-    // The file was unprotected for a moment between the two handles.
-    let mut content = Vec::with_capacity(bytes.len());
-    locked.read_to_end(&mut content)?;
-    if content != bytes {
-        return Err(io::Error::other("the task definition was changed by another program"));
+/// Name the missing rights when a file in Program Files could not be written.
+fn needs_admin(error: io::Error, operation: &'static str, required: &'static str) -> MemError {
+    match error.kind() {
+        io::ErrorKind::PermissionDenied => MemError::InsufficientPrivileges { operation, required },
+        _ => error.into(),
     }
-    Ok(locked)
 }
 
 /// Remove the GUI logon task (requires Administrator).
@@ -528,15 +504,12 @@ pub fn uninstall_gui_task() -> Result<()> {
 mod tests {
     use super::{
         build_task_args, build_task_xml, check_schtasks_success, contains_ascii_ignore_case,
-        decode_console, installed_task_args, parse_schtasks_list, schtasks_path, write_locked,
-        TaskMode, E_ACCESSDENIED, FILE_SHARE_READ, HRESULT_FILE_NOT_FOUND, TASK_NAME,
+        decode_console, installed_task_args, parse_schtasks_list, schtasks_path, TaskMode,
+        E_ACCESSDENIED, HRESULT_FILE_NOT_FOUND, TASK_NAME,
     };
     use crate::cli::{Cli, ParseOutcome};
     use crate::error::MemError;
     use crate::winapi::elevate::join_win_args;
-    use std::fs::{remove_file, OpenOptions};
-    use std::io::Read;
-    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::process::ExitStatusExt;
     use std::path::Path;
     use std::process::{ExitStatus, Output};
@@ -547,28 +520,6 @@ mod tests {
             stdout: Vec::new(),
             stderr: stderr.to_vec(),
         }
-    }
-
-    #[test]
-    fn a_locked_definition_can_be_read_by_schtasks_but_not_changed() {
-        let path = std::env::temp_dir().join(format!("ramzero-test-{}.xml", std::process::id()));
-        let locked = write_locked(&path, b"<Task/>").unwrap();
-
-        // schtasks shares its handle with other readers only.
-        let mut schtasks = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .open(&path)
-            .unwrap();
-        let mut content = String::new();
-        schtasks.read_to_string(&mut content).unwrap();
-        assert_eq!(content, "<Task/>");
-        drop(schtasks);
-
-        assert!(OpenOptions::new().write(true).open(&path).is_err());
-        assert!(remove_file(&path).is_err());
-        drop(locked);
-        remove_file(&path).unwrap();
     }
 
     #[test]
