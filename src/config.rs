@@ -186,6 +186,16 @@ fn env_data_dir() -> PathBuf {
 /// Replace `path` with `content` via a sibling temp file and rename, so a crash or full disk
 /// mid-write leaves the previous file intact. Symlinks are followed, not replaced.
 pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    write_atomic_if(path, content, || true)
+}
+
+/// [`write_atomic`], but keep the previous file if `is_current` denies the replacement. It is
+/// asked last, because writing the new content can take long on a busy disk.
+pub(crate) fn write_atomic_if(
+    path: &Path,
+    content: &[u8],
+    is_current: impl FnOnce() -> bool,
+) -> std::io::Result<()> {
     static NEXT_ID: AtomicU32 = AtomicU32::new(0);
 
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -202,7 +212,13 @@ pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
             file.write_all(content)?;
             file.sync_all()
         })
-        .and_then(|()| fs::rename(&tmp, &target));
+        .and_then(|()| {
+            if is_current() {
+                fs::rename(&tmp, &target)
+            } else {
+                Err(ErrorKind::ResourceBusy.into())
+            }
+        });
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
