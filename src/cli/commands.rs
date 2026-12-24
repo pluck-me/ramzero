@@ -1,3 +1,4 @@
+use crate::cli::watch::char_width;
 use crate::cli::{
     AnalyzeArgs, BenchArgs, CleanArgs, ConfigAction, ConfigArgs, DaemonArgs, DoctorArgs,
     HistoryArgs, ProcessSort, StatusArgs, TaskAction, TaskArgs, TopArgs, TrimArgs,
@@ -32,7 +33,7 @@ use crate::winapi::{
 };
 use std::cmp::Ordering;
 use std::fmt::{self, Write as FmtWrite};
-use std::io::Write as IoWrite;
+use std::io::{ErrorKind, Write as IoWrite};
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
@@ -131,32 +132,46 @@ impl fmt::Display for DisplayDuration {
     }
 }
 
-/// Text cut to at most `.1` characters. Control characters are replaced, so a process name
-/// cannot inject terminal escape sequences.
+/// Text cut to at most `.1` terminal columns, and padded on the right to the width of the format
+/// specifier. Control characters are replaced, so a process name cannot inject terminal escape
+/// sequences.
 pub(super) struct DisplayTrunc<'a>(pub(super) &'a str, pub(super) usize);
 
 impl fmt::Display for DisplayTrunc<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let cut = self.0.chars().count() > self.1;
-        let keep = self.1.saturating_sub(usize::from(cut));
-        let mut sb = StackBuf::<160>::new();
-        for c in self.0.chars().take(keep) {
-            let _ = sb.write_char(if c.is_control() { '?' } else { c });
+        let cut = self.0.chars().map(char_width).sum::<usize>() > self.1;
+        let limit = self.1.saturating_sub(usize::from(cut));
+        let mut columns = 0;
+        for c in self.0.chars() {
+            if columns + char_width(c) > limit {
+                break;
+            }
+            columns += char_width(c);
+            f.write_char(if c.is_control() { '?' } else { c })?;
         }
         if cut && self.1 > 0 {
-            let _ = sb.write_char('…');
+            columns += 1;
+            f.write_char('\u{2026}')?;
         }
-        f.pad(sb.as_str())
+        // `Formatter::pad` counts characters, but a wide one takes two columns.
+        for _ in columns..f.width().unwrap_or(0) {
+            f.write_char(' ')?;
+        }
+        Ok(())
     }
 }
 
 #[inline]
 fn flush_stdout(buf: &str) -> Result<()> {
-    let stdout = std::io::stdout();
-    let mut lock = stdout.lock();
-    lock.write_all(buf.as_bytes())?;
-    lock.flush()?;
-    Ok(())
+    write_output(std::io::stdout().lock(), buf)
+}
+
+/// A reader that has seen enough is no error: `ramzero top | more`, then quit.
+fn write_output(mut out: impl IoWrite, text: &str) -> Result<()> {
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 #[inline]
@@ -275,10 +290,10 @@ fn write_proc_label(
 
     if let (true, Some(c)) = (use_color, color) {
         out.push_str(c);
-        let _ = write!(out, "{:<32}", sb.as_str());
+        let _ = write!(out, "{:<32}", DisplayTrunc(sb.as_str(), 32));
         out.push_str(RESET);
     } else {
-        let _ = write!(out, "{:<32}", sb.as_str());
+        let _ = write!(out, "{:<32}", DisplayTrunc(sb.as_str(), 32));
     }
 }
 
@@ -2838,6 +2853,35 @@ mod tests {
         assert_eq!(DisplayTrunc("abcd", 0).to_string(), "");
         assert_eq!(DisplayTrunc("a\x1b[2J\u{9b}", 9).to_string(), "a?[2J?");
         assert_eq!(format!("{:<5}|", DisplayTrunc("ab", 3)), "ab   |");
+    }
+
+    #[test]
+    fn wide_names_keep_the_columns_aligned() {
+        const NAME: &str = "\u{5fae}\u{4fe1}\u{6d4b}";
+        assert_eq!(format!("{:<8}|", DisplayTrunc(NAME, 6)), format!("{NAME}  |"));
+        assert_eq!(DisplayTrunc(NAME, 5).to_string(), "\u{5fae}\u{4fe1}\u{2026}");
+        assert_eq!(format!("{:<4}|", DisplayTrunc(NAME, 4)), "\u{5fae}\u{2026} |");
+
+        for name in ["a.exe", NAME, &NAME.repeat(9)] {
+            let mut label = String::new();
+            write_proc_label(&mut label, name, true, true, false);
+            assert_eq!(label.chars().map(char_width).sum::<usize>(), 32, "{label}");
+        }
+    }
+
+    #[test]
+    fn a_reader_that_leaves_early_is_no_error() {
+        struct Failing(ErrorKind);
+        impl IoWrite for Failing {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(self.0.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(write_output(Failing(ErrorKind::BrokenPipe), "x").is_ok());
+        assert!(write_output(Failing(ErrorKind::StorageFull), "x").is_err());
     }
 
     #[test]
