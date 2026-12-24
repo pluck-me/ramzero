@@ -68,6 +68,8 @@ const ITEMS: &[Item] = &[
 ];
 
 thread_local! {
+    /// Dots per inch of the content.
+    static DPI: Cell<u32> = const { Cell::new(96) };
     /// Row outlined for keyboard use; `None` until the keyboard is used.
     static FOCUS: Cell<Option<usize>> = const { Cell::new(None) };
 }
@@ -320,7 +322,7 @@ fn describe(prefs: &mut Prefs, dpi: u32, focus: Option<usize>) -> Vec<Part> {
 
 fn parts() -> Option<(Handle, Vec<Part>)> {
     let (window, mut prefs) = super::with(|app| (app.settings, app.prefs.clone()))?;
-    Some((window, describe(&mut prefs, window_dpi(window), FOCUS.get())))
+    Some((window, describe(&mut prefs, DPI.get(), FOCUS.get())))
 }
 
 static ACCESS: Access = Access::new("Settings", parts);
@@ -358,7 +360,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Handle, msg: u32, w: usize, l: isize) -
             paint_buffered(hwnd, &mut |hdc| {
                 let mut client = Rect::default();
                 GetClientRect(hwnd, &mut client);
-                render(hdc, &mut prefs, client, window_dpi(hwnd), FOCUS.get());
+                render(hdc, &mut prefs, client, DPI.get(), FOCUS.get());
             });
             0
         }
@@ -366,8 +368,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Handle, msg: u32, w: usize, l: isize) -
         WM_LBUTTONDOWN => {
             let x = i32::from(l as u16 as i16);
             let y = i32::from((l >> 16) as u16 as i16);
-            let dpi = window_dpi(hwnd);
-            let changed = super::with(|app| click(&mut app.prefs, x, y, dpi)).unwrap_or(false);
+            let changed = super::with(|app| click(&mut app.prefs, x, y, DPI.get())).unwrap_or(false);
             if changed {
                 super::prefs_changed();
                 InvalidateRect(hwnd, ptr::null(), 0);
@@ -388,6 +389,10 @@ unsafe extern "system" fn wnd_proc(hwnd: Handle, msg: u32, w: usize, l: isize) -
                 VK_SPACE | VK_LEFT | VK_RIGHT => on_press(hwnd, w),
                 _ => {}
             }
+            0
+        }
+        WM_EXITSIZEMOVE => {
+            refit(hwnd);
             0
         }
         WM_DPICHANGED => {
@@ -414,19 +419,35 @@ unsafe extern "system" fn wnd_proc(hwnd: Handle, msg: u32, w: usize, l: isize) -
 }
 
 fn resize(hwnd: Handle, dpi: u32) {
-    let (_, height) = item_rects(dpi);
-    let (w, h) = outer_size(scale(WIDTH, dpi), height, STYLE, false, dpi);
+    DPI.set(fit_window(hwnd, STYLE, false, dpi, (WIDTH, item_rects(96).1)));
     unsafe {
-        SetWindowPos(
-            hwnd,
-            ptr::null_mut(),
-            0,
-            0,
-            w,
-            h,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
         InvalidateRect(hwnd, ptr::null(), 0);
+    }
+}
+
+/// Follow a new text size, or a monitor with less room.
+pub fn refit(hwnd: Handle) {
+    let before = DPI.get();
+    resize(hwnd, window_dpi(hwnd));
+    if DPI.get() != before {
+        move_inside(hwnd, hwnd);
+    }
+}
+
+/// Move a window into the work area of the monitor where `near` is.
+pub fn move_inside(hwnd: Handle, near: Handle) {
+    let (mut rect, mut anchor) = (Rect::default(), Rect::default());
+    unsafe {
+        GetWindowRect(hwnd, &mut rect);
+        GetWindowRect(near, &mut anchor);
+    }
+    if let Some(area) = work_area(&anchor) {
+        let size = (rect.right - rect.left, rect.bottom - rect.top);
+        let (x, y) = keep_inside(area, rect.left, rect.top, size);
+        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        unsafe {
+            SetWindowPos(hwnd, ptr::null_mut(), x, y, 0, 0, flags);
+        }
     }
 }
 
@@ -485,21 +506,7 @@ pub fn open(owner: Handle, dark: bool, on_top: bool) -> Handle {
             set_dark_title_bar(hwnd, dark);
             resize(hwnd, window_dpi(hwnd));
             // The main window often sits in the corner above the tray.
-            let mut rect = Rect::default();
-            GetWindowRect(hwnd, &mut rect);
-            if let Some(area) = work_area(&anchor) {
-                let size = (rect.right - rect.left, rect.bottom - rect.top);
-                let (x, y) = keep_inside(area, rect.left, rect.top, size);
-                SetWindowPos(
-                    hwnd,
-                    ptr::null_mut(),
-                    x,
-                    y,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-            }
+            move_inside(hwnd, owner);
             ShowWindow(hwnd, SW_SHOW);
         }
         hwnd

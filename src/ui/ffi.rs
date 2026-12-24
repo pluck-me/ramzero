@@ -3,6 +3,7 @@
 
 #![allow(non_snake_case, clippy::upper_case_acronyms)]
 
+use super::paint::scale;
 use std::ffi::c_void;
 use std::mem::transmute;
 use std::ptr;
@@ -19,6 +20,7 @@ pub const WM_QUERYENDSESSION: u32 = 0x0011;
 pub const WM_ENDSESSION: u32 = 0x0016;
 pub const WM_ERASEBKGND: u32 = 0x0014;
 pub const WM_SYSCOLORCHANGE: u32 = 0x0015;
+pub const WM_SETTINGCHANGE: u32 = 0x001A;
 pub const WM_GETMINMAXINFO: u32 = 0x0024;
 pub const WM_DRAWITEM: u32 = 0x002B;
 pub const WM_MEASUREITEM: u32 = 0x002C;
@@ -42,6 +44,7 @@ pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
 pub const WM_MBUTTONUP: u32 = 0x0208;
 pub const WM_CONTEXTMENU: u32 = 0x007B;
 pub const WM_CAPTURECHANGED: u32 = 0x0215;
+pub const WM_EXITSIZEMOVE: u32 = 0x0232;
 pub const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_DPICHANGED: u32 = 0x02E0;
 pub const WM_HOTKEY: u32 = 0x0312;
@@ -627,6 +630,19 @@ extern "system" {
     fn ReleaseActCtx(context: Handle);
 }
 
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegGetValueW(
+        key: isize,
+        sub_key: *const u16,
+        value: *const u16,
+        flags: u32,
+        kind: *mut u32,
+        data: *mut c_void,
+        size: *mut u32,
+    ) -> i32;
+}
+
 /// Clear the inherit flag on our own standard handles before spawning a detached child.
 pub fn stop_inheriting_std_handles() {
     const HANDLE_FLAG_INHERIT: u32 = 1;
@@ -761,6 +777,63 @@ pub fn outer_size(width: i32, height: i32, style: u32, menu: bool, dpi: u32) -> 
         }
     }
     (rect.right - rect.left, rect.bottom - rect.top)
+}
+
+/// The text size that the user picked in the settings of Windows, in percent.
+fn text_size() -> u32 {
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+    const RRF_RT_REG_DWORD: u32 = 0x10;
+    let key = crate::winapi::to_wide(r"Software\Microsoft\Accessibility");
+    let name = crate::winapi::to_wide("TextScaleFactor");
+    let (mut percent, mut size) = (100u32, 4u32);
+    let data = ptr::addr_of_mut!(percent).cast();
+    unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, ptr::null_mut(), data, &mut size);
+    }
+    percent.clamp(100, 225)
+}
+
+/// Dots per inch for the content of a window: the scaling of the monitor and the text size, but not
+/// more than what fits. `size` is the content at 96 dots per inch, `room` the place for it.
+fn content_dpi(dpi: u32, text_size: u32, size: (i32, i32), room: (i32, i32)) -> u32 {
+    // The largest value for which `scale` stays inside.
+    let most = |length: i32, room: i32| ((i64::from(room.max(1)) * 96 + 47) / i64::from(length)) as u32;
+    (dpi * text_size / 100).min(most(size.0, room.0)).min(most(size.1, room.1)).max(1)
+}
+
+/// [`content_dpi`] for a window at `place`, whose title bar, menu and borders take `frame`.
+pub fn fitting_dpi(place: &Rect, dpi: u32, size: (i32, i32), frame: (i32, i32)) -> u32 {
+    let area = work_area(place).unwrap_or(Rect::new(0, 0, i32::MAX, i32::MAX));
+    let room = (area.right - area.left - frame.0, area.bottom - area.top - frame.1);
+    content_dpi(dpi, text_size(), size, room)
+}
+
+/// Fit `window` to a content that has this `size` at 96 dots per inch. Returns the dots per inch to
+/// draw it with.
+pub fn fit_window(window: Handle, style: u32, menu: bool, dpi: u32, size: (i32, i32)) -> u32 {
+    let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+    let mut frame = outer_size(0, 0, style, menu, dpi);
+    let mut content = dpi;
+    let (mut outer, mut client) = (Rect::default(), Rect::default());
+    unsafe {
+        GetWindowRect(window, &mut outer);
+    }
+    for _ in 0..3 {
+        content = fitting_dpi(&outer, dpi, size, frame);
+        let (width, height) = (scale(size.0, content) + frame.0, scale(size.1, content) + frame.1);
+        unsafe {
+            SetWindowPos(window, ptr::null_mut(), 0, 0, width, height, flags);
+            GetWindowRect(window, &mut outer);
+            GetClientRect(window, &mut client);
+        }
+        // The menu grows with the text size too, and can need a second line.
+        let real = (outer.right - outer.left - client.right, outer.bottom - outer.top - client.bottom);
+        if real == frame || unsafe { IsIconic(window) } != 0 {
+            break;
+        }
+        frame = real;
+    }
+    content
 }
 
 /// Create a list view. A program without a manifest gets the old common controls, which flicker and
@@ -933,6 +1006,46 @@ mod tests {
         assert!(hangs(handle.recv().unwrap() as Handle, 50));
         drop(end);
         owner.join().unwrap();
+    }
+
+    #[test]
+    fn content_follows_the_text_size_until_the_screen_is_full() {
+        use super::content_dpi;
+        let (main, screen) = ((336, 377), (1904, 973));
+        // The text size of 100 % changes nothing.
+        assert_eq!([96, 120, 144].map(|dpi| content_dpi(dpi, 100, main, screen)), [96, 120, 144]);
+        assert_eq!([115, 150, 225].map(|text| content_dpi(96, text, main, screen)), [110, 144, 216]);
+        // 300 % on a monitor with 1080 lines, also with a larger text on top. Width counts too.
+        assert_eq!([100, 225].map(|text| content_dpi(288, text, main, screen)), [247, 247]);
+        assert_eq!(content_dpi(288, 100, main, (500, 2000)), 142);
+        for dpi in 40..600 {
+            let content = content_dpi(dpi, 225, main, screen);
+            let height = |dpi| super::scale(main.1, dpi);
+            assert!(height(content) <= screen.1 && (content == dpi * 9 / 4 || height(content + 1) > screen.1));
+        }
+        assert_eq!(content_dpi(96, 100, main, (-5, -5)), 1, "no place at all");
+    }
+
+    #[test]
+    fn a_window_gets_exactly_its_content_and_stays_on_the_screen() {
+        use super::*;
+        let (class, none, size) = (crate::winapi::to_wide("STATIC"), ptr::null_mut(), (336, 377));
+        unsafe {
+            let window =
+                CreateWindowExW(0, class.as_ptr(), ptr::null(), WS_OVERLAPPEDWINDOW, 0, 0, 9, 9, none, none, none, none);
+            for dpi in [96, 144, 288, 960] {
+                let content = fit_window(window, WS_OVERLAPPEDWINDOW, false, dpi, size);
+                let (mut outer, mut client) = (Rect::default(), Rect::default());
+                GetWindowRect(window, &mut outer);
+                GetClientRect(window, &mut client);
+                assert_eq!((client.right, client.bottom), (scale(size.0, content), scale(size.1, content)));
+                let area = work_area(&outer).unwrap();
+                assert!(content <= dpi * text_size() / 100);
+                assert!(outer.right - outer.left <= area.right - area.left, "{outer:?}");
+                assert!(outer.bottom - outer.top <= area.bottom - area.top, "{outer:?}");
+            }
+            DestroyWindow(window);
+        }
     }
 
     #[test]

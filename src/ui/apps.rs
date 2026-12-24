@@ -8,7 +8,7 @@
 use super::ffi::*;
 use super::menu;
 use super::paint::{fill, frame, paint_buffered, scale, text, text_width, triangle, Fonts, Theme};
-use super::settings::keep_inside;
+use super::settings::{keep_inside, move_inside};
 use super::tray::copy_wide;
 use crate::config::{AppConfig, CleanConfig, ProcessList};
 use crate::error::Result;
@@ -346,8 +346,17 @@ impl State {
         self.fit_columns();
     }
 
+    /// Dots per inch of the content on a monitor with `dpi`.
+    fn content_dpi(&self, dpi: u32) -> u32 {
+        let mut rect = Rect::default();
+        unsafe {
+            GetWindowRect(self.hwnd, &mut rect);
+        }
+        fitting_dpi(&rect, dpi, MIN_SIZE, outer_size(0, 0, STYLE, false, dpi))
+    }
+
     fn set_dpi(&self, dpi: u32) {
-        let old = self.fonts.replace(Fonts::new(dpi));
+        let old = self.fonts.replace(Fonts::new(self.content_dpi(dpi)));
         let font = self.fonts.borrow().text;
         send(self.list.get(), WM_SETFONT, font as usize, 0);
         // Only now, because the list was still using them.
@@ -673,7 +682,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Handle, msg: u32, w: usize, l: isize) -
         WM_GETMINMAXINFO => {
             let dpi = state.dpi();
             let (width, height) = (scale(MIN_SIZE.0, dpi), scale(MIN_SIZE.1, dpi));
-            let (x, y) = outer_size(width, height, STYLE, false, dpi);
+            let (x, y) = outer_size(width, height, STYLE, false, window_dpi(hwnd));
             (*(l as *mut MinMaxInfo)).min_track_size = Point { x, y };
         }
         WM_DPICHANGED => {
@@ -721,6 +730,33 @@ pub fn is_trimming() -> bool {
     state().is_some_and(|state| state.trimming.get())
 }
 
+/// Follow a new text size. The window grows with its content, but not over the screen.
+pub fn refit() {
+    let Some(state) = state() else {
+        return;
+    };
+    let dpi = window_dpi(state.hwnd);
+    let (before, after) = (state.dpi(), state.content_dpi(dpi));
+    if after == before {
+        return;
+    }
+    state.set_dpi(dpi);
+    let mut rect = Rect::default();
+    unsafe {
+        GetWindowRect(state.hwnd, &mut rect);
+        if IsZoomed(state.hwnd) != 0 || IsIconic(state.hwnd) != 0 {
+            return;
+        }
+        let area = work_area(&rect).unwrap_or(rect);
+        let grown = |length: i32, room: i32| (length * after as i32 / before as i32).min(room);
+        let width = grown(rect.right - rect.left, area.right - area.left);
+        let height = grown(rect.bottom - rect.top, area.bottom - area.top);
+        let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+        SetWindowPos(state.hwnd, ptr::null_mut(), 0, 0, width, height, flags);
+    }
+    move_inside(state.hwnd, state.hwnd);
+}
+
 pub fn set_theme(dark: bool) {
     if let Some(state) = state() {
         state.set_theme(dark);
@@ -744,7 +780,8 @@ fn create(near: Rect, dpi: u32, dark: bool, on_top: bool) -> Option<Rc<State>> {
 
     let area = PLACE.get().unwrap_or_else(|| {
         let (left, top) = (near.left + 24, near.top + 40);
-        let (w, h) = outer_size(scale(SIZE.0, dpi), scale(SIZE.1, dpi), STYLE, false, dpi);
+        let content = fitting_dpi(&near, dpi, SIZE, outer_size(0, 0, STYLE, false, dpi));
+        let (w, h) = outer_size(scale(SIZE.0, content), scale(SIZE.1, content), STYLE, false, dpi);
         Rect::new(left, top, left + w, top + h)
     });
     let (w, h) = (area.right - area.left, area.bottom - area.top);
