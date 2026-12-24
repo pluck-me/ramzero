@@ -162,7 +162,7 @@ impl Default for DisplayConfig {
     }
 }
 
-fn portable_exe_dir() -> Option<PathBuf> {
+pub(crate) fn portable_exe_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     if dir.join("ramzero.toml").exists() {

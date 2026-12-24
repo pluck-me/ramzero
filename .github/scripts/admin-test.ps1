@@ -10,13 +10,26 @@ $gui = Join-Path $Bin 'ramzero-gui.exe'
 
 function Check([string] $what, [bool] $ok) {
     if (-not $ok) { throw "FAILED: $what" }
-    "ok: $what"
+    Write-Host "ok: $what"
 }
 function WaitFor([string] $what, [scriptblock] $condition) {
     for ($i = 0; $i -lt 50 -and -not (& $condition); $i++) { Start-Sleep -Milliseconds 200 }
     Check $what ([bool] (& $condition))
 }
 function HasTask([string] $name) { [bool] (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) }
+
+# The program that a task starts, if only administrators can change it
+function ProtectedProgram([string] $task) {
+    $program = (Get-ScheduledTask -TaskName $task).Actions[0].Execute
+    $writers = (Get-Acl $program).Access | Where-Object {
+        $_.AccessControlType -eq 'Allow' -and
+        ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]'Write, Delete') -and
+        $_.IdentityReference -notmatch 'SYSTEM|Administrators|TrustedInstaller'
+    }
+    Check "$task starts $program, which only administrators can change" `
+        ($program.StartsWith($env:ProgramFiles) -and -not $writers)
+    $program
+}
 
 # Every step of every preset
 foreach ($preset in 'safe', 'default', 'gaming', 'full', 'max', 'ultra') {
@@ -29,6 +42,7 @@ foreach ($preset in 'safe', 'default', 'gaming', 'full', 'max', 'ultra') {
 # The logon task and the daemon that it starts
 & $exe task install --mode daemon
 Check 'task install' (HasTask 'RamZeroElevated')
+$cliCopy = ProtectedProgram 'RamZeroElevated'
 & $exe task run
 WaitFor 'task run starts the daemon' { Get-Process ramzero -ErrorAction SilentlyContinue }
 
@@ -45,6 +59,7 @@ Check 'daemon --stop as a normal user' ($stop.ExitCode -eq 0)
 WaitFor 'the daemon has ended' { -not (Get-Process ramzero -ErrorAction SilentlyContinue) }
 & $exe task uninstall
 Check 'task uninstall' (-not (HasTask 'RamZeroElevated'))
+Check 'its copy is gone' (-not (Test-Path $cliCopy))
 
 # The startup switch in the menu of the tray app
 Add-Type -Namespace Win32 -Name User -MemberDefinition @'
@@ -57,9 +72,11 @@ $window = { [Win32.User]::FindWindowW('RamZeroGuiWindow', [NullString]::Value) }
 WaitFor 'the tray app starts' { (& $window) -ne 0 }
 [Win32.User]::PostMessageW((& $window), $WM_COMMAND, $STARTUP_TASK, 0) | Out-Null
 WaitFor 'startup switch on' { HasTask 'RamZeroGui' }
+$guiCopy = ProtectedProgram 'RamZeroGui'
 Start-Sleep 1
 [Win32.User]::PostMessageW((& $window), $WM_COMMAND, $STARTUP_TASK, 0) | Out-Null
 WaitFor 'startup switch off' { -not (HasTask 'RamZeroGui') }
+WaitFor 'its copy is gone too' { -not (Test-Path (Split-Path (Split-Path $guiCopy))) }
 [Win32.User]::PostMessageW((& $window), $WM_COMMAND, $EXIT, 0) | Out-Null
 WaitFor 'the tray app exits' { $app.HasExited }
 Check 'exit code of the tray app' ($app.ExitCode -eq 0)

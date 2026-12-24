@@ -1,5 +1,7 @@
 use crate::error::{MemError, Result};
+use crate::config::portable_exe_dir;
 use crate::winapi::elevate::{absolutize_path_args, join_win_args};
+use crate::winapi::protected_copy;
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
@@ -29,6 +31,10 @@ extern "system" {
         cch_wide_char: i32,
     ) -> i32;
 }
+
+/// Names of the copies that the tasks start, see [`protected_copy`].
+const CLI_COPY: &str = "ramzero.exe";
+const GUI_COPY: &str = "ramzero-gui.exe";
 
 /// Windows Task Scheduler task name for Skip-UAC elevated execution.
 pub const TASK_NAME: &str = "RamZeroElevated";
@@ -204,7 +210,13 @@ pub fn install_task(
     extra_args: &[String],
     config: Option<&Path>,
 ) -> Result<String> {
-    let exe_path = std::env::current_exe()?;
+    let current_exe = std::env::current_exe()?;
+    let exe_path = task_exe(
+        &current_exe,
+        CLI_COPY,
+        "Install Elevated Task",
+        "Administrator privileges (try `ramzero --elevate task install`)",
+    )?;
     let arguments = join_win_args(&installed_task_args(mode, extra_args, config));
     let xml = build_task_xml(
         &exe_path,
@@ -219,13 +231,40 @@ pub fn install_task(
         "Administrator privileges (try `ramzero --elevate task install`)",
     )?;
 
-    if combined.is_empty() {
-        Ok(format!(
-            "Scheduled task `{TASK_NAME}` installed successfully."
-        ))
+    let mut message = if combined.is_empty() {
+        format!("Scheduled task `{TASK_NAME}` installed successfully.")
     } else {
-        Ok(combined)
+        combined
+    };
+    if exe_path != current_exe {
+        message.push_str("\n  It starts a copy that no other program can change: ");
+        message.push_str(&exe_path.to_string_lossy());
     }
+    Ok(message)
+}
+
+/// The program for a task that starts `exe` with administrator rights. In a folder like Downloads
+/// any program could replace it, so the task gets a copy in Program Files.
+fn task_exe(
+    exe: &Path,
+    copy_name: &str,
+    operation: &'static str,
+    required: &'static str,
+) -> Result<PathBuf> {
+    if protected_copy::is_protected(exe)? {
+        return Ok(exe.to_path_buf());
+    }
+    // The copy would not find the settings next to the original.
+    if portable_exe_dir().is_some() {
+        return Err(MemError::InvalidInput(
+            "a portable RamZero can only have a startup task if its folder is in Program Files"
+                .into(),
+        ));
+    }
+    protected_copy::create(exe, copy_name).map_err(|e| match e.kind() {
+        io::ErrorKind::PermissionDenied => MemError::InsufficientPrivileges { operation, required },
+        _ => e.into(),
+    })
 }
 
 /// Remove the Skip-UAC scheduled task (`RamZeroElevated`).
@@ -237,6 +276,7 @@ pub fn uninstall_task() -> Result<String> {
         "Uninstall Elevated Task",
         "Administrator privileges (try `ramzero --elevate task uninstall`)",
     )?;
+    protected_copy::discard(CLI_COPY);
 
     if combined.is_empty() {
         Ok(format!(
@@ -416,14 +456,11 @@ fn current_user() -> Result<String> {
 /// Register the GUI logon task, started with `args`, for the current user (requires
 /// Administrator).
 pub fn install_gui_task(exe_path: &Path, args: &[String]) -> Result<()> {
-    let xml = build_task_xml(exe_path, &join_win_args(args), &current_user()?, true);
-    register_task(
-        GUI_TASK_NAME,
-        &xml,
-        "Install GUI startup task",
-        "Administrator privileges",
-    )
-    .map(|_| ())
+    const OPERATION: &str = "Install GUI startup task";
+    const REQUIRED: &str = "Administrator privileges";
+    let program = task_exe(exe_path, GUI_COPY, OPERATION, REQUIRED)?;
+    let xml = build_task_xml(&program, &join_win_args(args), &current_user()?, true);
+    register_task(GUI_TASK_NAME, &xml, OPERATION, REQUIRED).map(|_| ())
 }
 
 /// Create or overwrite task `name` from its XML definition.
@@ -481,8 +518,9 @@ pub fn uninstall_gui_task() -> Result<()> {
         "/Delete",
         "Uninstall GUI startup task",
         "Administrator privileges",
-    )
-    .map(|_| ())
+    )?;
+    protected_copy::discard(GUI_COPY);
+    Ok(())
 }
 
 #[cfg(test)]

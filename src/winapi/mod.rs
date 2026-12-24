@@ -6,6 +6,7 @@ pub mod nt;
 pub mod nt_ext;
 pub mod privileges;
 pub mod processes;
+pub mod protected_copy;
 pub mod scheduler;
 pub mod stop_event;
 pub mod volumes;

@@ -28,6 +28,8 @@ ramzero daemon --stop           # stop it, also when it runs hidden
 
 Run `ramzero --help` for all commands and options. Config lives in `%APPDATA%\ramzero\config.toml`.
 
+"Skip-UAC startup task" in the Settings menu starts RamZero as administrator at logon, without a prompt. The task runs a copy in `C:\Program Files\RamZero\startup`, where no other program can change it. Turn it off and on again after an update.
+
 ## Build
 
 ```powershell
