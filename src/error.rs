@@ -117,7 +117,7 @@ impl fmt::Display for MemError {
                 write!(f, "no process could be trimmed ({failed} failed), first: {first}")
             }
             Self::Io(e) => write!(f, "I/O error: {e}"),
-            Self::Parse(msg) => write!(f, "Parse error: {msg}"),
+            Self::Parse(msg) => f.write_str(msg),
             Self::InvalidInput(msg) => write!(f, "Invalid input: {msg}"),
         }
     }
