@@ -8,8 +8,14 @@ on:
 
 jobs:
   windows:
-    name: Build, Test & Clippy (Windows)
-    runs-on: windows-latest
+    name: Build, Test & Clippy (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows, runner: windows-latest }
+          - { name: Windows on ARM, runner: windows-11-arm }
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -39,3 +45,7 @@ jobs:
               throw "$exe needs the Visual C++ Redistributable"
             }
           }
+
+      - name: Test the administrator features
+        shell: pwsh
+        run: .github\scripts\admin-test.ps1 -Bin target\release
