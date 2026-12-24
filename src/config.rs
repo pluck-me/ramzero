@@ -128,7 +128,7 @@ impl CleanConfig {
     pub(crate) fn honor_exclusions(&self, mut regions: Vec<MemoryRegion>) -> Vec<MemoryRegion> {
         let built_in = Self::default().excluded_processes;
         let mut names = self.excluded_processes.iter().map(|name| name.trim());
-        if names.any(|n| !n.is_empty() && !built_in.iter().any(|b| b.eq_ignore_ascii_case(n))) {
+        if names.any(|n| !n.is_empty() && !is_listed(&built_in, n)) {
             use_smart_working_set(&mut regions);
         }
         regions
@@ -1585,7 +1585,7 @@ modified_threshold_mb = "none"
             (has(MemoryRegion::WorkingSet), has(MemoryRegion::SmartWorkingSet))
         };
         assert_eq!(flushes(&[]), (true, false));
-        assert_eq!(flushes(&["", " ", " DWM.EXE "]), (true, false));
+        assert_eq!(flushes(&["", " ", " DWM.EXE ", "lsass"]), (true, false));
         assert_eq!(flushes(&["game.exe"]), (false, true));
     }
 
