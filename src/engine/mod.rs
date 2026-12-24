@@ -2,6 +2,7 @@
 //! Zero external dependencies; UI-agnostic by design.
 
 pub mod daemon;
+pub mod idle;
 
 use crate::error::{MemError, Result};
 use crate::format::{fmt_local_timestamp, format_bytes};

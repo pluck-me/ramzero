@@ -60,6 +60,9 @@ pub struct DaemonConfig {
     pub modified_threshold_mb: Option<u64>,
     /// Trigger periodic cleanup every N seconds (None disables).
     pub interval_secs: Option<u64>,
+    /// Trim the apps that nobody used for N seconds, each once until it is used again (None
+    /// disables).
+    pub trim_idle_secs: Option<u64>,
     /// Minimum cooldown in seconds between automatic cleanups (prevents thrashing loops).
     pub cooldown_secs: u64,
     /// Hysteresis (%): the cooldown doubles, up to 30 minutes, while RAM returns to the threshold
@@ -143,6 +146,7 @@ impl Default for DaemonConfig {
             standby_threshold_mb: None,
             modified_threshold_mb: None,
             interval_secs: None,
+            trim_idle_secs: None,
             cooldown_secs: 60,
             hysteresis_percent: 5.0,
             preset: CleanPreset::Default,
@@ -480,6 +484,14 @@ impl AppConfig {
                 out.push_str("# interval_secs = 1800\n");
             }
         }
+        match self.daemon.trim_idle_secs {
+            Some(v) => {
+                let _ = writeln!(out, "trim_idle_secs = {}", v);
+            }
+            None => {
+                out.push_str("# trim_idle_secs = 600\n");
+            }
+        }
         let _ = writeln!(out, "cooldown_secs = {}", self.daemon.cooldown_secs);
         out.push_str("hysteresis_percent = ");
         write_f64(
@@ -740,6 +752,9 @@ fn apply_kv(
         }
         (Section::Daemon, "interval_secs") => {
             cfg.daemon.interval_secs = parse_opt_u64(val, key, line_no)?;
+        }
+        (Section::Daemon, "trim_idle_secs") => {
+            cfg.daemon.trim_idle_secs = parse_opt_u64(val, key, line_no)?;
         }
         (Section::Daemon, "cooldown_secs") => {
             cfg.daemon.cooldown_secs = parse_u64(val, key, line_no)?;
@@ -1401,6 +1416,7 @@ mod tests {
                 standby_threshold_mb: Some(4096),
                 modified_threshold_mb: Some(1536),
                 interval_secs: Some(900),
+                trim_idle_secs: Some(600),
                 cooldown_secs: 120,
                 hysteresis_percent: 7.5,
                 preset: CleanPreset::Ultra,

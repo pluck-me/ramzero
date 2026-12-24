@@ -2,14 +2,17 @@
 //! Reuses a single `ProcessScanner` and calls `winapi::self_trim_footprint()` after startup
 //! and every tick/cleanup so `ramzero` stays under 1 MiB resident working set.
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, CleanConfig};
+use crate::engine::idle::{trim_idle, IdleTracker};
 use crate::engine::{execute_clean, CleanPreset, CleanReport, CleanRequest, MemoryRegion};
 use crate::error::Result;
 use crate::history::HistoryStore;
 use crate::winapi::memory::{query_memory_snapshot, MemorySnapshot};
 use crate::winapi::nt_ext::EcoLedger;
 use crate::winapi::privileges::enable_all_memory_privileges;
-use crate::winapi::processes::{find_running_matching_with, ProcessScanner};
+use crate::winapi::processes::{
+    find_running_matching_with, get_foreground_pid, ProcessScanner,
+};
 use crate::winapi::stop_event::StopEvent;
 use crate::winapi::{get_self_memory_bytes, self_trim_footprint};
 use std::time::{Duration, Instant};
@@ -24,6 +27,7 @@ pub enum DaemonEvent {
         standby_threshold_mb: Option<u64>,
         modified_threshold_mb: Option<u64>,
         interval_secs: Option<u64>,
+        trim_idle_secs: Option<u64>,
         cooldown_secs: u64,
         self_ws_bytes: u64,
     },
@@ -121,9 +125,9 @@ impl ThresholdGate {
 }
 
 /// Autonomous memory watchdog daemon with threshold hysteresis, standby-bloat and
-/// modified-list backlog triggers, critical-RAM auto-escalation, interval scheduling,
-/// cooldown protection, process-aware pausing, and continuous self-trimming. Runs until `stop`
-/// is set.
+/// modified-list backlog triggers, critical-RAM auto-escalation, interval scheduling, trimming of
+/// idle apps, cooldown protection, process-aware pausing, and continuous self-trimming. Runs until
+/// `stop` is set.
 pub fn run_daemon<F: FnMut(DaemonEvent)>(
     config: &AppConfig,
     stop: &StopEvent,
@@ -142,6 +146,7 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
     let standby_threshold_mb = dcfg.standby_threshold_mb.filter(|&mb| mb > 0 && can_purge);
     let modified_threshold_mb = dcfg.modified_threshold_mb.filter(|&mb| mb > 0 && can_purge);
     let interval_secs = dcfg.interval_secs.filter(|&iv| iv > 0);
+    let trim_idle_secs = dcfg.trim_idle_secs.filter(|&secs| secs > 0);
     let history = if config.general.log_history {
         Some(HistoryStore::open(config.general.max_history_entries))
     } else {
@@ -162,6 +167,7 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
         standby_threshold_mb,
         modified_threshold_mb,
         interval_secs,
+        trim_idle_secs,
         cooldown_secs: dcfg.cooldown_secs,
         self_ws_bytes: startup_ws,
     });
@@ -186,6 +192,9 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
     let interval_cfg = interval_secs.map(|iv| (iv, Duration::from_secs(iv)));
     let has_pause_rules = !dcfg.pause_when_running.is_empty();
     let modified_drain_ms = dcfg.adaptive_drain_ms.max(500);
+    let mut idle = trim_idle_secs.map(|secs| {
+        (IdleTracker::new(Duration::from_secs(secs), poll), ProcessScanner::for_rare_scans())
+    });
 
     while !stop.is_set() {
         let snap = match query_memory_snapshot() {
@@ -395,21 +404,23 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
             };
 
             match result {
-                Ok(report) => {
-                    if let Some(ref store) = history {
-                        let _ = store.append(&report);
-                    }
-                    self_trim_footprint();
-                    let (post_ws, _) = get_self_memory_bytes();
-                    on_event(DaemonEvent::Triggered {
-                        reason,
-                        report,
-                        self_ws_bytes: post_ws,
-                    });
-                }
+                Ok(report) => on_event(finish_clean(reason, report, history.as_ref())),
                 Err(e) => {
                     on_event(DaemonEvent::Error(e.to_string()));
                 }
+            }
+        } else if let Some((tracker, scanner)) = idle.as_mut() {
+            // This does not touch the apps in use, so neither the cooldown nor the interval
+            // starts over.
+            let hard_trim = config.clean.hard_trim || dcfg.preset.default_hard_trim();
+            match poll_idle_apps(tracker, scanner, &config.clean, hard_trim) {
+                Ok(Some(mut report)) => {
+                    let reason = std::mem::take(&mut report.source);
+                    report.source = build_daemon_source(&reason);
+                    on_event(finish_clean(reason, report, history.as_ref()));
+                }
+                Ok(None) => {}
+                Err(e) => on_event(DaemonEvent::Error(e.to_string())),
             }
         }
 
@@ -420,6 +431,42 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
 
     on_event(DaemonEvent::Stopped);
     Ok(())
+}
+
+/// Save a finished cleanup in the history and turn it into an event.
+fn finish_clean(reason: String, report: CleanReport, history: Option<&HistoryStore>) -> DaemonEvent {
+    if let Some(store) = history {
+        let _ = store.append(&report);
+    }
+    self_trim_footprint();
+    let (self_ws_bytes, _) = get_self_memory_bytes();
+    DaemonEvent::Triggered {
+        reason,
+        report,
+        self_ws_bytes,
+    }
+}
+
+/// Look for apps that nobody uses, if it is time for that, and trim them.
+fn poll_idle_apps(
+    tracker: &mut IdleTracker,
+    scanner: &mut ProcessScanner,
+    rules: &CleanConfig,
+    hard_trim: bool,
+) -> Result<Option<CleanReport>> {
+    let now = Instant::now();
+    if let Some(pid) = get_foreground_pid().filter(|_| rules.protect_foreground) {
+        tracker.see_foreground(pid, now);
+    }
+    if !tracker.due(now) {
+        return Ok(None);
+    }
+    let list = scanner.scan();
+    scanner.shrink();
+    match tracker.update(now, &list?, rules) {
+        pids if pids.is_empty() => Ok(None),
+        pids => trim_idle(pids, hard_trim),
+    }
 }
 
 /// New interval anchor after a scheduled run that was due at `anchor + every` finished at `now`.

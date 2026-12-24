@@ -14,6 +14,9 @@ const KTHREAD_STATE_WAITING: u32 = 5;
 const KWAIT_REASON_SUSPENDED: u32 = 5;
 
 const INITIAL_SCAN_BUFFER: usize = 256 * 1024;
+/// `HeapCreate` documents that blocks of more than 1 MiB come from `VirtualAlloc`. Only those go
+/// back to Windows when they are freed, while the heap keeps the memory of smaller ones.
+const RELEASED_SCAN_BUFFER: usize = 1100 * 1024;
 const SCAN_BUFFER_PADDING: usize = 16 * 1024;
 const MAX_SCAN_BUFFER: usize = 64 * 1024 * 1024;
 const INITIAL_PROCESS_CAPACITY: usize = 256;
@@ -125,6 +128,13 @@ pub struct ProcessMemoryInfo {
     pub parent_pid: u32,
     /// Start time. Windows uses an id again, so only both together name one process.
     pub created: i64,
+    /// Processor cycles of its threads. The processor times are counted in clock ticks and can miss
+    /// a program that works in short bursts.
+    pub cycles: u64,
+    /// Bytes of all reads, writes and other transfers, which include the network.
+    pub io_bytes: u64,
+    /// How often its threads started to run.
+    pub context_switches: u64,
 }
 
 /// Grow `buf` to `target` bytes. Without `try_reserve_exact`, the program would end if Windows has
@@ -162,6 +172,15 @@ impl ProcessScanner {
             buf: Vec::new(),
             desired_buf_len: INITIAL_SCAN_BUFFER,
             last_count: 0,
+        }
+    }
+
+    /// For a scan now and then in a program that runs for days: the buffer does not stay in its
+    /// memory after [`Self::shrink`] or drop.
+    pub fn for_rare_scans() -> Self {
+        Self {
+            desired_buf_len: RELEASED_SCAN_BUFFER,
+            ..Self::new()
         }
     }
 
@@ -279,6 +298,18 @@ impl ProcessScanner {
                     is_suspended,
                     parent_pid: spi.inherited_from_unique_process_id as u32,
                     created: spi.create_time,
+                    cycles: spi.cycle_time,
+                    io_bytes: (spi.read_transfer_count as u64)
+                        .wrapping_add(spi.write_transfer_count as u64)
+                        .wrapping_add(spi.other_transfer_count as u64),
+                    context_switches: thread_entries(
+                        buf,
+                        offset + PROCESS_ENTRY_SIZE,
+                        entry_end,
+                        spi.number_of_threads,
+                    )
+                    .map(|t| u64::from(t.context_switches))
+                    .sum(),
                 });
             }
         }
@@ -371,34 +402,30 @@ fn extract_image_name(us: &UnicodeString, pid: u32, buf: &[u8]) -> String {
     }
 }
 
-fn detect_suspended(buf: &[u8], threads_offset: usize, entry_end: usize, num_threads: u32) -> bool {
-    if num_threads == 0 {
-        return false;
-    }
-    let thread_stride = size_of::<SystemThreadInformation>();
-    let total_thread_bytes = match (num_threads as usize).checked_mul(thread_stride) {
-        Some(n) => n,
-        None => return false,
-    };
-    let limit = entry_end.min(buf.len());
-    if threads_offset.saturating_add(total_thread_bytes) > limit {
-        return false;
-    }
+/// The thread entries that follow a process entry, or none if they would not fit.
+fn thread_entries(
+    buf: &[u8],
+    threads_offset: usize,
+    entry_end: usize,
+    num_threads: u32,
+) -> impl Iterator<Item = SystemThreadInformation> + '_ {
+    const STRIDE: usize = size_of::<SystemThreadInformation>();
+    let end = threads_offset.saturating_add((num_threads as usize).saturating_mul(STRIDE));
+    let bytes = if end <= entry_end.min(buf.len()) { &buf[threads_offset..end] } else { &[] };
+    // SAFETY: every chunk has the size of one entry, which is valid for any bytes.
+    bytes
+        .as_chunks::<STRIDE>()
+        .0
+        .iter()
+        .map(|entry| unsafe { entry.as_ptr().cast::<SystemThreadInformation>().read_unaligned() })
+}
 
-    let mut t_ptr = unsafe { buf.as_ptr().add(threads_offset) };
-    for _ in 0..(num_threads as usize) {
-        let sti_ptr = t_ptr as *const SystemThreadInformation;
-        let state = unsafe { std::ptr::addr_of!((*sti_ptr).thread_state).read_unaligned() };
-        if state != KTHREAD_STATE_WAITING {
-            return false;
-        }
-        let reason = unsafe { std::ptr::addr_of!((*sti_ptr).wait_reason).read_unaligned() };
-        if reason != KWAIT_REASON_SUSPENDED {
-            return false;
-        }
-        t_ptr = unsafe { t_ptr.add(thread_stride) };
-    }
-    true
+fn detect_suspended(buf: &[u8], threads_offset: usize, entry_end: usize, num_threads: u32) -> bool {
+    let mut threads = thread_entries(buf, threads_offset, entry_end, num_threads).peekable();
+    threads.peek().is_some()
+        && threads.all(|t| {
+            t.thread_state == KTHREAD_STATE_WAITING && t.wait_reason == KWAIT_REASON_SUSPENDED
+        })
 }
 
 #[inline]
@@ -745,7 +772,7 @@ fn select_eligible(
 
 /// Surgically trim working sets of matching processes using 1 syscall before and 1 syscall after.
 pub fn trim_processes(opts: &TrimOptions) -> Result<ProcessTrimReport> {
-    let mut scanner = ProcessScanner::new();
+    let mut scanner = ProcessScanner::for_rare_scans();
     let before_procs = scanner.scan()?;
 
     let mut report = ProcessTrimReport {
@@ -1174,6 +1201,7 @@ mod tests {
             .find(|p| p.pid == std::process::id())
             .expect("own process listed");
         assert!(me.working_set_bytes > 0 && me.thread_count > 0 && !me.is_suspended);
+        assert!(me.created > 0 && me.cycles > 0 && me.context_switches > 0);
 
         let names = [me.name.to_uppercase()];
         let found = find_running_matching_with(&mut scanner, &names);
