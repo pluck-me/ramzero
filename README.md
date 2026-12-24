@@ -14,7 +14,7 @@
 
 ## Usage
 
-Download prebuilt binaries from [Releases](https://github.com/pluck-me/ramzero/releases), or [build from source](#build).
+Download prebuilt binaries for x64 or ARM64 from [Releases](https://github.com/pluck-me/ramzero/releases), or [build from source](#build).
 
 ```powershell
 ramzero-gui.exe                 # tray app and compact window (F2 settings, Ctrl+F1 clean)
