@@ -25,7 +25,8 @@ use crate::winapi::processes::{
     TrimOptions,
 };
 use crate::winapi::scheduler::{
-    install_task, query_task_status, run_task_now, uninstall_task, TaskMode, TaskStatus, TASK_NAME,
+    install_task, query_task_status, run_task_now, task_is_outdated, uninstall_task, TaskMode,
+    TaskStatus, TASK_NAME,
 };
 use crate::winapi::stop_event::StopEvent;
 use crate::winapi::{
@@ -786,6 +787,9 @@ pub fn cmd_task(args: &TaskArgs, config: Option<&Path>, use_color: bool) -> Resu
                 if st.installed {
                     let _ = writeln!(out, "  Next Run  : {}", st.next_run);
                     let _ = writeln!(out, "  Last Run  : {}", st.last_run);
+                    if std::env::current_exe().is_ok_and(|exe| task_is_outdated(&exe)) {
+                        out.push_str("\n  It starts another version of RamZero. Install it again to update it.\n");
+                    }
                 } else {
                     out.push_str("\n  Install with: ");
                     write_paint(

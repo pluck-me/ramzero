@@ -229,6 +229,7 @@ pub fn install_task(
         "Administrator privileges (try `ramzero --elevate task install`)",
     )?;
 
+    protected_copy::discard_unused(CLI_COPY, &exe_path);
     let mut message = if combined.is_empty() {
         format!("Scheduled task `{TASK_NAME}` installed successfully.")
     } else {
@@ -239,6 +240,18 @@ pub fn install_task(
         message.push_str(&exe_path.to_string_lossy());
     }
     Ok(message)
+}
+
+/// Whether the elevated task starts a copy of another version than `exe`.
+pub fn task_is_outdated(exe: &Path) -> bool {
+    protected_copy::is_outdated(exe, CLI_COPY)
+}
+
+/// The same for the logon task of the tray app. A portable RamZero cannot replace the copy.
+pub fn gui_task_is_outdated(exe: &Path) -> bool {
+    portable_exe_dir().is_none()
+        && protected_copy::is_outdated(exe, GUI_COPY)
+        && gui_task_installed().unwrap_or(true)
 }
 
 /// The program for a task that starts `exe` with administrator rights. In a folder like Downloads
@@ -455,7 +468,16 @@ pub fn install_gui_task(exe_path: &Path, args: &[String]) -> Result<()> {
     const REQUIRED: &str = "Administrator privileges";
     let program = task_exe(exe_path, GUI_COPY, OPERATION, REQUIRED)?;
     let xml = build_task_xml(&program, &join_win_args(args), &current_user()?, true);
-    register_task(GUI_TASK_NAME, &xml, OPERATION, REQUIRED).map(|_| ())
+    register_task(GUI_TASK_NAME, &xml, OPERATION, REQUIRED)?;
+    protected_copy::discard_unused(GUI_COPY, &program);
+    Ok(())
+}
+
+/// Let the GUI logon task start this version (requires Administrator). The task keeps its user and
+/// its options.
+pub fn update_gui_copy(exe: &Path) -> Result<()> {
+    let result = protected_copy::create(exe, GUI_COPY);
+    result.map(|_| ()).map_err(|e| needs_admin(e, "Update GUI startup task", "Administrator privileges"))
 }
 
 /// Create or overwrite task `name` from its XML definition.

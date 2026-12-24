@@ -234,6 +234,21 @@ pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     write_atomic_if(path, content, || true)
 }
 
+/// Try a file operation again for a moment while another program locks the file.
+pub(crate) fn while_locked<T>(mut operation: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    for _ in 0..5 {
+        match operation() {
+            Err(e) if matches!(e.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION)) => {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+            done => return done,
+        }
+    }
+    operation()
+}
+
 /// [`write_atomic`], but keep the previous file if `is_current` denies the replacement. It is
 /// asked last, because writing the new content can take long on a busy disk.
 pub(crate) fn write_atomic_if(
