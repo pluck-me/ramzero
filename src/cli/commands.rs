@@ -909,6 +909,7 @@ fn clean_request(args: &CleanArgs, cfg: &AppConfig) -> CleanRequest {
         dry_run: args.dry_run,
         allow_freeze_regions: args.allow_freeze || preset_allows_freeze,
         protect_foreground,
+        last_app: None,
         excluded_processes: excluded,
         trim_min_mb: args.min_mb.unwrap_or(cfg.clean.trim_min_mb),
         hard_trim: args.hard_trim || default_hard_trim,
@@ -1154,6 +1155,7 @@ pub fn cmd_trim(args: &TrimArgs, cfg: &AppConfig, use_color: bool) -> Result<()>
         names: args.name.clone(),
         exclude_names: exclude,
         protect_foreground: !args.include_foreground,
+        last_app: None,
         min_ws_bytes: args
             .min_mb
             .unwrap_or(cfg.clean.trim_min_mb)
@@ -2769,6 +2771,7 @@ mod tests {
             names: Vec::new(),
             exclude_names: Vec::new(),
             protect_foreground: true,
+            last_app: None,
             suspended_only: false,
             hard_trim: false,
             passes: 1,
@@ -2799,6 +2802,7 @@ mod tests {
             dry_run: true,
             allow_freeze_regions: false,
             protect_foreground: true,
+            last_app: None,
             excluded_processes: Vec::new(),
             trim_min_mb: 32,
             hard_trim: false,

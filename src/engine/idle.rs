@@ -7,7 +7,7 @@ use crate::format::{fmt_local_timestamp, format_bytes};
 use crate::winapi::memory::query_memory_snapshot;
 use crate::winapi::privileges::enable_all_memory_privileges;
 use crate::winapi::processes::{
-    is_listed, trim_processes, ProcessMemoryInfo, ProcessTrimItem, TrimOptions,
+    is_listed, trim_processes, AppTree, ProcessMemoryInfo, ProcessTrimItem, TrimOptions,
 };
 use std::time::{Duration, Instant};
 
@@ -24,10 +24,7 @@ const ACTIVE_WAKEUPS: f64 = 50.0;
 /// One process, as of the last list.
 #[derive(Debug)]
 struct Tracked {
-    pid: u32,
     created: i64,
-    /// Hash of the name. An app often runs as many processes with the same name.
-    app: u64,
     cycles: u64,
     io_bytes: u64,
     context_switches: u64,
@@ -43,7 +40,9 @@ pub struct IdleTracker {
     every: Duration,
     next_list: Option<Instant>,
     last_list: Option<Instant>,
+    /// In the order of the last list, as in `tree`.
     processes: Vec<Tracked>,
+    tree: AppTree,
 }
 
 impl IdleTracker {
@@ -58,6 +57,7 @@ impl IdleTracker {
             next_list: None,
             last_list: None,
             processes: Vec::new(),
+            tree: AppTree::default(),
         }
     }
 
@@ -72,13 +72,12 @@ impl IdleTracker {
     }
 
     /// The app of process `pid` is in the foreground. Call it on every poll, or a short visit
-    /// between two lists goes unnoticed.
+    /// between two lists goes unnoticed. What belongs to the app is known from the last list.
     pub fn see_foreground(&mut self, pid: u32, now: Instant) {
-        if let Some(app) = self.processes.iter().find(|p| p.pid == pid).map(|p| p.app) {
-            for process in self.processes.iter_mut().filter(|p| p.app == app) {
-                process.active_at = now;
-                process.trimmed = false;
-            }
+        let in_use = self.tree.parts_of(&[Some(pid)]);
+        for (process, _) in self.processes.iter_mut().zip(in_use).filter(|(_, in_use)| *in_use) {
+            process.active_at = now;
+            process.trimmed = false;
         }
     }
 
@@ -95,38 +94,34 @@ impl IdleTracker {
         // The PC slept, or `pause_when_running` held the lists back. Start over, or everything
         // would be trimmed just when the user comes back.
         if elapsed > self.every * 3 {
-            self.processes.clear();
+            self.tree = AppTree::default();
         }
 
         // A counter can also go down: the wakeups of a thread are gone when it ends.
         let below = |count: u64, before: u64, limit_per_sec: f64| {
             (count.saturating_sub(before) as f64) < limit_per_sec * elapsed.as_secs_f64()
         };
-        let foreground = list
-            .iter()
-            .find(|p| p.is_foreground && rules.protect_foreground)
-            .map(|p| app_of(&p.name));
+        let tree = AppTree::new(list);
+        let foreground = list.iter().find(|p| p.is_foreground && rules.protect_foreground);
+        let in_use = tree.parts_of(&[foreground.map(|p| p.pid)]);
         let min_ws_bytes = rules.trim_min_mb.saturating_mul(1024 * 1024);
         let own_pid = std::process::id();
         let mut idle = Vec::new();
         let mut processes = Vec::with_capacity(list.len());
-        for p in list {
-            let app = app_of(&p.name);
-            // Not sorted for a faster search, because that adds 4 KB to the program.
+        for (p, in_use) in list.iter().zip(in_use) {
             let quiet = self
-                .processes
-                .iter()
-                .find(|t| (t.pid, t.created) == (p.pid, p.created))
+                .tree
+                .position(p.pid)
+                .map(|at| &self.processes[at])
                 .filter(|t| {
-                    foreground != Some(app)
+                    t.created == p.created
+                        && !in_use
                         && below(p.cycles, t.cycles, ACTIVE_CYCLES)
                         && below(p.io_bytes, t.io_bytes, ACTIVE_BYTES)
                         && below(p.context_switches, t.context_switches, ACTIVE_WAKEUPS)
                 });
             let mut tracked = Tracked {
-                pid: p.pid,
                 created: p.created,
-                app,
                 cycles: p.cycles,
                 io_bytes: p.io_bytes,
                 context_switches: p.context_switches,
@@ -147,15 +142,9 @@ impl IdleTracker {
             processes.push(tracked);
         }
         self.processes = processes;
+        self.tree = tree;
         idle
     }
-}
-
-/// FNV-1a over the name in lower case.
-fn app_of(name: &str) -> u64 {
-    name.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(byte.to_ascii_lowercase())).wrapping_mul(0x0000_0100_0000_01b3)
-    })
 }
 
 /// Trim the processes that [`IdleTracker::update`] returned. The `source` of the report names the
@@ -341,6 +330,24 @@ mod tests {
         pc.rules.protect_foreground = false;
         let trimmed = pc.minutes(0, 40, |pc, _| pc.foreground(11));
         assert_eq!(trimmed, [(10, 11), (10, 13), (10, 15), (10, 17)]);
+    }
+
+    #[test]
+    fn helpers_with_another_name_are_used_with_their_app() {
+        let mut pc = Pc::new(600, &[(11, "mail.exe"), (13, "chat.exe"), (15, "webview.exe")]);
+        pc.run(17, "webview.exe");
+        pc.app(15).parent_pid = 11;
+        pc.app(17).parent_pid = 13;
+        let trimmed = pc.minutes(0, 40, |pc, minute| {
+            pc.foreground(if minute < 20 { 11 } else { 0 });
+            if minute == 25 {
+                // A look at the chat between two lists.
+                let now = pc.start + Duration::from_secs(60 * minute - 30);
+                pc.tracker.see_foreground(13, now);
+            }
+        });
+        // The mail was last seen in minute 19.
+        assert_eq!(trimmed, [(10, 13), (10, 17), (29, 11), (29, 15), (35, 13), (35, 17)]);
     }
 
     #[test]

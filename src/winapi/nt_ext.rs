@@ -8,7 +8,7 @@ use crate::winapi::nt::{
     STATUS_INFO_LENGTH_MISMATCH, SYSTEM_MEMORY_LIST_INFORMATION,
 };
 use crate::winapi::processes::{
-    get_foreground_pid, is_listed, list_processes_memory, ProcessMemoryInfo,
+    app_of, get_foreground_pid, is_listed, list_processes_memory, AppTree, ProcessMemoryInfo,
 };
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -385,7 +385,8 @@ fn restore(pid: u32, created: i64, priority: u32) {
 struct Lowered {
     pid: u32,
     created: i64,
-    name: String,
+    /// The apps that it is a part of, itself first.
+    apps: Vec<u64>,
     priority: u32,
     /// When it was lowered.
     since: i64,
@@ -490,7 +491,7 @@ impl EcoLedger {
         any
     }
 
-    /// Restore the app in the foreground, including its helper processes of the same name.
+    /// Restore the app in the foreground with all its processes.
     pub fn restore_foreground(&mut self) {
         if self.is_empty() {
             return;
@@ -518,12 +519,13 @@ impl EcoLedger {
     }
 
     fn restore_named(&mut self, name: &str) -> bool {
-        self.restore_picked(|l| l.name.eq_ignore_ascii_case(name))
+        let app = app_of(name);
+        self.restore_picked(|l| l.apps.contains(&app))
     }
 
     /// Lower one process. `Some(false)` when it already is at the lowest priority, by an earlier
     /// cleanup or its own choice, and `None` when it cannot be changed.
-    fn lower(&mut self, api: PriorityApi, pid: u32, name: &str) -> Option<bool> {
+    fn lower(&mut self, api: PriorityApi, pid: u32, apps: Vec<u64>) -> Option<bool> {
         let access = PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION;
         let process = Process::open(access, pid)?;
         let priority = process.memory_priority(api)?;
@@ -541,7 +543,7 @@ impl EcoLedger {
         self.lowered.push(Lowered {
             pid,
             created,
-            name: name.to_string(),
+            apps,
             priority,
             since,
         });
@@ -557,30 +559,40 @@ impl Drop for EcoLedger {
 
 /// Lower the Windows memory priority of idle/background processes to `MEMORY_PRIORITY_VERY_LOW`
 /// so the Memory Manager evicts background pages before active foreground apps or games.
-/// `ledger` restores them later.
+/// `last_app` is protected like the app in the foreground. `ledger` restores them later.
 pub fn lower_background_memory_priority(
     excluded: &[String],
     protect_foreground: bool,
+    last_app: Option<u32>,
+    min_ws_bytes: u64,
+    ledger: &mut EcoLedger,
+) -> Result<PrioritySweepReport> {
+    let procs = list_processes_memory()?;
+    lower_listed(&procs, excluded, protect_foreground, last_app, min_ws_bytes, ledger)
+}
+
+fn lower_listed(
+    procs: &[ProcessMemoryInfo],
+    excluded: &[String],
+    protect_foreground: bool,
+    last_app: Option<u32>,
     min_ws_bytes: u64,
     ledger: &mut EcoLedger,
 ) -> Result<PrioritySweepReport> {
     let api = priority_api()?;
     let self_pid = std::process::id();
-    let procs = list_processes_memory()?;
-    // Browsers and many other apps do most of their work in helper processes of the same name.
-    let foreground = procs
-        .iter()
-        .find(|p| protect_foreground && p.is_foreground)
-        .map(|p| p.name.as_str());
+    let tree = AppTree::new(procs);
+    let foreground = procs.iter().find(|p| protect_foreground && p.is_foreground).map(|p| p.pid);
+    let in_use = tree.parts_of(&[foreground, last_app]);
 
-    ledger.settle(&procs);
+    ledger.settle(procs);
     let mut report = PrioritySweepReport {
         lowered_count: 0,
         skipped_count: 0,
         failed_count: 0,
     };
 
-    for proc_info in &procs {
+    for (position, proc_info) in procs.iter().enumerate() {
         if proc_info.pid <= 4 || proc_info.pid == self_pid {
             continue;
         }
@@ -589,14 +601,12 @@ pub fn lower_background_memory_priority(
             continue;
         }
 
-        if foreground.is_some_and(|name| proc_info.name.eq_ignore_ascii_case(name))
-            || is_listed(excluded, &proc_info.name)
-        {
+        if in_use[position] || is_listed(excluded, &proc_info.name) {
             report.skipped_count += 1;
             continue;
         }
 
-        match ledger.lower(api, proc_info.pid, &proc_info.name) {
+        match ledger.lower(api, proc_info.pid, tree.apps(position).collect()) {
             Some(true) => report.lowered_count += 1,
             Some(false) => report.skipped_count += 1,
             None => report.failed_count += 1,
@@ -725,11 +735,11 @@ mod tests {
         assert_eq!(first.open().name().unwrap().to_ascii_lowercase(), "cmd.exe");
 
         let mut ledger = EcoLedger::default();
-        assert_eq!(ledger.lower(api, first.0.id(), "first.exe"), Some(true));
+        assert_eq!(ledger.lower(api, first.0.id(), vec![app_of("first.exe")]), Some(true));
         let mut later = EcoLedger::default();
-        assert_eq!(later.lower(api, second.0.id(), "second.exe"), Some(true));
+        assert_eq!(later.lower(api, second.0.id(), vec![app_of("second.exe")]), Some(true));
         // A second cleanup must not take the lowered priority for the original one.
-        assert_eq!(later.lower(api, first.0.id(), "first.exe"), Some(false));
+        assert_eq!(later.lower(api, first.0.id(), vec![app_of("first.exe")]), Some(false));
         ledger.absorb(later);
         let low = MEMORY_PRIORITY_VERY_LOW;
         assert_eq!((first.priority(), second.priority()), (low, low));
@@ -741,6 +751,48 @@ mod tests {
     }
 
     #[test]
+    fn eco_spares_and_restores_the_helpers_of_an_app() {
+        let views = [Idle::start(), Idle::start()];
+        views.iter().for_each(|view| view.set_priority(MEMORY_PRIORITY_NORMAL));
+        let priorities = || [views[0].priority(), views[1].priority()];
+        // No process has such an id, so nothing is done to the two apps.
+        const MAIL: u32 = u32::MAX - 1;
+        let [mail, chat] = [(MAIL, "mail.exe"), (MAIL - 4, "chat.exe")].map(|(pid, name)| {
+            ProcessMemoryInfo {
+                pid,
+                name: name.to_string(),
+                created: 1,
+                ..Default::default()
+            }
+        });
+        let list = |foreground| {
+            let view = |view: &Idle, app: &ProcessMemoryInfo| ProcessMemoryInfo {
+                pid: view.0.id(),
+                parent_pid: app.pid,
+                name: "webview.exe".to_string(),
+                created: view.open().created().unwrap(),
+                ..Default::default()
+            };
+            let mut mail = mail.clone();
+            mail.is_foreground = foreground;
+            [view(&views[0], &mail), view(&views[1], &chat), mail, chat.clone()]
+        };
+        let (normal, low) = (MEMORY_PRIORITY_NORMAL, MEMORY_PRIORITY_VERY_LOW);
+
+        let mut ledger = EcoLedger::default();
+        lower_listed(&list(true), &[], true, None, 0, &mut ledger).unwrap();
+        assert_eq!(priorities(), [normal, low]);
+        // The mail was in front before RamZero.
+        lower_listed(&list(false), &[], true, Some(MAIL), 0, &mut ledger).unwrap();
+        assert_eq!(priorities(), [normal, low]);
+        lower_listed(&list(false), &[], true, None, 0, &mut ledger).unwrap();
+        assert_eq!(priorities(), [low, low]);
+
+        assert!(ledger.restore_named("Mail.exe"));
+        assert_eq!(priorities(), [normal, low]);
+    }
+
+    #[test]
     fn eco_restore_leaves_other_processes_and_choices_alone() {
         let api = priority_api().unwrap();
         let idle = Idle::start();
@@ -748,7 +800,7 @@ mod tests {
 
         // The app picked a priority of its own in the meantime.
         let mut ledger = EcoLedger::default();
-        ledger.lower(api, idle.0.id(), "idle.exe").unwrap();
+        ledger.lower(api, idle.0.id(), vec![app_of("idle.exe")]).unwrap();
         idle.set_priority(3);
         drop(ledger);
         assert_eq!(idle.priority(), 3);
@@ -764,7 +816,7 @@ mod tests {
         };
         idle.set_priority(normal);
         let mut ledger = EcoLedger::default();
-        ledger.lower(api, idle.0.id(), "idle.exe").unwrap();
+        ledger.lower(api, idle.0.id(), vec![app_of("idle.exe")]).unwrap();
         set_io_priority(0);
         drop(ledger);
         assert_eq!(idle.priority(), MEMORY_PRIORITY_VERY_LOW);
@@ -773,7 +825,7 @@ mod tests {
         // The id now belongs to a process that started later and is low by its own choice.
         idle.set_priority(normal);
         let mut ledger = EcoLedger::default();
-        ledger.lower(api, idle.0.id(), "idle.exe").unwrap();
+        ledger.lower(api, idle.0.id(), vec![app_of("idle.exe")]).unwrap();
         ledger.lowered[0].created -= 1;
         drop(ledger);
         assert_eq!(idle.priority(), MEMORY_PRIORITY_VERY_LOW);
@@ -784,21 +836,21 @@ mod tests {
         let api = priority_api().unwrap();
         let (ended, running) = (Idle::start(), Idle::start());
         let mut ledger = EcoLedger::default();
-        ledger.lower(api, ended.0.id(), "ended.exe").unwrap();
-        ledger.lower(api, running.0.id(), "running.exe").unwrap();
+        ledger.lower(api, ended.0.id(), vec![app_of("ended.exe")]).unwrap();
+        ledger.lower(api, running.0.id(), vec![app_of("running.exe")]).unwrap();
         let pid = ended.0.id();
         drop(ended);
         wait_until_gone(pid);
         ledger.absorb(EcoLedger::default());
-        let names: Vec<&str> = ledger.lowered.iter().map(|l| l.name.as_str()).collect();
-        assert_eq!(names, ["running.exe"]);
+        let pids: Vec<u32> = ledger.lowered.iter().map(|l| l.pid).collect();
+        assert_eq!(pids, [running.0.id()]);
     }
 
     fn entry(pid: u32, created: i64, since: i64) -> Lowered {
         Lowered {
             pid,
             created,
-            name: String::new(),
+            apps: Vec::new(),
             priority: 4,
             since,
         }
@@ -898,7 +950,7 @@ mod tests {
             let mut shell = Idle::cmd(&["/d", "/q"]);
             shell.set_priority(MEMORY_PRIORITY_NORMAL);
             let mut ledger = EcoLedger::default();
-            ledger.lower(priority_api().unwrap(), shell.0.id(), "shell.exe").unwrap();
+            ledger.lower(priority_api().unwrap(), shell.0.id(), vec![app_of("shell.exe")]).unwrap();
             let line = b"cmd /d /c ping -n 60 127.0.0.1\r\n";
             shell.0.stdin.as_mut().unwrap().write_all(line).unwrap();
             let child_of = |parent, name: &str| {
