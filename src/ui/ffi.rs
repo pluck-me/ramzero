@@ -552,12 +552,28 @@ pub fn window_dpi(hwnd: Handle) -> u32 {
         .unwrap_or_else(system_dpi)
 }
 
+/// Window of the taskbar, null while Explorer is not running.
+pub fn taskbar() -> Handle {
+    let class = crate::winapi::to_wide("Shell_TrayWnd");
+    unsafe { FindWindowW(class.as_ptr(), ptr::null()) }
+}
+
+/// Whether the program that owns `window` does not answer within `wait_ms`. `false` for null.
+pub fn hangs(window: Handle, wait_ms: u32) -> bool {
+    // SMTO_BLOCK: no message may come in meanwhile, because the caller is using the app state.
+    const SMTO_BLOCK: u32 = 1;
+    const SMTO_ABORTIFHUNG: u32 = 2;
+    let flags = SMTO_BLOCK | SMTO_ABORTIFHUNG;
+    let mut reply = 0usize;
+    !window.is_null()
+        && unsafe { SendMessageTimeoutW(window, WM_NULL, 0, 0, flags, wait_ms, &mut reply) } == 0
+}
+
 /// Notification-area icon size on the monitor that hosts the taskbar. `SM_CXSMICON` alone is
 /// frozen at the DPI the user logged on with.
 pub fn tray_icon_size() -> i32 {
     type Metrics = unsafe extern "system" fn(i32, u32) -> i32;
-    let class = crate::winapi::to_wide("Shell_TrayWnd");
-    let taskbar = unsafe { FindWindowW(class.as_ptr(), ptr::null()) };
+    let taskbar = taskbar();
     let per_dpi = proc_address("user32.dll", c"GetSystemMetricsForDpi".as_ptr().cast())
         .filter(|_| !taskbar.is_null())
         .map(|p| unsafe {
@@ -658,6 +674,31 @@ pub fn gui_object_count() -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_window_that_does_not_answer_hangs() {
+        use super::*;
+        const HWND_MESSAGE: Handle = -3isize as Handle;
+        let window = || unsafe {
+            let class = crate::winapi::to_wide("STATIC");
+            let (name, none) = (ptr::null(), ptr::null_mut());
+            CreateWindowExW(0, class.as_ptr(), name, 0, 0, 0, 0, 0, HWND_MESSAGE, none, none, none)
+        };
+        assert!(!hangs(ptr::null_mut(), 50));
+        let own = window();
+        assert!(!own.is_null() && !hangs(own, 50));
+
+        // The thread of this one waits for the end of the test and never looks at its messages.
+        let (created, handle) = std::sync::mpsc::channel();
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let owner = std::thread::spawn(move || {
+            created.send(window() as usize).unwrap();
+            let _ = ended.recv();
+        });
+        assert!(hangs(handle.recv().unwrap() as Handle, 50));
+        drop(end);
+        owner.join().unwrap();
+    }
+
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn win32_struct_layouts_match_x64_abi() {
