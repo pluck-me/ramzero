@@ -418,6 +418,10 @@ impl Lowered {
 pub struct EcoLedger(Vec<Lowered>);
 
 impl EcoLedger {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Take over the processes of another ledger.
     pub fn absorb(&mut self, mut other: Self) {
         self.forget_exited();

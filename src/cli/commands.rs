@@ -26,6 +26,7 @@ use crate::winapi::processes::{
 use crate::winapi::scheduler::{
     install_task, query_task_status, run_task_now, uninstall_task, TaskMode, TaskStatus, TASK_NAME,
 };
+use crate::winapi::stop_event::StopEvent;
 use crate::winapi::{
     get_self_memory_bytes, install_ctrl_c_handler, local_time_now, self_trim_footprint,
 };
@@ -33,9 +34,9 @@ use std::cmp::Ordering;
 use std::fmt::{self, Write as FmtWrite};
 use std::io::Write as IoWrite;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Zero-allocation stack formatters & single-buffer stdout helpers
@@ -1318,7 +1319,28 @@ pub fn cmd_top(args: &TopArgs, _cfg: &AppConfig, use_color: bool) -> Result<()> 
     flush_stdout(&out)
 }
 
+/// `daemon --stop`: ask the daemon of this session to end, and wait until it has.
+fn stop_daemon() -> Result<()> {
+    let Some(event) = StopEvent::open()? else {
+        return flush_stdout("No RamZero daemon is running.\n");
+    };
+    event.set();
+    // The event disappears with its last handle, so with the daemon.
+    drop(event);
+    let start = Instant::now();
+    while StopEvent::open()?.is_some() {
+        if start.elapsed() >= Duration::from_secs(10) {
+            return flush_stdout("The RamZero daemon stops after the current cleanup.\n");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    flush_stdout("Stopped the RamZero daemon.\n")
+}
+
 pub fn cmd_daemon(args: &DaemonArgs, base_cfg: &AppConfig, use_color: bool) -> Result<()> {
+    if args.stop {
+        return stop_daemon();
+    }
     let mut cfg = base_cfg.clone();
 
     if args.no_threshold {
@@ -1360,8 +1382,9 @@ pub fn cmd_daemon(args: &DaemonArgs, base_cfg: &AppConfig, use_color: bool) -> R
         cfg.daemon.pause_when_running = args.pause_when_running.clone();
     }
 
-    let running = Arc::new(AtomicBool::new(true));
-    install_ctrl_c_handler(running.clone());
+    let stop = Arc::new(StopEvent::create()?.ok_or(MemError::DaemonRunning)?);
+    let on_ctrl_c = stop.clone();
+    install_ctrl_c_handler(move || on_ctrl_c.set());
 
     let verbose = args.verbose;
     let wants_list_trigger = [cfg.daemon.standby_threshold_mb, cfg.daemon.modified_threshold_mb]
@@ -1370,7 +1393,7 @@ pub fn cmd_daemon(args: &DaemonArgs, base_cfg: &AppConfig, use_color: bool) -> R
     let auto_escalate = cfg.daemon.auto_escalate;
     let mut line = String::with_capacity(384);
 
-    run_daemon(&cfg, running, move |ev| {
+    run_daemon(&cfg, &stop, move |ev| {
         line.clear();
         match ev {
             DaemonEvent::Started {

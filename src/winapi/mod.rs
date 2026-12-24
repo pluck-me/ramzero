@@ -7,13 +7,13 @@ pub mod nt_ext;
 pub mod privileges;
 pub mod processes;
 pub mod scheduler;
+pub mod stop_event;
 pub mod volumes;
 
 use std::ffi::c_void;
 use std::mem::{size_of, MaybeUninit};
 use std::ptr::addr_of_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
@@ -164,7 +164,7 @@ pub fn enable_vt_mode() -> bool {
     }
 }
 
-static CTRL_C_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+static ON_CTRL_C: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 const CTRL_C_EVENT: u32 = 0;
 const CTRL_BREAK_EVENT: u32 = 1;
@@ -175,20 +175,20 @@ const CTRL_CLOSE_EVENT: u32 = 2;
 const CLOSE_GRACE: Duration = Duration::from_secs(30);
 
 unsafe extern "system" fn ctrl_c_trampoline(ctrl_type: u32) -> i32 {
-    let running = CTRL_C_FLAG.get().map(Arc::as_ref);
-    i32::from(handle_ctrl_event(ctrl_type, running, CLOSE_GRACE))
+    let on_stop = ON_CTRL_C.get().map(|action| &**action as &dyn Fn());
+    i32::from(handle_ctrl_event(ctrl_type, on_stop, CLOSE_GRACE))
 }
 
 /// Request a stop for Ctrl+C, Ctrl+Break and a closed console. Returns whether the event was
 /// handled; logoff and shutdown keep their default behavior.
-fn handle_ctrl_event(ctrl_type: u32, running: Option<&AtomicBool>, close_grace: Duration) -> bool {
-    let Some(running) = running else {
+fn handle_ctrl_event(ctrl_type: u32, on_stop: Option<&dyn Fn()>, close_grace: Duration) -> bool {
+    let Some(on_stop) = on_stop else {
         return false;
     };
     if !matches!(ctrl_type, CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT) {
         return false;
     }
-    running.store(false, Ordering::SeqCst);
+    on_stop();
     if ctrl_type == CTRL_CLOSE_EVENT {
         // Windows terminates the process as soon as this handler returns. It runs on its own
         // thread, so wait here while the main thread finishes; its exit ends this wait.
@@ -197,10 +197,10 @@ fn handle_ctrl_event(ctrl_type: u32, running: Option<&AtomicBool>, close_grace: 
     true
 }
 
-/// Install a Win32 console handler that clears `flag` to `false` on Ctrl+C, Ctrl+Break or when
-/// the console window is closed.
-pub fn install_ctrl_c_handler(flag: Arc<AtomicBool>) {
-    if CTRL_C_FLAG.set(flag).is_ok() {
+/// Install a Win32 console handler that calls `on_stop` on Ctrl+C, Ctrl+Break or when the console
+/// window is closed.
+pub fn install_ctrl_c_handler(on_stop: impl Fn() + Send + Sync + 'static) {
+    if ON_CTRL_C.set(Box::new(on_stop)).is_ok() {
         unsafe {
             SetConsoleCtrlHandler(Some(ctrl_c_trampoline), 1);
         }
@@ -533,7 +533,7 @@ mod tests {
         for event in [CTRL_C_EVENT, CTRL_BREAK_EVENT] {
             let running = AtomicBool::new(true);
             let start = Instant::now();
-            assert!(handle_ctrl_event(event, Some(&running), long));
+            assert!(handle_ctrl_event(event, Some(&|| running.store(false, Ordering::SeqCst)), long));
             assert!(!running.load(Ordering::SeqCst));
             assert!(start.elapsed() < long);
         }
@@ -541,7 +541,8 @@ mod tests {
         let grace = Duration::from_millis(300);
         let running = AtomicBool::new(true);
         let start = Instant::now();
-        assert!(handle_ctrl_event(CTRL_CLOSE_EVENT, Some(&running), grace));
+        let stop = || running.store(false, Ordering::SeqCst);
+        assert!(handle_ctrl_event(CTRL_CLOSE_EVENT, Some(&stop), grace));
         assert!(!running.load(Ordering::SeqCst));
         assert!(start.elapsed() >= grace);
     }
@@ -549,8 +550,9 @@ mod tests {
     #[test]
     fn other_console_events_keep_their_default_handling() {
         let running = AtomicBool::new(true);
+        let stop = || running.store(false, Ordering::SeqCst);
         for event in [5, 6, 99] {
-            assert!(!handle_ctrl_event(event, Some(&running), Duration::ZERO));
+            assert!(!handle_ctrl_event(event, Some(&stop), Duration::ZERO));
         }
         assert!(running.load(Ordering::SeqCst));
         assert!(!handle_ctrl_event(CTRL_C_EVENT, None, Duration::ZERO));

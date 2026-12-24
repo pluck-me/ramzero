@@ -12,6 +12,7 @@ use ramzero::winapi::elevate::{
 };
 use ramzero::winapi::enable_vt_mode;
 use ramzero::winapi::privileges::is_elevated;
+use ramzero::winapi::stop_event::StopEvent;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::Write;
@@ -66,7 +67,18 @@ fn is_reported_as_json(error: &MemError, command: Option<&Commands>, captured: b
 
 /// Commands that keep running until stopped. Waiting for their output would hang forever.
 fn runs_until_stopped(command: Option<&Commands>) -> bool {
-    matches!(command, Some(Commands::Watch(_) | Commands::Daemon(_)))
+    match command {
+        Some(Commands::Watch(_)) => true,
+        Some(Commands::Daemon(args)) => !args.stop,
+        _ => false,
+    }
+}
+
+fn ensure_no_second_daemon(command: Option<&Commands>) -> ramzero::error::Result<()> {
+    if matches!(command, Some(Commands::Daemon(_))) && StopEvent::open()?.is_some() {
+        return Err(MemError::DaemonRunning);
+    }
+    Ok(())
 }
 
 /// `config path|init|reset` must work on a broken file: they are how the user repairs it.
@@ -129,10 +141,11 @@ fn main() -> ExitCode {
         let args = elevated_args(raw_args, plain);
 
         if detached {
-            // The new process cannot report a bad config in this terminal, so check it first.
+            // The new process cannot report a problem in this terminal, so check for them first.
             return exit_code(
                 AppConfig::load(cli.config.as_deref())
-                    .and_then(|_| relaunch_elevated_detached(&args)),
+                    .and_then(|_| ensure_no_second_daemon(cli.command.as_ref()))
+                    .and_then(|()| relaunch_elevated_detached(&args)),
             );
         }
         return match relaunch_elevated(&args) {
@@ -210,7 +223,7 @@ mod tests {
         for detached in [&["-E", "watch"][..], &["w", "-E"], &["-E", "mon"], &["-E", "d"]] {
             assert!(runs_until_stopped(command(detached).as_ref()), "{detached:?}");
         }
-        for waited in [&["-E"][..], &["-E", "clean"], &["-E", "status"], &["-E", "bench"]] {
+        for waited in [&["-E"][..], &["-E", "clean"], &["-E", "status"], &["-E", "daemon", "--stop"]] {
             assert!(!runs_until_stopped(command(waited).as_ref()), "{waited:?}");
         }
     }
