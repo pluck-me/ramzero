@@ -29,7 +29,7 @@ use paint::{
     paint_buffered, render, Canvas, Fonts, Group, Hit, Layout, Level, Row, View,
     COLOR_DANGER, COLOR_OK, COLOR_WARNING,
 };
-use prefs::{build_request, AutoClean, CleanWhat, Prefs};
+use prefs::{build_request, AutoClean, CleanWhat, Prefs, PrefsFile};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -178,7 +178,7 @@ struct App {
     cfg: AppConfig,
     options: GuiOptions,
     prefs: Prefs,
-    prefs_path: PathBuf,
+    prefs_file: PrefsFile,
     admin: bool,
     /// Shared so a frame can be drawn without keeping the app state borrowed.
     fonts: Rc<Fonts>,
@@ -415,6 +415,9 @@ impl App {
         if let Some(name) = &self.auto.paused_by {
             view.status = format!("Auto-clean paused while {name} runs");
         }
+        if self.prefs_file.is_unread() {
+            view.status = "Cannot read gui.ini yet, changes are not saved".to_string();
+        }
         view
     }
 
@@ -526,7 +529,7 @@ impl App {
     }
 
     fn save_prefs(&mut self) {
-        if let Err(e) = self.prefs.save(&self.prefs_path) {
+        if let Err(e) = self.prefs_file.save(&self.prefs) {
             self.status = format!("Could not save settings: {e}");
         }
     }
@@ -542,6 +545,12 @@ impl App {
 }
 
 fn on_tick() {
+    // Another program locked the settings at the start.
+    if let Some(prefs) = with(|app| app.prefs_file.read_again(&app.cfg)).flatten() {
+        with(|app| app.prefs = prefs);
+        place_window();
+        prefs_changed();
+    }
     let Some((auto, stranded)) = with(|app| {
         app.ticks = app.ticks.wrapping_add(1);
         app.eco.restore_foreground();
@@ -804,6 +813,22 @@ fn show_window() -> bool {
     }
     invalidate();
     true
+}
+
+/// Size, then move to the saved position, using the DPI of the monitor the window lands on.
+fn place_window() {
+    resize_window();
+    let Some((window, saved)) = with(|app| (app.hwnd, app.prefs.position)) else {
+        return;
+    };
+    let mut rect = Rect::default();
+    unsafe {
+        GetWindowRect(window, &mut rect);
+    }
+    let (x, y) = initial_position(saved, rect.right - rect.left, rect.bottom - rect.top);
+    move_window(window, x, y);
+    with(|app| app.set_dpi(window_dpi(window)));
+    resize_window();
 }
 
 fn move_window(window: Handle, x: i32, y: i32) {
@@ -1642,21 +1667,19 @@ pub fn run(options: GuiOptions) -> Result<()> {
     };
 
     let cfg = load_config(&options)?;
-    let prefs_path = Prefs::path();
-    let prefs = Prefs::load(&prefs_path, &cfg);
+    let (prefs_file, prefs) = PrefsFile::open(Prefs::path(), &cfg);
     DARK.set(prefs.dark);
 
     let module = unsafe { GetModuleHandleW(ptr::null()) };
     let window = create_window(module, admin, prefs.dark)?;
     let minimized = options.minimized || prefs.start_minimized;
-    let saved_position = prefs.position;
 
     let app = App {
         hwnd: window,
         cfg,
         options,
         prefs,
-        prefs_path,
+        prefs_file,
         admin,
         fonts: Rc::new(Fonts::new(window_dpi(window))),
         readings: None,
@@ -1691,16 +1714,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
         ChangeWindowMessageFilterEx(window, WM_APP_SHOW, MSGFLT_ALLOW, ptr::null_mut());
     }
 
-    // Size, then place, using the DPI of the monitor the window lands on.
-    resize_window();
-    let mut rect = Rect::default();
-    unsafe {
-        GetWindowRect(window, &mut rect);
-    }
-    let (x, y) = initial_position(saved_position, rect.right - rect.left, rect.bottom - rect.top);
-    move_window(window, x, y);
-    with(|app| app.set_dpi(window_dpi(window)));
-    resize_window();
+    place_window();
     apply_on_top();
 
     with(|app| {
@@ -1752,7 +1766,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
 pub fn export_screenshot(options: &GuiOptions, path: &Path) -> Result<()> {
     enable_dpi_awareness();
     let cfg = load_config(options)?;
-    let prefs = Prefs::load(&Prefs::path(), &cfg);
+    let prefs = Prefs::load(&Prefs::path(), &cfg).unwrap_or_else(|_| Prefs::defaults(&cfg));
     let admin = is_elevated();
     let readings = Readings {
         snap: query_memory_snapshot()?,
