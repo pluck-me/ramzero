@@ -492,7 +492,11 @@ pub fn execute_clean(req: &CleanRequest, mut eco: Option<&mut EcoLedger>) -> Res
     let mut warnings = Vec::new();
     let effective_passes = req.passes.clamp(1, MAX_PASSES);
 
-    let use_fallback = !privileges.is_elevated && req.non_admin_fallback;
+    // Regions that work without elevation need no replacement. Running the fallbacks anyway would
+    // turn `--regions dns-cache` into a trim of every app.
+    let use_fallback = !privileges.is_elevated
+        && req.non_admin_fallback
+        && req.regions.iter().any(MemoryRegion::requires_admin);
     let fallback_count = if use_fallback {
         warnings.push(
             "Not running as Administrator: kernel-level regions require elevation. Falling back to user-space DNS cache, Suspended Apps, and Smart Working Set trim."
@@ -836,6 +840,7 @@ fn run_single_region(
                 exclude_names: req.excluded_processes.clone(),
                 protect_foreground: req.protect_foreground,
                 min_ws_bytes: req.trim_min_mb.saturating_mul(1024 * 1024),
+                min_ws_for_picked: false,
                 suspended_only: false,
                 hard_trim: req.hard_trim,
                 passes: 1,
@@ -868,6 +873,7 @@ fn run_single_region(
                 exclude_names: req.excluded_processes.clone(),
                 protect_foreground: req.protect_foreground,
                 min_ws_bytes: 0,
+                min_ws_for_picked: false,
                 suspended_only: true,
                 hard_trim: req.hard_trim,
                 passes: 1,
@@ -1098,6 +1104,28 @@ mod tests {
 
         report.steps.clear();
         assert!(report.ensure_any_succeeded().is_ok());
+    }
+
+    #[test]
+    fn a_selection_that_needs_no_admin_is_not_extended() {
+        let req = CleanRequest {
+            source: "test".into(),
+            preset_label: "custom".into(),
+            regions: vec![MemoryRegion::DnsCache, MemoryRegion::SuspendedApps],
+            dry_run: true,
+            allow_freeze_regions: false,
+            protect_foreground: true,
+            excluded_processes: Vec::new(),
+            trim_min_mb: 0,
+            hard_trim: false,
+            passes: 1,
+            non_admin_fallback: true,
+            adaptive_drain_ms: 0,
+        };
+        let report = execute_clean(&req, None).unwrap();
+        let regions: Vec<_> = report.steps.iter().map(|s| s.region).collect();
+        assert_eq!(regions, req.regions);
+        assert!(report.warnings.is_empty());
     }
 
     #[test]
