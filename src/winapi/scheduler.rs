@@ -2,14 +2,17 @@ use crate::error::{MemError, Result};
 use crate::winapi::elevate::{absolutize_path_args, join_win_args};
 use std::borrow::Cow;
 use std::ffi::OsString;
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::ptr;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const FILE_SHARE_READ: u32 = 1;
 const CP_OEMCP: u32 = 1;
 const E_ACCESSDENIED: i32 = 0x8007_0005_u32 as i32;
 const HRESULT_FILE_NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
@@ -430,10 +433,6 @@ fn register_task(
     operation: &'static str,
     required: &'static str,
 ) -> Result<String> {
-    use std::io::Write;
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_SHARE_READ: u32 = 1;
-
     let mut bytes = vec![0xFF, 0xFE];
     for unit in xml.encode_utf16() {
         bytes.extend_from_slice(&unit.to_le_bytes());
@@ -446,25 +445,32 @@ fn register_task(
         "ramzero-task-{}-{stamp}.xml",
         std::process::id()
     ));
-    // The handle stays open, denying writes and deletes, until schtasks has read the file:
-    // an unelevated process must not be able to swap the definition of an elevated task.
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .share_mode(FILE_SHARE_READ)
-        .open(&xml_path)?;
-    let result = file
-        .write_all(&bytes)
-        .and_then(|()| file.flush())
+    let result = write_locked(&xml_path, &bytes)
         .map_err(MemError::Io)
-        .and_then(|()| {
+        .and_then(|_locked| {
             let path = xml_path.to_string_lossy();
             run_schtasks(&["/Create", "/TN", name, "/XML", &path, "/F"])
         })
         .and_then(|output| check_schtasks_success(&output, "/Create", operation, required));
-    drop(file);
     let _ = std::fs::remove_file(&xml_path);
     result
+}
+
+/// Write a new file that nobody can change, replace or delete while the returned handle is open:
+/// an unelevated process must not be able to swap the definition of an elevated task.
+///
+/// The handle has no write access, because schtasks does not share its read with a writer.
+fn write_locked(path: &Path, bytes: &[u8]) -> io::Result<File> {
+    let open = |options: &mut OpenOptions| options.share_mode(FILE_SHARE_READ).open(path);
+    open(OpenOptions::new().write(true).create_new(true))?.write_all(bytes)?;
+    let mut locked = open(OpenOptions::new().read(true))?;
+    // The file was unprotected for a moment between the two handles.
+    let mut content = Vec::with_capacity(bytes.len());
+    locked.read_to_end(&mut content)?;
+    if content != bytes {
+        return Err(io::Error::other("the task definition was changed by another program"));
+    }
+    Ok(locked)
 }
 
 /// Remove the GUI logon task (requires Administrator).
@@ -483,12 +489,15 @@ pub fn uninstall_gui_task() -> Result<()> {
 mod tests {
     use super::{
         build_task_args, build_task_xml, check_schtasks_success, contains_ascii_ignore_case,
-        decode_console, installed_task_args, parse_schtasks_list, schtasks_path, TaskMode,
-        E_ACCESSDENIED, HRESULT_FILE_NOT_FOUND, TASK_NAME,
+        decode_console, installed_task_args, parse_schtasks_list, schtasks_path, write_locked,
+        TaskMode, E_ACCESSDENIED, FILE_SHARE_READ, HRESULT_FILE_NOT_FOUND, TASK_NAME,
     };
     use crate::cli::{Cli, ParseOutcome};
     use crate::error::MemError;
     use crate::winapi::elevate::join_win_args;
+    use std::fs::{remove_file, OpenOptions};
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::process::ExitStatusExt;
     use std::path::Path;
     use std::process::{ExitStatus, Output};
@@ -499,6 +508,28 @@ mod tests {
             stdout: Vec::new(),
             stderr: stderr.to_vec(),
         }
+    }
+
+    #[test]
+    fn a_locked_definition_can_be_read_by_schtasks_but_not_changed() {
+        let path = std::env::temp_dir().join(format!("ramzero-test-{}.xml", std::process::id()));
+        let locked = write_locked(&path, b"<Task/>").unwrap();
+
+        // schtasks shares its handle with other readers only.
+        let mut schtasks = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .unwrap();
+        let mut content = String::new();
+        schtasks.read_to_string(&mut content).unwrap();
+        assert_eq!(content, "<Task/>");
+        drop(schtasks);
+
+        assert!(OpenOptions::new().write(true).open(&path).is_err());
+        assert!(remove_file(&path).is_err());
+        drop(locked);
+        remove_file(&path).unwrap();
     }
 
     #[test]
