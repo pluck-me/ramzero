@@ -43,6 +43,7 @@ pub struct Theme {
     pub line: u32,
     pub text: u32,
     pub dim: u32,
+    pub warning: u32,
     pub button: u32,
     pub button_hot: u32,
     pub button_down: u32,
@@ -56,6 +57,7 @@ impl Theme {
         line: rgb(0x36, 0x36, 0x36),
         text: rgb(0xF0, 0xF0, 0xF0),
         dim: rgb(0x9A, 0x9A, 0x9A),
+        warning: COLOR_WARNING,
         button: rgb(0x26, 0x26, 0x26),
         button_hot: rgb(0x36, 0x36, 0x36),
         button_down: rgb(0x2C, 0x2C, 0x2C),
@@ -68,6 +70,7 @@ impl Theme {
         line: rgb(0xE0, 0xE0, 0xE0),
         text: rgb(0x1A, 0x1A, 0x1A),
         dim: rgb(0x6B, 0x6B, 0x6B),
+        warning: rgb(0xC0, 0x50, 0x00),
         button: rgb(0xF3, 0xF3, 0xF3),
         button_hot: rgb(0xE5, 0xF1, 0xFB),
         button_down: rgb(0xCC, 0xE4, 0xF7),
@@ -369,7 +372,7 @@ pub fn render(hdc: Handle, view: &View, layout: &Layout, fonts: &Fonts) {
 
         let color = match group.level {
             Level::Normal => theme.text,
-            Level::Warning => COLOR_WARNING,
+            Level::Warning => theme.warning,
             Level::Danger => COLOR_DANGER,
         };
         for (row, r) in group.rows.iter().zip(&layout.rows[i]) {
@@ -649,6 +652,22 @@ mod tests {
         }
         // Tests run in parallel, so other tests may hold a few objects of their own.
         assert!(gui_object_count() < before + 50);
+    }
+
+    #[test]
+    fn warnings_are_readable_in_both_themes() {
+        // Contrast as in WCAG 2, where text needs 4.5.
+        let luminance = |color: u32| {
+            let channel = |shift: u32| {
+                let c = f64::from(color >> shift & 0xFF) / 255.0;
+                if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * channel(0) + 0.7152 * channel(8) + 0.0722 * channel(16)
+        };
+        for theme in [Theme::DARK, Theme::LIGHT] {
+            let (text, background) = (luminance(theme.warning), luminance(theme.bg));
+            assert!((text.max(background) + 0.05) / (text.min(background) + 0.05) >= 4.5);
+        }
     }
 
     #[test]

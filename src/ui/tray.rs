@@ -123,6 +123,8 @@ pub struct Tray {
     tip_age: u32,
     /// Seconds in which the tooltip stays live, because the pointer was over the icon.
     watched: u32,
+    /// The last press of the left button was the second one of a double click.
+    pub double_click: bool,
 }
 
 impl Tray {

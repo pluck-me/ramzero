@@ -694,6 +694,16 @@ fn on_clean_done() {
     }
 }
 
+/// Result of a cleanup, short enough for the status line, which cuts off the end.
+fn result_text(released: u64, before: f64, after: f64, ms: u64, failed: usize) -> String {
+    let (released, duration) = (format_bytes(released), format_duration_ms(ms));
+    let mut text = format!("Released {released} ({before:.1}% -> {after:.1}%) in {duration}");
+    if failed > 0 {
+        text.push_str(&format!(" \u{b7} {failed} failed"));
+    }
+    text
+}
+
 fn finish_clean(outcome: Outcome, eco: EcoLedger) {
     with(|app| {
         app.eco.absorb(eco);
@@ -706,16 +716,13 @@ fn finish_clean(outcome: Outcome, eco: EcoLedger) {
                     .iter()
                     .filter(|s| !s.succeeded && !s.skipped)
                     .count();
-                let mut message = format!(
-                    "Memory was released: {} ({:.1}% -> {:.1}%) in {}",
-                    format_bytes(report.physical_reclaimed_bytes),
+                let message = result_text(
+                    report.physical_reclaimed_bytes,
                     report.before.physical.percent,
                     report.after.physical.percent,
-                    format_duration_ms(report.total_duration_ms),
+                    report.total_duration_ms,
+                    failed,
                 );
-                if failed > 0 {
-                    message.push_str(&format!(" \u{b7} {failed} failed"));
-                }
                 (message, failed > 0)
             }
             Err(e) => (format!("Cleaning failed: {e}"), true),
@@ -1473,6 +1480,9 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
                     }
                 });
             }
+            if matches!(event, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
+                with(|app| app.tray.double_click = event == WM_LBUTTONDBLCLK);
+            }
             if !matches!(
                 event,
                 NIN_SELECT | NIN_KEYSELECT | WM_MBUTTONUP | WM_CONTEXTMENU
@@ -1485,7 +1495,12 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
                 return 0;
             }
             match event {
-                NIN_SELECT => toggle_window(),
+                NIN_SELECT => {
+                    // A double click sends this twice, and the second one would undo the first.
+                    if with(|app| std::mem::take(&mut app.tray.double_click)) != Some(true) {
+                        toggle_window();
+                    }
+                }
                 // Explorer sends this twice for Enter, so toggling would undo itself.
                 NIN_KEYSELECT => {
                     show_window();
@@ -1928,6 +1943,21 @@ mod tests {
         let task = startup_task_args(&options);
         assert_eq!(task, args(&["--minimized", "--config", full.to_str().unwrap()]));
         assert_eq!(GuiOptions::parse(&task).unwrap().config, Some(full));
+    }
+
+    #[test]
+    fn the_longest_result_fits_in_the_status_line() {
+        let fonts = Fonts::new(96);
+        let canvas = Canvas::new(1, 1).unwrap();
+        let text = result_text(1023 << 20, 100.0, 88.8, 88_880, 10);
+        assert!(text.ends_with(" 10 failed"), "{text}");
+        let status = Layout::new(&[(3, false); 4], 96).status;
+        unsafe {
+            let old = SelectObject(canvas.dc, fonts.small);
+            let width = paint::text_width(canvas.dc, &text);
+            SelectObject(canvas.dc, old);
+            assert!(width <= status.right - status.left, "{text}: {width}");
+        }
     }
 
     #[test]
