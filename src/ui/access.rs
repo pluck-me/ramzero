@@ -5,6 +5,7 @@
 
 use super::ffi::*;
 use super::paint::Hit;
+use crate::winapi::processes::get_foreground_pid;
 use crate::winapi::to_wide;
 use std::ffi::c_void;
 use std::mem::transmute;
@@ -277,6 +278,62 @@ pub unsafe fn answer(access: &'static Access, window: Handle, w: usize, l: isize
     DefWindowProcW(window, WM_GETOBJECT, w, l)
 }
 
+/// Mark a text as one to say when it is new. Narrator ignores [`say`] without that. This loads a library,
+/// so it is for `WM_GETOBJECT`, with which a screen reader asks for the object of a window. `child` is the
+/// number of the text in the window, or 0 for a window that is only this text.
+pub fn mark_live(window: Handle, child: usize) -> bool {
+    /// `IAccPropServices`, which gives a property to an object that has no place for it.
+    #[repr(C)]
+    struct Services {
+        methods: *const [*const (); 7],
+    }
+    #[repr(C)]
+    struct Property(Guid);
+    type Create = unsafe extern "system" fn(&Guid, *const c_void, u32, &Guid, *mut *const Services) -> i32;
+    type Set = unsafe extern "system" fn(*const Services, Handle, i32, u32, Property, Variant) -> i32;
+    type Release = unsafe extern "system" fn(*const Services) -> u32;
+    const CLASS: Guid = [0x0B, 0x35, 0xF8, 0xB5, 0x48, 5, 0xB1, 0x48, 0xA6, 0xEE, 0x88, 0xBD, 0, 0xB4, 0xA5, 0xE7];
+    const IID: Guid = [0x76, 0xE7, 0x26, 0x6E, 0xF0, 4, 0x5D, 0x49, 0x80, 0xE4, 0x33, 0x30, 0x35, 0x2E, 0x31, 0x69];
+    const LIVE_SETTING: Guid =
+        [0x8E, 0xCD, 0x2B, 0xC1, 0x8E, 0x2A, 0x50, 0x49, 0x8A, 0xE7, 0x36, 0x25, 0x11, 0x1D, 0x58, 0xEB];
+    const IN_PROCESS: u32 = 1;
+    const POLITE: u32 = 1;
+    let Some(create) = proc_address("ole32.dll", c"CoCreateInstance".as_ptr().cast()).filter(|_| start_com()) else {
+        return false;
+    };
+    let mut services = ptr::null();
+    unsafe {
+        if transmute::<*const c_void, Create>(create)(&CLASS, ptr::null(), IN_PROCESS, &IID, &mut services) < 0 {
+            return false;
+        }
+        let [_, _, release, _, _, _, set] = *(*services).methods;
+        let set = transmute::<*const (), Set>(set);
+        let code = set(services, window, OBJID_CLIENT, child as u32, Property(LIVE_SETTING), Variant::number(POLITE));
+        transmute::<*const (), Release>(release)(services);
+        code >= 0
+    }
+}
+
+/// Added to the number of a text for its timer, because the windows have timers with lower numbers.
+const TEXT_TIMERS: usize = 100;
+
+/// Let a screen reader say a text that is new, while the user works with RamZero. This waits a moment:
+/// when a menu closes, NVDA stops speaking and says first where the user is now.
+pub fn say(window: Handle, child: usize) {
+    const MOMENT_MS: u32 = 300;
+    unsafe {
+        SetTimer(window, TEXT_TIMERS + child, MOMENT_MS, say_now as *const c_void);
+    }
+}
+
+unsafe extern "system" fn say_now(window: Handle, _: u32, timer: usize, _: u32) {
+    const EVENT_LIVE_REGION: u32 = 0x8019;
+    KillTimer(window, timer);
+    if get_foreground_pid() == Some(std::process::id()) {
+        NotifyWinEvent(EVENT_LIVE_REGION, window, OBJID_CLIENT, (timer - TEXT_TIMERS) as i32);
+    }
+}
+
 /// Tell screen readers that something happened to a part.
 pub fn notify(window: Handle, event: u32, index: Option<usize>) {
     if let Some(index) = index {
@@ -306,6 +363,16 @@ mod tests {
         let window = WINDOW.get();
         (!window.is_null()).then(|| (window, vec![label, button]))
     });
+
+    #[test]
+    fn windows_knows_how_to_mark_a_live_text() {
+        let (class, none) = (to_wide("STATIC"), ptr::null_mut());
+        unsafe {
+            let window = CreateWindowExW(0, class.as_ptr(), ptr::null(), 0, 0, 0, 9, 9, none, none, none, none);
+            assert!(mark_live(window, 0) && mark_live(window, 19));
+            DestroyWindow(window);
+        }
+    }
 
     #[test]
     fn each_method_is_where_windows_expects_it_and_answers_for_each_child() {

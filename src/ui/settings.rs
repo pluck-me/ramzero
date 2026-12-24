@@ -200,7 +200,7 @@ fn render(hdc: Handle, prefs: &mut Prefs, client: Rect, dpi: u32, focus: Option<
                 let top = (row.top + row.bottom - size) / 2;
                 let square = Rect::new(row.left + s(8), top, row.left + s(8) + size, top + size);
                 fill(hdc, square, theme.button);
-                frame(hdc, square, theme.button_border, line);
+                frame(hdc, square, theme.check_border, line);
                 if *flag.get(prefs) {
                     let inner = Rect::new(
                         square.left + s(3),
@@ -515,6 +515,7 @@ pub fn open(owner: Handle, dark: bool, on_top: bool) -> Handle {
 
 #[cfg(test)]
 mod tests {
+    use super::super::paint::{rgb, Canvas};
     use super::*;
 
     #[test]
@@ -574,6 +575,21 @@ mod tests {
             assert!(click(&mut prefs, minus.left + 1, minus.top + 1, dpi));
             assert_eq!(prefs.above, 0);
             assert!(!click(&mut prefs, rects[0].left + 1, rects[0].top + 1, dpi));
+        }
+    }
+
+    #[test]
+    fn an_empty_check_box_is_easy_to_see() {
+        for dark in [true, false] {
+            let mut prefs = Prefs::defaults(&crate::config::AppConfig::default());
+            (prefs.dark, prefs.confirm) = (dark, false);
+            let (rects, height) = item_rects(96);
+            let mut canvas = Canvas::new(WIDTH, height).unwrap();
+            render(canvas.dc, &mut prefs, Rect::new(0, 0, WIDTH, height), 96, None);
+            let row = ITEMS.iter().position(|item| matches!(item, Item::Check(Flag::Confirm, _))).unwrap();
+            let left = (rects[row].top + rects[row].bottom) / 2 * WIDTH + rects[row].left + 8;
+            let [blue, green, red, _] = canvas.pixels()[left as usize].to_le_bytes();
+            assert_eq!(rgb(red, green, blue), Theme::of(dark).check_border);
         }
     }
 

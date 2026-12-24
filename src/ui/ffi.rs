@@ -14,6 +14,7 @@ pub type WndProc = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize
 pub const WM_DESTROY: u32 = 0x0002;
 pub const WM_SIZE: u32 = 0x0005;
 pub const WM_SETFOCUS: u32 = 0x0007;
+pub const WM_SETTEXT: u32 = 0x000C;
 pub const WM_PAINT: u32 = 0x000F;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_QUERYENDSESSION: u32 = 0x0011;
@@ -37,6 +38,7 @@ pub const WM_COMMAND: u32 = 0x0111;
 pub const WM_SYSCOMMAND: u32 = 0x0112;
 pub const WM_TIMER: u32 = 0x0113;
 pub const WM_INITMENUPOPUP: u32 = 0x0117;
+pub const WM_CTLCOLORSTATIC: u32 = 0x0138;
 pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
@@ -590,6 +592,8 @@ extern "system" {
     pub fn CreateSolidBrush(color: u32) -> Handle;
     pub fn SetBkMode(hdc: Handle, mode: i32) -> i32;
     pub fn SetTextColor(hdc: Handle, color: u32) -> u32;
+    pub fn SetDCBrushColor(hdc: Handle, color: u32) -> u32;
+    pub fn GetStockObject(kind: i32) -> Handle;
     pub fn CreateFontW(
         height: i32,
         width: i32,

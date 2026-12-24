@@ -50,6 +50,8 @@ pub struct Theme {
     pub button_hot: u32,
     pub button_down: u32,
     pub button_border: u32,
+    /// All that one sees of an empty check box.
+    pub check_border: u32,
     pub button_text: u32,
     /// Text on `button_hot` and `button_down`.
     pub hot_text: u32,
@@ -69,6 +71,7 @@ impl Theme {
         button_hot: rgb(0x36, 0x36, 0x36),
         button_down: rgb(0x2C, 0x2C, 0x2C),
         button_border: rgb(0x5A, 0x5A, 0x5A),
+        check_border: rgb(0x9A, 0x9A, 0x9A),
         button_text: rgb(0xF0, 0xF0, 0xF0),
         hot_text: rgb(0xF0, 0xF0, 0xF0),
         hot_dim: rgb(0xA4, 0xA4, 0xA4),
@@ -86,6 +89,7 @@ impl Theme {
         button_hot: rgb(0xE5, 0xF1, 0xFB),
         button_down: rgb(0xCC, 0xE4, 0xF7),
         button_border: rgb(0xC4, 0xC4, 0xC4),
+        check_border: rgb(0x6B, 0x6B, 0x6B),
         button_text: rgb(0x1A, 0x1A, 0x1A),
         hot_text: rgb(0x1A, 0x1A, 0x1A),
         hot_dim: rgb(0x6B, 0x6B, 0x6B),
@@ -111,6 +115,7 @@ impl Theme {
                 button_hot: user.selected,
                 button_down: user.selected,
                 button_border: user.button_text,
+                check_border: user.button_text,
                 button_text: user.button_text,
                 hot_text: user.selected_text,
                 hot_dim: user.selected_text,
@@ -798,7 +803,7 @@ mod tests {
 
     #[test]
     fn every_text_is_readable_in_every_theme() {
-        // Contrast as in WCAG 2, where text needs 4.5.
+        // Contrast as in WCAG 2, where text needs 4.5 and a check box 3.
         let luminance = |color: u32| {
             let channel = |shift: u32| {
                 let c = f64::from(color >> shift & 0xFF) / 255.0;
@@ -818,6 +823,8 @@ mod tests {
                 (theme.hot_text, theme.button_hot),
                 (theme.hot_text, theme.button_down),
                 (theme.hot_dim, theme.button_hot),
+                (theme.check_border, theme.bg),
+                (theme.check_border, theme.button),
             ] {
                 let (a, b) = (luminance(text), luminance(back));
                 let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);

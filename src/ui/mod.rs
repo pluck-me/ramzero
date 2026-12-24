@@ -236,6 +236,8 @@ struct App {
     /// Ticks spent hidden without a tray icon, when nothing on screen leads back to the window.
     unreachable_ticks: u32,
     status: String,
+    /// What the status line has shown last. A screen reader says each new text once, but not the first.
+    said: String,
     hover: Hit,
     pressed: Hit,
     /// The part of the window that Space and Enter press.
@@ -1452,6 +1454,11 @@ fn parts() -> Option<(Handle, Vec<Part>)> {
     with(|app| (app.hwnd, app.parts()))
 }
 
+/// Number of the last part for a screen reader, which is the status line.
+fn last_part() -> usize {
+    parts().map_or(0, |(_, parts)| parts.len())
+}
+
 static ACCESS: Access = Access::new(TITLE, parts);
 
 /// Tell screen readers that something happened to a part of the window.
@@ -1577,12 +1584,17 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
             let frame = with(|app| {
                 let view = app.view();
                 let layout = Layout::for_view(&view, app.fonts.dpi);
-                (view, layout, app.fonts.clone())
+                let is_new = app.said != view.status;
+                app.said.clone_from(&view.status);
+                (view, layout, app.fonts.clone(), is_new)
             });
-            let Some((view, layout, fonts)) = frame else {
+            let Some((view, layout, fonts, is_new)) = frame else {
                 return DefWindowProcW(owner, msg, w, l);
             };
             paint_buffered(owner, &mut |hdc| render(hdc, &view, &layout, &fonts));
+            if is_new {
+                access::say(owner, last_part());
+            }
             0
         }
         WM_ERASEBKGND => 1,
@@ -1732,7 +1744,10 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
             }
             0
         }
-        WM_GETOBJECT => access::answer(&ACCESS, owner, w, l),
+        WM_GETOBJECT => {
+            access::mark_live(owner, last_part());
+            access::answer(&ACCESS, owner, w, l)
+        }
         access::WM_APP_ACT => {
             // The window does not answer to the mouse either while a question is open.
             let hit = with(|app| app.parts().get(w).filter(|_| !app.modal).map(|part| part.hit));
@@ -2145,6 +2160,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
         modal: false,
         elevating: false,
         unreachable_ticks: 0,
+        said: status.clone(),
         status,
         hover: Hit::None,
         pressed: Hit::None,
