@@ -24,6 +24,7 @@ use crate::winapi::memory_pressure::{analyze_memory_health, analyze_with_snapsho
 use crate::winapi::nt_ext::EcoLedger;
 use crate::winapi::privileges::is_elevated;
 use crate::winapi::processes::{get_foreground_pid, list_processes_memory, ProcessScanner};
+use crate::winapi::protected_copy::version_number;
 use crate::winapi::scheduler::{
     gui_task_installed, gui_task_is_outdated, install_gui_task, uninstall_gui_task, update_gui_copy,
 };
@@ -52,13 +53,19 @@ const MUTEX: &str = "Local\\RamZeroGui";
 const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 
 const WM_APP_CLEAN_DONE: u32 = WM_APP + 2;
-/// Sent by a second launch: bring the running window forward, unless `wParam` is 1.
+/// Sent by a second launch: bring the running window forward, or make room for a newer version.
 const WM_APP_SHOW: u32 = WM_APP + 3;
-/// Sent by an elevated launch: a non-elevated instance exits and replies `EXITING`. With
-/// `REPLACE` in `wParam`, an elevated one does so too.
+/// Sent by an elevated launch: a non-elevated instance makes room for it too.
 const WM_APP_TAKEOVER: u32 = WM_APP + 4;
+/// `wParam` of both. The version of the new launch comes above these flags.
+const QUIET: usize = 1;
 const REPLACE: usize = 2;
+const VERSION_SHIFT: u32 = 8;
+const VERSION: u32 = version_number(env!("CARGO_PKG_VERSION").as_bytes());
+/// Answers to both. 3.0.0 has only the first one, and 0 for everything else.
 const EXITING: usize = 1;
+const SHOWN: usize = 2;
+const NEEDS_ADMIN: usize = 3;
 
 const TIMER_ID: usize = 1;
 const HOTKEY_ID: i32 = 1;
@@ -1476,21 +1483,15 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
             on_clean_done();
             0
         }
-        WM_APP_SHOW => {
-            if w == 0 && !show_window() {
+        WM_APP_SHOW | WM_APP_TAKEOVER => {
+            let answer = answer_to_launch(msg == WM_APP_TAKEOVER, w, is_elevated());
+            if answer == EXITING {
+                PostMessageW(owner, WM_COMMAND, menu::EXIT as usize, 0);
+            } else if answer == SHOWN && w & QUIET == 0 && !show_window() {
                 // Sent while the app state was in use; try again from the message loop.
                 PostMessageW(owner, WM_APP_SHOW, 0, 0);
             }
-            0
-        }
-        WM_APP_TAKEOVER => {
-            if is_elevated() && w & REPLACE == 0 {
-                PostMessageW(owner, WM_APP_SHOW, w, 0);
-                0
-            } else {
-                PostMessageW(owner, WM_COMMAND, menu::EXIT as usize, 0);
-                EXITING as isize
-            }
+            answer as isize
         }
         WM_COMMAND => {
             command((w & 0xFFFF) as u32);
@@ -1688,18 +1689,43 @@ fn create_mutex() -> (Handle, bool) {
     }
 }
 
-/// Claim the single-instance mutex, or surface the running window and return `None`. `quiet`
-/// leaves the running window alone (`--minimized`).
-fn claim_instance(admin: bool, quiet: bool, replace: bool) -> Option<Handle> {
+/// What a running instance answers to a second launch: from an elevated one or not, with these
+/// flags and version.
+fn answer_to_launch(from_admin: bool, w: usize, elevated: bool) -> usize {
+    let is_newer = (w >> VERSION_SHIFT) as u32 > VERSION && w & QUIET == 0;
+    match (from_admin, elevated) {
+        (true, false) => EXITING,
+        (true, true) if is_newer || w & REPLACE != 0 => EXITING,
+        (false, false) if is_newer => EXITING,
+        // Without administrator rights, the new one could do less than this one.
+        (false, true) if is_newer => NEEDS_ADMIN,
+        _ => SHOWN,
+    }
+}
+
+enum Claim {
+    /// This is the only instance now, and it owns this mutex.
+    Mine(Handle),
+    Taken,
+    /// An older version runs as administrator. Only an elevated launch can take its place.
+    NeedsAdmin,
+}
+
+/// Claim the single-instance mutex, or surface the running window. `quiet` leaves the running
+/// window alone (`--minimized`). An instance that is older than `version` makes room.
+fn claim_instance(admin: bool, quiet: bool, replace: bool, version: u32) -> Claim {
     const SMTO_ABORTIFHUNG: u32 = 2;
     const ASFW_ANY: u32 = u32::MAX;
+    const ERROR_ACCESS_DENIED: i32 = 5;
     let class = to_wide(CLASS);
-    let message = if admin { WM_APP_TAKEOVER } else { WM_APP_SHOW };
+    let mut message = if admin { WM_APP_TAKEOVER } else { WM_APP_SHOW };
+    let flags = if quiet { QUIET } else { 0 } | if replace { REPLACE } else { 0 };
+    let w = flags | (version as usize) << VERSION_SHIFT;
     let deadline = Instant::now() + Duration::from_secs(6);
     loop {
         let (handle, exists) = create_mutex();
         if !exists {
-            return Some(handle);
+            return Claim::Mine(handle);
         }
         let mut reply = 0usize;
         unsafe {
@@ -1711,16 +1737,28 @@ fn claim_instance(admin: bool, quiet: bool, replace: bool) -> Option<Handle> {
             let other = FindWindowW(class.as_ptr(), ptr::null());
             if !other.is_null() {
                 AllowSetForegroundWindow(ASFW_ANY);
-                let w = usize::from(quiet) | if replace { REPLACE } else { 0 };
                 let answered =
                     SendMessageTimeoutW(other, message, w, 0, SMTO_ABORTIFHUNG, 2000, &mut reply);
-                if answered != 0 && reply != EXITING {
-                    return None;
+                let error = std::io::Error::last_os_error().raw_os_error();
+                match reply {
+                    _ if answered == 0 && error == Some(ERROR_ACCESS_DENIED) => return Claim::NeedsAdmin,
+                    _ if answered == 0 => {}
+                    EXITING => {}
+                    NEEDS_ADMIN => return Claim::NeedsAdmin,
+                    // 3.0.0 does not look at versions. It exits for an elevated launch or, if it is
+                    // elevated itself, for the command in its menu.
+                    0 if version != 0 && !quiet => {
+                        if admin {
+                            PostMessageW(other, WM_COMMAND, menu::EXIT as usize, 0);
+                        }
+                        message = WM_APP_TAKEOVER;
+                    }
+                    _ => return Claim::Taken,
                 }
             }
         }
         if Instant::now() >= deadline {
-            return None;
+            return Claim::Taken;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -1823,37 +1861,56 @@ fn first_status(config_mistake: Option<&str>, admin: bool) -> String {
     config_mistake.unwrap_or(idle_status(admin, false)).to_string()
 }
 
-/// Offer to replace a startup copy of another version with this one. Returns the options to go on
-/// with, or `None` when an elevated launch of this version takes over.
-fn offer_startup_update(exe: &Path, options: GuiOptions, admin: bool) -> Option<GuiOptions> {
+const ASKS_FOR_RIGHTS: &str = " Windows will ask for administrator rights.";
+
+fn agrees(question: &str) -> bool {
+    message_box(ptr::null_mut(), question, MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) == IDYES
+}
+
+/// Offer to replace an older startup copy with this version. Returns the options to go on with and
+/// the version that an older instance makes room for, or `None` when an elevated launch of this
+/// version takes over.
+fn offer_startup_update(exe: &Path, options: GuiOptions, admin: bool) -> Option<(GuiOptions, u32)> {
     if options.minimized || options.update_startup || !gui_task_is_outdated(exe) {
-        return Some(options);
+        return Some((options, VERSION));
     }
-    let mut question = concat!(
+    let question = concat!(
         "RamZero starts with Windows from a copy in Program Files, and that copy is another version.",
         "\n\nReplace it with version ",
         env!("CARGO_PKG_VERSION"),
         "?"
-    )
-    .to_string();
-    if !admin {
-        question.push_str(" Windows will ask for administrator rights.");
-    }
-    let kind = MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND;
-    if message_box(ptr::null_mut(), &question, kind) != IDYES {
-        return Some(options);
+    );
+    // After "No", the running copy stays too.
+    if !agrees(&format!("{question}{}", if admin { "" } else { ASKS_FOR_RIGHTS })) {
+        return Some((options, 0));
     }
     let update = GuiOptions {
         update_startup: true,
         ..options.clone()
     };
     if admin {
-        return Some(update);
+        return Some((update, VERSION));
     }
     match relaunch_exe_elevated_detached(exe, &update.to_args(), ptr::null_mut(), SW_SHOW) {
         Ok(()) => None,
         // The UAC prompt was canceled, so start without the update.
-        Err(_) => Some(options),
+        Err(_) => Some((options, 0)),
+    }
+}
+
+/// Offer to take the place of an older version that runs as administrator, or bring that one
+/// forward.
+fn offer_takeover(exe: &Path, options: &GuiOptions) {
+    let question = concat!(
+        "An older version of RamZero runs as administrator.",
+        "\n\nClose it and start version ",
+        env!("CARGO_PKG_VERSION"),
+        "?"
+    );
+    let is_replaced = agrees(&format!("{question}{ASKS_FOR_RIGHTS}"))
+        && relaunch_exe_elevated_detached(exe, &options.to_args(), ptr::null_mut(), SW_SHOW).is_ok();
+    if !is_replaced {
+        claim_instance(false, false, false, 0);
     }
 }
 
@@ -1865,13 +1922,18 @@ pub fn run(options: GuiOptions) -> Result<()> {
     enable_dpi_awareness();
     let admin = is_elevated();
     let exe = std::env::current_exe()?;
-    let Some(options) = offer_startup_update(&exe, options, admin) else {
+    let Some((options, version)) = offer_startup_update(&exe, options, admin) else {
         return Ok(());
     };
     let update = options.update_startup && admin;
     let updated = update.then(|| update_gui_copy(&exe));
-    let Some(instance_mutex) = claim_instance(admin, options.minimized, update) else {
-        return Ok(());
+    let instance_mutex = match claim_instance(admin, options.minimized, update, version) {
+        Claim::Mine(mutex) => mutex,
+        Claim::Taken => return Ok(()),
+        Claim::NeedsAdmin => {
+            offer_takeover(&exe, &options);
+            return Ok(());
+        }
     };
 
     let (cfg, config_mistake, config_refused) = load_config(&options);
@@ -2037,6 +2099,29 @@ mod tests {
         let task = startup_task_args(&options);
         assert_eq!(task, args(&["--minimized", "--config", full.to_str().unwrap()]));
         assert_eq!(GuiOptions::parse(&task).unwrap().config, Some(full));
+    }
+
+    #[test]
+    fn a_running_instance_makes_room_for_a_newer_version() {
+        let w = |flags: usize, version: u32| flags | (version as usize) << VERSION_SHIFT;
+        let (older, newer) = (VERSION - 1, VERSION + 1);
+        // Each launch, and the answers of an instance without and with administrator rights.
+        for (from_admin, w, answers) in [
+            (false, w(0, newer), [EXITING, NEEDS_ADMIN]),
+            (true, w(0, newer), [EXITING, EXITING]),
+            (false, w(0, VERSION), [SHOWN, SHOWN]),
+            (true, w(0, VERSION), [EXITING, SHOWN]),
+            (false, w(0, older), [SHOWN, SHOWN]),
+            (true, w(0, older), [EXITING, SHOWN]),
+            (true, w(REPLACE, VERSION), [EXITING, EXITING]),
+            // At logon, and after "No".
+            (false, w(QUIET, newer), [SHOWN, SHOWN]),
+            (true, w(QUIET, newer), [EXITING, SHOWN]),
+            (false, 0, [SHOWN, SHOWN]),
+        ] {
+            let answer = |elevated| answer_to_launch(from_admin, w, elevated);
+            assert_eq!([answer(false), answer(true)], answers, "{from_admin} {w:#x}");
+        }
     }
 
     #[test]

@@ -16,6 +16,33 @@ use std::ptr;
 /// Below Program Files. Not `RamZero` itself, where users put RamZero on their own.
 const FOLDER: &str = r"RamZero\startup";
 
+/// Other versions find this in the file and so know which version it is.
+static MARK: &str = concat!("RamZero build ", env!("CARGO_PKG_VERSION"), "\n");
+const MARK_PREFIX: usize = "RamZero build ".len();
+
+/// A version as one number that grows with each release: "3.1.0" is 0x03_01_00.
+pub const fn version_number(text: &[u8]) -> u32 {
+    let (mut number, mut part, mut i) = (0, 0, 0);
+    while i < text.len() && (text[i] == b'.' || text[i].is_ascii_digit()) {
+        if text[i] == b'.' {
+            number = (number + part) << 8;
+            part = 0;
+        } else {
+            part = part * 10 + (text[i] - b'0') as u32;
+        }
+        i += 1;
+    }
+    number + part
+}
+
+/// The version of a RamZero program, or 0 before 3.1.0.
+fn version_in(program: &[u8]) -> u32 {
+    // The compiler must not see that only the first part is read, or it drops the version.
+    let prefix = &std::hint::black_box(MARK).as_bytes()[..MARK_PREFIX];
+    let at = program.windows(MARK_PREFIX).position(|part| part == prefix);
+    at.map_or(0, |at| version_number(&program[at + MARK_PREFIX..]))
+}
+
 #[link(name = "advapi32")]
 extern "system" {
     fn RegGetValueW(
@@ -87,7 +114,8 @@ pub fn create(exe: &Path, name: &str) -> io::Result<PathBuf> {
     create_in(&program_files()?, exe, name)
 }
 
-/// Whether there is a copy called `name` and it is another version than `exe`.
+/// Whether there is a copy called `name` and it is an older version than `exe`, or another build of
+/// the same one.
 pub fn is_outdated(exe: &Path, name: &str) -> bool {
     program_files().is_ok_and(|program_files| is_outdated_in(&program_files, exe, name))
 }
@@ -146,32 +174,52 @@ fn create_in(program_files: &Path, exe: &Path, name: &str) -> io::Result<PathBuf
         return Ok(copy);
     }
     fs::create_dir_all(program_files.join(FOLDER))?;
+    remove_old(&copy);
 
-    // The copy of an older version may be running. Such a file cannot be written, only renamed.
-    let old = copy.with_extension("old");
-    let _ = fs::remove_file(&old);
-    // A virus scanner may read it in this moment.
-    let had_copy = while_locked(|| fs::rename(&copy, &old)).is_ok();
-    if let Err(e) = fs::write(&copy, &program) {
-        let _ = fs::remove_file(&copy);
-        if had_copy {
-            let _ = fs::rename(&old, &copy);
-        }
-        return Err(e);
+    // Complete before it gets its name, so a failure leaves the current copy alone.
+    let new = copy.with_extension("new");
+    let result = fs::write(&new, &program).and_then(|()| {
+        // A virus scanner may read the copy in this moment.
+        while_locked(|| {
+            fs::rename(&new, &copy).or_else(|_| {
+                // It is running. Such a file cannot be replaced, only renamed.
+                let old = old_names(&copy).find(|old| !old.exists()).unwrap_or_default();
+                fs::rename(&copy, &old)?;
+                fs::rename(&new, &copy).inspect_err(|_| {
+                    let _ = fs::rename(&old, &copy);
+                })
+            })
+        })
+    });
+    let _ = fs::remove_file(new);
+    // After a failure, an old copy may still be of use.
+    if result.is_ok() {
+        remove_old(&copy);
     }
-    let _ = fs::remove_file(&old);
-    Ok(copy)
+    result.map(|()| copy)
+}
+
+/// Names for copies that still run after an update.
+fn old_names(copy: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    ["old", "old1", "old2", "old3"].into_iter().map(|name| copy.with_extension(name))
+}
+
+fn remove_old(copy: &Path) {
+    for old in old_names(copy) {
+        let _ = fs::remove_file(old);
+    }
 }
 
 fn is_outdated_in(program_files: &Path, exe: &Path, name: &str) -> bool {
     let copy = fs::read(program_files.join(FOLDER).join(name));
-    matches!((copy, fs::read(exe)), (Ok(copy), Ok(program)) if copy != program)
+    let is_older = |copy: &[u8], program: &[u8]| version_in(copy) <= version_in(program);
+    matches!((copy, fs::read(exe)), (Ok(copy), Ok(program)) if copy != program && is_older(&copy, &program))
 }
 
 fn discard_in(program_files: &Path, name: &str) {
     let folder = program_files.join(FOLDER);
     let copy = folder.join(name);
-    let _ = fs::remove_file(copy.with_extension("old"));
+    remove_old(&copy);
     let _ = fs::remove_file(copy);
     // Folders with anything else in them stay.
     if let (Ok(()), Some(parent)) = (fs::remove_dir(&folder), folder.parent()) {
@@ -183,7 +231,7 @@ fn discard_in(program_files: &Path, name: &str) {
 mod tests {
     use super::{
         create_in, discard_in, is_in_program_files, is_outdated_in, program_files, protected_path_in,
-        with_file_in, FOLDER,
+        version_in, version_number, with_file_in, FOLDER, MARK, MARK_PREFIX,
     };
     use std::fs;
     use std::os::windows::fs::OpenOptionsExt;
@@ -233,6 +281,16 @@ mod tests {
         assert_eq!(create_in(&program_files, &exe, "ramzero.exe").unwrap(), copy);
         scan.join().unwrap();
         assert_eq!(fs::read(&copy).unwrap(), b"new version");
+
+        // The first copy still runs. The second one is only replaced if that works to the end.
+        for (share, updated) in [(1, false), (1 | 4, true)] {
+            fs::write(&exe, "newer version").unwrap();
+            let reader = fs::OpenOptions::new().read(true).share_mode(share).open(&copy).unwrap();
+            assert_eq!(create_in(&program_files, &exe, "ramzero.exe").is_ok(), updated);
+            drop(reader);
+            let content: &[u8] = if updated { b"newer version" } else { b"new version" };
+            assert_eq!(fs::read(&copy).unwrap(), content);
+        }
         drop(running.stdin.take());
         running.wait().unwrap();
 
@@ -250,6 +308,34 @@ mod tests {
         for other in [format!(r"{name} 2\x"), format!(r"{name}\..\x"), "x".into()] {
             assert!(!is_in_program_files(other.as_ref()), "{other}");
         }
+    }
+
+    #[test]
+    fn only_an_older_copy_is_outdated() {
+        let numbers = ["", "3.1.0", "3.1.0-beta", "3.10.2\n4", "10.0.255"].map(|v| version_number(v.as_bytes()));
+        assert_eq!(numbers, [0, 0x03_01_00, 0x03_01_00, 0x03_0A_02, 0x0A_00_FF]);
+        // This test is a build of RamZero too.
+        let own = fs::read(std::env::current_exe().unwrap()).unwrap();
+        assert_eq!(version_in(&own), version_number(env!("CARGO_PKG_VERSION").as_bytes()));
+
+        let (root, program_files, downloads) = folders("version");
+        let exe = downloads.join("ramzero.exe");
+        let copy = program_files.join(FOLDER).join("ramzero.exe");
+        fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        // Not written out, or this text would be in the test program too.
+        let build = |version: &str| format!("{}{version}\n", &MARK[..MARK_PREFIX]);
+        fs::write(&exe, build("3.2.0")).unwrap();
+        for (content, outdated) in [
+            ("3.0.0 had no mark".to_string(), true),
+            (format!("...{}...", build("3.1.9")), true),
+            (format!("another {}", build("3.2.0")), true),
+            (build("3.2.0"), false),
+            (build("3.10.0"), false),
+        ] {
+            fs::write(&copy, &content).unwrap();
+            assert_eq!(is_outdated_in(&program_files, &exe, "ramzero.exe"), outdated, "{content}");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
