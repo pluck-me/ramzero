@@ -1,7 +1,7 @@
 //! GUI preferences (`gui.ini` beside the RamZero data files) and the auto-clean decision logic.
 //! Kept separate from the TOML config so the GUI never rewrites a hand-edited file.
 
-use crate::config::{while_locked, write_as_user, write_atomic, AppConfig};
+use crate::config::{while_locked, with_user_rights, write_atomic, AppConfig};
 use crate::engine::{use_smart_working_set, CleanPreset, CleanRequest, MemoryRegion};
 use crate::winapi::processes::{find_running_matching_with, ProcessScanner};
 use std::fmt::Write as _;
@@ -315,7 +315,7 @@ impl PrefsFile {
         };
         let text = prefs.serialize();
         if *saved != text {
-            write_as_user(&self.path, || replace_file(&self.path, &text))?;
+            with_user_rights(&self.path, || replace_file(&self.path, &text))?;
             *saved = text;
         }
         Ok(())

@@ -13,7 +13,7 @@ mod prefs;
 mod settings;
 mod tray;
 
-use crate::config::{while_locked, AppConfig};
+use crate::config::{while_locked, with_user_rights, AppConfig};
 use crate::engine::{execute_clean, CleanReport};
 use crate::error::{MemError, Result};
 use crate::format::{format_bytes, format_duration_ms};
@@ -1799,11 +1799,13 @@ fn create_window(instance: Handle, admin: bool, dark: bool) -> Result<Handle> {
 fn load_config(options: &GuiOptions) -> (AppConfig, Option<String>, bool) {
     let path = AppConfig::resolve_path(options.config.as_deref());
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    // A virus scanner may hold the file for a moment.
-    let _ = while_locked(|| std::fs::File::open(&path));
-    let loaded = AppConfig::load(options.config.as_deref())
-        .map(|(cfg, _, warnings)| (cfg, warnings))
-        .or_else(|_| AppConfig::load_usable(&path));
+    let loaded = with_user_rights(&path, || {
+        // A virus scanner may hold the file for a moment.
+        let _ = while_locked(|| std::fs::File::open(&path));
+        AppConfig::load(options.config.as_deref())
+            .map(|(cfg, _, warnings)| (cfg, warnings))
+            .or_else(|_| AppConfig::load_usable(&path))
+    });
     match loaded {
         Ok((cfg, mistakes)) => (cfg, mistakes.first().map(|m| format!("{name}: {m}")), false),
         Err(e) => {
