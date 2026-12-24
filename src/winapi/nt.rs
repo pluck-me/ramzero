@@ -70,6 +70,14 @@ type NtSetSystemInformationFn = unsafe extern "system" fn(
     system_information_length: u32,
 ) -> i32;
 
+type NtQueryInformationProcessFn = unsafe extern "system" fn(
+    process_handle: *mut c_void,
+    process_information_class: u32,
+    process_information: *mut c_void,
+    process_information_length: u32,
+    return_length: *mut u32,
+) -> i32;
+
 type RtlGetVersionFn = unsafe extern "system" fn(lp_version_information: *mut OsVersionInfoW) -> i32;
 
 type DnsFlushResolverCacheFn = unsafe extern "system" fn() -> i32;
@@ -77,6 +85,7 @@ type DnsFlushResolverCacheFn = unsafe extern "system" fn() -> i32;
 struct NtApi {
     query_system_information: NtQuerySystemInformationFn,
     set_system_information: NtSetSystemInformationFn,
+    query_information_process: NtQueryInformationProcessFn,
     rtl_get_version: RtlGetVersionFn,
 }
 
@@ -93,9 +102,10 @@ fn api() -> Result<&'static NtApi> {
 
         let q_ptr = GetProcAddress(hmod, c"NtQuerySystemInformation".as_ptr().cast());
         let s_ptr = GetProcAddress(hmod, c"NtSetSystemInformation".as_ptr().cast());
+        let p_ptr = GetProcAddress(hmod, c"NtQueryInformationProcess".as_ptr().cast());
         let v_ptr = GetProcAddress(hmod, c"RtlGetVersion".as_ptr().cast());
 
-        if !q_ptr.is_null() && !s_ptr.is_null() && !v_ptr.is_null() {
+        if ![q_ptr, s_ptr, p_ptr, v_ptr].contains(&std::ptr::null()) {
             Ok(NtApi {
                 query_system_information: std::mem::transmute::<
                     *const c_void,
@@ -105,6 +115,10 @@ fn api() -> Result<&'static NtApi> {
                     *const c_void,
                     NtSetSystemInformationFn,
                 >(s_ptr),
+                query_information_process: std::mem::transmute::<
+                    *const c_void,
+                    NtQueryInformationProcessFn,
+                >(p_ptr),
                 rtl_get_version: std::mem::transmute::<*const c_void, RtlGetVersionFn>(v_ptr),
             })
         } else {
@@ -339,6 +353,23 @@ pub unsafe fn nt_set_system_information(
 ) -> Result<i32> {
     let nt = api()?;
     Ok((nt.set_system_information)(info_class, buffer, length))
+}
+
+/// I/O priority of a process, from 0 for the lowest to 2 for the normal one.
+pub(crate) fn process_io_priority(process: *mut c_void) -> Option<u32> {
+    const PROCESS_IO_PRIORITY: u32 = 33;
+    let nt = api().ok()?;
+    let mut priority = 0u32;
+    let status = unsafe {
+        (nt.query_information_process)(
+            process,
+            PROCESS_IO_PRIORITY,
+            (&mut priority as *mut u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    nt_success(status).then_some(priority)
 }
 
 /// Execute a SYSTEM_MEMORY_LIST_COMMAND (WorkingSet, ModifiedList, StandbyList, StandbyPriority0).

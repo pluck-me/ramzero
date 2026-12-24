@@ -121,6 +121,10 @@ pub struct ProcessMemoryInfo {
     pub handle_count: u32,
     pub is_foreground: bool,
     pub is_suspended: bool,
+    /// Process that started this one. A later process can have the same id.
+    pub parent_pid: u32,
+    /// Start time. Windows uses an id again, so only both together name one process.
+    pub created: i64,
 }
 
 /// Grow `buf` to `target` bytes. Without `try_reserve_exact`, the program would end if Windows has
@@ -273,6 +277,8 @@ impl ProcessScanner {
                     handle_count: spi.handle_count,
                     is_foreground: pid == fg_pid,
                     is_suspended,
+                    parent_pid: spi.inherited_from_unique_process_id as u32,
+                    created: spi.create_time,
                 });
             }
         }
@@ -431,10 +437,12 @@ fn matches_target_name(proc_name: &str, proc_stem: &str, target: &str) -> bool {
             || contains_ignore_ascii_case(proc_name, target))
 }
 
-/// Whether the program `name` is on a list from the config. Case and ".exe" make no difference.
+/// Whether the program `name` is on a list from the config or the command line. Case, ".exe" and
+/// spaces around the name make no difference. A blank entry stands for nothing.
 pub(crate) fn is_listed(list: &[String], name: &str) -> bool {
-    let stem = strip_exe_suffix_ascii(name);
-    list.iter().any(|rule| strip_exe_suffix_ascii(rule.trim()).eq_ignore_ascii_case(stem))
+    let stem = strip_exe_suffix_ascii(name.trim());
+    !stem.is_empty()
+        && list.iter().any(|entry| strip_exe_suffix_ascii(entry.trim()).eq_ignore_ascii_case(stem))
 }
 
 #[inline]
@@ -538,11 +546,7 @@ fn matching_names(buf: &[u8], query: &NameQuery, names: &[String]) -> Option<Vec
                 ""
             };
 
-            // A blank rule must not match processes whose name is unavailable.
-            if !strip_exe_suffix_ascii(proc_name).is_empty()
-                && is_listed(names, proc_name)
-                && !found.iter().any(|existing| existing == proc_name)
-            {
+            if is_listed(names, proc_name) && !found.iter().any(|existing| existing == proc_name) {
                 found.push(proc_name.to_string());
             }
         }
@@ -1089,6 +1093,21 @@ mod tests {
         assert!(matches_target_name("MsMpEng.EXE", stem, "mpeng"));
         assert!(!matches_target_name("MsMpEng.EXE", stem, "explorer"));
         assert!(matches_target_name("MsMpEng.EXE", stem, " msmpeng.exe "));
+    }
+
+    #[test]
+    fn names_on_a_list_match_in_any_case_and_without_extension() {
+        use super::is_listed;
+
+        let list = ["Discord.EXE", "steam", " game.exe ", "アプリ", "", " ", ".exe"];
+        let list = list.map(String::from);
+        for name in ["Discord.exe", "discord", "STEAM.EXE", "Game.exe", "アプリ.ExE"] {
+            assert!(is_listed(&list, name), "{name}");
+        }
+        // A blank entry must not stand for a process whose name is unavailable.
+        for name in ["chrome.exe", "endgame.exe", ""] {
+            assert!(!is_listed(&list, name), "{name}");
+        }
     }
 
     #[test]

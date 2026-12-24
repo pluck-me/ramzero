@@ -4,10 +4,12 @@
 
 use crate::error::{MemError, Result};
 use crate::winapi::nt::{
-    nt_query_system_information, nt_success, SystemMemoryListInformation,
+    nt_query_system_information, nt_success, process_io_priority, SystemMemoryListInformation,
     STATUS_INFO_LENGTH_MISMATCH, SYSTEM_MEMORY_LIST_INFORMATION,
 };
-use crate::winapi::processes::{get_foreground_pid, ProcessScanner};
+use crate::winapi::processes::{
+    get_foreground_pid, is_listed, list_processes_memory, ProcessMemoryInfo,
+};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -22,8 +24,8 @@ const PLATEAU_POLL_LIMIT: u32 = 3;
 const PROCESS_SET_INFORMATION: u32 = 0x0200;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const PROCESS_MEMORY_PRIORITY: u32 = 0;
-const STILL_ACTIVE: u32 = 259;
 const MEMORY_PRIORITY_VERY_LOW: u32 = 1;
+const MEMORY_PRIORITY_NORMAL: u32 = 5;
 
 const KERNEL32_W: &[u16] = &[
     b'k' as u16,
@@ -90,12 +92,12 @@ extern "system" {
     ) -> *mut c_void;
     fn GetProcessTimes(
         h_process: *mut c_void,
-        lp_creation_time: *mut u64,
-        lp_exit_time: *mut u64,
-        lp_kernel_time: *mut u64,
-        lp_user_time: *mut u64,
+        lp_creation_time: *mut i64,
+        lp_exit_time: *mut i64,
+        lp_kernel_time: *mut i64,
+        lp_user_time: *mut i64,
     ) -> i32;
-    fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+    fn GetSystemTimeAsFileTime(lp_system_time_as_file_time: *mut i64);
     fn QueryFullProcessImageNameW(
         h_process: *mut c_void,
         dw_flags: u32,
@@ -304,27 +306,6 @@ pub struct PrioritySweepReport {
     pub failed_count: usize,
 }
 
-#[inline]
-fn strip_exe_suffix(s: &str) -> &str {
-    let bytes = s.as_bytes();
-    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
-        &s[..bytes.len() - 4]
-    } else {
-        s
-    }
-}
-
-#[inline]
-fn is_excluded(name: &str, excluded: &[String]) -> bool {
-    if excluded.is_empty() {
-        return false;
-    }
-    let name_stem = strip_exe_suffix(name);
-    excluded
-        .iter()
-        .any(|ex| strip_exe_suffix(ex).eq_ignore_ascii_case(name_stem))
-}
-
 /// An open process, closed on drop.
 struct Process(*mut c_void);
 
@@ -343,17 +324,11 @@ impl Process {
     }
 
     /// Creation time, which tells a process from a later one that got the same id.
-    fn created(&self) -> Option<u64> {
-        let [mut created, mut exited, mut kernel, mut user] = [0u64; 4];
+    fn created(&self) -> Option<i64> {
+        let [mut created, mut exited, mut kernel, mut user] = [0i64; 4];
         let ok =
             unsafe { GetProcessTimes(self.0, &mut created, &mut exited, &mut kernel, &mut user) };
         (ok != 0).then_some(created)
-    }
-
-    /// An ended process can still be opened while another program holds a handle to it.
-    fn has_ended(&self) -> bool {
-        let mut code = 0;
-        unsafe { GetExitCodeProcess(self.0, &mut code) != 0 && code != STILL_ACTIVE }
     }
 
     /// File name of the executable, such as `chrome.exe`.
@@ -375,6 +350,13 @@ impl Process {
         (ok != 0).then_some(info.memory_priority)
     }
 
+    /// Whether it is at the lowest priority without its own doing. A program that switches to the
+    /// background mode of Windows gets that priority too, together with the lowest I/O priority.
+    fn is_at_eco(&self, api: PriorityApi) -> bool {
+        self.memory_priority(api) == Some(MEMORY_PRIORITY_VERY_LOW)
+            && process_io_priority(self.0) != Some(0)
+    }
+
     fn set_memory_priority(&self, api: PriorityApi, priority: u32) -> bool {
         let mut info = MemoryPriorityInformation {
             memory_priority: priority,
@@ -385,28 +367,67 @@ impl Process {
     }
 }
 
+/// Give a process its memory priority back, unless it is gone or has picked one itself.
+fn restore(pid: u32, created: i64, priority: u32) {
+    let Ok(api) = priority_api() else {
+        return;
+    };
+    let access = PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION;
+    if let Some(process) = Process::open(access, pid) {
+        if process.created() == Some(created) && process.is_at_eco(api) {
+            process.set_memory_priority(api, priority);
+        }
+    }
+}
+
 /// A process at Eco priority and the priority it had before.
 #[derive(Debug)]
 struct Lowered {
     pid: u32,
-    created: u64,
+    created: i64,
     name: String,
     priority: u32,
+    /// When it was lowered.
+    since: i64,
 }
 
-impl Lowered {
-    /// Undo the change, unless the process is gone or has picked another priority itself.
-    fn restore(&self) {
-        let Ok(api) = priority_api() else {
-            return;
-        };
-        let access = PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION;
-        if let Some(process) = Process::open(access, self.pid) {
-            if process.created() == Some(self.created)
-                && process.memory_priority(api) == Some(MEMORY_PRIORITY_VERY_LOW)
+/// The processes in `procs` that got Eco priority from a lowered one, and the priority to give
+/// back. Windows starts a process with the memory priority of its parent, so this is everything
+/// that a lowered process has started since then, directly or through other processes.
+fn heirs<'a>(
+    lowered: &[Lowered],
+    procs: &'a [ProcessMemoryInfo],
+) -> Vec<(&'a ProcessMemoryInfo, u32)> {
+    let first = lowered.iter().map(|l| l.since).min().unwrap_or(i64::MAX);
+    let mut heirs: Vec<(&ProcessMemoryInfo, u32)> = Vec::new();
+    loop {
+        let known = heirs.len();
+        for p in procs.iter().filter(|p| p.created >= first) {
+            if heirs.iter().any(|(heir, _)| heir.pid == p.pid)
+                || lowered.iter().any(|l| (l.pid, l.created) == (p.pid, p.created))
             {
-                process.set_memory_priority(api, self.priority);
+                continue;
             }
+            // If a newer process has the id of the parent, the parent has ended.
+            let parent = procs.iter().find(|q| q.pid == p.parent_pid && q.created <= p.created);
+            let lowered_parent = lowered.iter().find(|l| {
+                l.pid == p.parent_pid
+                    && parent.map_or(l.created <= p.created, |q| q.created == l.created)
+            });
+            let priority = match (lowered_parent, parent) {
+                (Some(l), _) => (p.created >= l.since).then_some(l.priority),
+                (None, Some(q)) => heirs.iter().find(|(heir, _)| heir.pid == q.pid).map(|h| h.1),
+                // Nothing tells who started a parent that has ended. Hardly any program picks the
+                // lowest priority itself, but launchers and installers often end like this.
+                (None, None) => Some(MEMORY_PRIORITY_NORMAL),
+            };
+            if let Some(priority) = priority {
+                heirs.push((p, priority));
+            }
+        }
+        // A child can be in the list before its parent.
+        if heirs.len() == known {
+            return heirs;
         }
     }
 }
@@ -415,47 +436,89 @@ impl Lowered {
 /// again by itself, so whoever cleans keeps this for as long as it runs: an app is restored once
 /// the user switches to it, and dropping the ledger restores the rest.
 #[derive(Debug, Default)]
-pub struct EcoLedger(Vec<Lowered>);
+pub struct EcoLedger {
+    lowered: Vec<Lowered>,
+    /// Start time of the last app in front that was at Eco without being in the ledger.
+    looked_up: Option<i64>,
+}
 
 impl EcoLedger {
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.lowered.is_empty()
     }
 
     /// Take over the processes of another ledger.
     pub fn absorb(&mut self, mut other: Self) {
-        self.forget_exited();
-        self.0.append(&mut other.0);
+        self.lowered.append(&mut other.lowered);
+        if self.is_empty() {
+            return;
+        }
+        if let Ok(procs) = list_processes_memory() {
+            self.settle(&procs);
+        }
     }
 
-    /// Drop the entries of processes that have ended, so a long run does not collect them.
-    fn forget_exited(&mut self) {
-        self.0.retain(|lowered| {
-            Process::open(PROCESS_QUERY_LIMITED_INFORMATION, lowered.pid)
-                .is_some_and(|p| p.created() == Some(lowered.created) && !p.has_ended())
-        });
+    /// Restore the heirs, and drop the entries of processes that have ended, so a long run does
+    /// not collect them.
+    fn settle(&mut self, procs: &[ProcessMemoryInfo]) {
+        self.restore_heirs(procs);
+        self.lowered.retain(|l| procs.iter().any(|p| (p.pid, p.created) == (l.pid, l.created)));
+    }
+
+    /// Eco is for the processes that a cleanup picked, not for what those start later.
+    fn restore_heirs(&self, procs: &[ProcessMemoryInfo]) {
+        for (heir, priority) in heirs(&self.lowered, procs) {
+            restore(heir.pid, heir.created, priority);
+        }
+    }
+
+    /// Restore the entries that `pick` selects, then all heirs, and drop these entries. Returns
+    /// whether there were any.
+    fn restore_picked(&mut self, pick: impl Fn(&Lowered) -> bool) -> bool {
+        let mut any = false;
+        for l in self.lowered.iter().filter(|l| pick(l)) {
+            restore(l.pid, l.created, l.priority);
+            any = true;
+        }
+        if any {
+            // The scan comes second. What they start after their restore is no heir any more.
+            if let Ok(procs) = list_processes_memory() {
+                self.restore_heirs(&procs);
+            }
+            self.lowered.retain(|l| !pick(l));
+        }
+        any
     }
 
     /// Restore the app in the foreground, including its helper processes of the same name.
     pub fn restore_foreground(&mut self) {
-        if self.0.is_empty() {
+        if self.is_empty() {
             return;
         }
-        let name = get_foreground_pid()
-            .and_then(|pid| Process::open(PROCESS_QUERY_LIMITED_INFORMATION, pid)?.name());
-        if let Some(name) = name {
-            self.restore_named(&name);
+        let process = get_foreground_pid()
+            .and_then(|pid| Process::open(PROCESS_QUERY_LIMITED_INFORMATION, pid));
+        if let Some(process) = process {
+            self.restore_app(&process);
         }
     }
 
-    fn restore_named(&mut self, name: &str) {
-        self.0.retain(|lowered| {
-            let other = !lowered.name.eq_ignore_ascii_case(name);
-            if !other {
-                lowered.restore();
+    fn restore_app(&mut self, process: &Process) {
+        if process.name().is_some_and(|name| self.restore_named(&name)) {
+            return;
+        }
+        // Explorer starts most programs, so the app can be the heir of one that is not in front.
+        // One scan is enough. If the app is still at Eco after that, it has picked this itself.
+        let at_eco = priority_api().is_ok_and(|api| process.is_at_eco(api));
+        if at_eco && self.looked_up != process.created() {
+            self.looked_up = process.created();
+            if let Ok(procs) = list_processes_memory() {
+                self.restore_heirs(&procs);
             }
-            other
-        });
+        }
+    }
+
+    fn restore_named(&mut self, name: &str) -> bool {
+        self.restore_picked(|l| l.name.eq_ignore_ascii_case(name))
     }
 
     /// Lower one process. `Some(false)` when it already is at the lowest priority, by an earlier
@@ -468,14 +531,19 @@ impl EcoLedger {
             return Some(false);
         }
         let created = process.created()?;
+        let mut since = 0;
+        unsafe {
+            GetSystemTimeAsFileTime(&mut since);
+        }
         if !process.set_memory_priority(api, MEMORY_PRIORITY_VERY_LOW) {
             return None;
         }
-        self.0.push(Lowered {
+        self.lowered.push(Lowered {
             pid,
             created,
             name: name.to_string(),
             priority,
+            since,
         });
         Some(true)
     }
@@ -483,9 +551,7 @@ impl EcoLedger {
 
 impl Drop for EcoLedger {
     fn drop(&mut self) {
-        for lowered in &self.0 {
-            lowered.restore();
-        }
+        self.restore_picked(|_| true);
     }
 }
 
@@ -500,14 +566,14 @@ pub fn lower_background_memory_priority(
 ) -> Result<PrioritySweepReport> {
     let api = priority_api()?;
     let self_pid = std::process::id();
-    let procs = ProcessScanner::new().scan()?;
+    let procs = list_processes_memory()?;
     // Browsers and many other apps do most of their work in helper processes of the same name.
     let foreground = procs
         .iter()
         .find(|p| protect_foreground && p.is_foreground)
         .map(|p| p.name.as_str());
 
-    ledger.forget_exited();
+    ledger.settle(&procs);
     let mut report = PrioritySweepReport {
         lowered_count: 0,
         skipped_count: 0,
@@ -524,7 +590,7 @@ pub fn lower_background_memory_priority(
         }
 
         if foreground.is_some_and(|name| proc_info.name.eq_ignore_ascii_case(name))
-            || is_excluded(&proc_info.name, excluded)
+            || is_listed(excluded, &proc_info.name)
         {
             report.skipped_count += 1;
             continue;
@@ -608,16 +674,20 @@ mod tests {
         assert_eq!(plateau, 3);
     }
 
-    /// `cmd /c pause` waits quietly until its input closes.
     struct Idle(std::process::Child);
 
     impl Idle {
+        /// `cmd /c pause` waits quietly until its input closes.
         fn start() -> Self {
+            Self::cmd(&["/c", "pause"])
+        }
+
+        fn cmd(args: &[&str]) -> Self {
             use std::os::windows::process::CommandExt;
             use std::process::{Command, Stdio};
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let child = Command::new("cmd.exe")
-                .args(["/c", "pause"])
+                .args(args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .creation_flags(CREATE_NO_WINDOW)
@@ -683,11 +753,28 @@ mod tests {
         drop(ledger);
         assert_eq!(idle.priority(), 3);
 
+        // Or it switched to the background mode of Windows, which sets both of these priorities.
+        #[link(name = "ntdll")]
+        extern "system" {
+            fn NtSetInformationProcess(h: *mut c_void, class: u32, info: *const u32, len: u32) -> i32;
+        }
+        let set_io_priority = |priority: u32| {
+            let status = unsafe { NtSetInformationProcess(idle.open().0, 33, &priority, 4) };
+            assert!(nt_success(status));
+        };
+        idle.set_priority(normal);
+        let mut ledger = EcoLedger::default();
+        ledger.lower(api, idle.0.id(), "idle.exe").unwrap();
+        set_io_priority(0);
+        drop(ledger);
+        assert_eq!(idle.priority(), MEMORY_PRIORITY_VERY_LOW);
+        set_io_priority(2);
+
         // The id now belongs to a process that started later and is low by its own choice.
         idle.set_priority(normal);
         let mut ledger = EcoLedger::default();
         ledger.lower(api, idle.0.id(), "idle.exe").unwrap();
-        ledger.0[0].created -= 1;
+        ledger.lowered[0].created -= 1;
         drop(ledger);
         assert_eq!(idle.priority(), MEMORY_PRIORITY_VERY_LOW);
     }
@@ -701,18 +788,197 @@ mod tests {
         ledger.lower(api, running.0.id(), "running.exe").unwrap();
         drop(ended);
         ledger.absorb(EcoLedger::default());
-        let names: Vec<&str> = ledger.0.iter().map(|lowered| lowered.name.as_str()).collect();
+        let names: Vec<&str> = ledger.lowered.iter().map(|l| l.name.as_str()).collect();
         assert_eq!(names, ["running.exe"]);
     }
 
+    fn entry(pid: u32, created: i64, since: i64) -> Lowered {
+        Lowered {
+            pid,
+            created,
+            name: String::new(),
+            priority: 4,
+            since,
+        }
+    }
+
     #[test]
-    fn exclusion_matching_is_case_and_extension_insensitive() {
-        let excluded = vec!["Discord.EXE".to_string(), "steam".to_string()];
-        assert!(is_excluded("Discord.exe", &excluded));
-        assert!(is_excluded("STEAM.EXE", &excluded));
-        assert!(is_excluded("discord", &excluded));
-        assert!(!is_excluded("chrome.exe", &excluded));
-        assert_eq!(strip_exe_suffix("アプリ.ExE"), "アプリ");
-        assert_eq!(strip_exe_suffix("ab"), "ab");
+    fn eco_ledger_restores_heirs_before_it_forgets_a_process() {
+        let idle = Idle::start();
+        idle.set_priority(MEMORY_PRIORITY_VERY_LOW);
+        // No process has the id 3, so the lowered one has ended.
+        let mut ledger = EcoLedger {
+            lowered: vec![entry(3, 1, 2)],
+            looked_up: None,
+        };
+        ledger.settle(&[ProcessMemoryInfo {
+            pid: idle.0.id(),
+            parent_pid: 3,
+            created: idle.open().created().unwrap(),
+            ..Default::default()
+        }]);
+        assert!(ledger.is_empty());
+        assert_eq!(idle.priority(), 4);
+    }
+
+    #[test]
+    fn heirs_are_found_by_parent_and_start_time() {
+        let lowered =
+            [entry(10, 100, 500), entry(20, 100, 600), entry(30, 100, 600), entry(40, 650, 700)];
+        // Id, parent, start time, and the priority to give back.
+        let family = [
+            (1, 0, 1, None),
+            (10, 1, 100, None),
+            (11, 10, 499, None),
+            // A child and a grandchild, in the wrong order.
+            (13, 12, 550, Some(4)),
+            (12, 10, 500, Some(4)),
+            (14, 11, 560, None),
+            (15, 1, 560, None),
+            // The parent has ended and is unknown.
+            (16, 99, 570, Some(MEMORY_PRIORITY_NORMAL)),
+            (17, 16, 580, Some(MEMORY_PRIORITY_NORMAL)),
+            (18, 99, 499, None),
+            // The lowered process 20 has ended.
+            (21, 20, 600, Some(4)),
+            (22, 20, 599, None),
+            // Another process has the id of the lowered process 30 now.
+            (30, 1, 620, None),
+            (31, 30, 610, Some(4)),
+            (32, 30, 630, None),
+            // An heir of 10 that a later cleanup lowered itself.
+            (40, 10, 650, None),
+            (41, 40, 700, Some(4)),
+        ];
+        let procs = family.map(|(pid, parent_pid, created, _)| ProcessMemoryInfo {
+            pid,
+            parent_pid,
+            created,
+            ..Default::default()
+        });
+        let found = heirs(&lowered, &procs);
+        for (pid, _, _, expected) in family {
+            let priority = found.iter().find(|(p, _)| p.pid == pid).map(|&(_, priority)| priority);
+            assert_eq!(priority, expected, "process {pid}");
+        }
+        assert!(heirs(&[], &procs).is_empty());
+    }
+
+    /// Look at all processes until `find` has an answer.
+    fn wait_for<T>(find: impl Fn(&[ProcessMemoryInfo]) -> Option<T>) -> T {
+        let start = Instant::now();
+        loop {
+            if let Some(answer) = find(&list_processes_memory().unwrap()) {
+                return answer;
+            }
+            assert!(start.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A shell that was lowered and then started `cmd`, which started `ping`.
+    struct Family {
+        ledger: EcoLedger,
+        shell: Idle,
+        child: u32,
+        grandchild: u32,
+    }
+
+    impl Family {
+        fn start() -> Self {
+            use std::io::Write;
+
+            let mut shell = Idle::cmd(&["/d", "/q"]);
+            shell.set_priority(MEMORY_PRIORITY_NORMAL);
+            let mut ledger = EcoLedger::default();
+            ledger.lower(priority_api().unwrap(), shell.0.id(), "shell.exe").unwrap();
+            let line = b"cmd /d /c ping -n 60 127.0.0.1 >nul\r\n";
+            shell.0.stdin.as_mut().unwrap().write_all(line).unwrap();
+            let child_of = |parent, name: &str| {
+                wait_for(|procs| {
+                    let is_child = |p: &&ProcessMemoryInfo| {
+                        p.parent_pid == parent && is_listed(&[name.to_string()], &p.name)
+                    };
+                    procs.iter().find(is_child).map(|p| p.pid)
+                })
+            };
+            let child = child_of(shell.0.id(), "cmd");
+            let grandchild = child_of(child, "ping");
+            let family = Self {
+                ledger,
+                shell,
+                child,
+                grandchild,
+            };
+            assert_eq!(family.priorities(), [Some(MEMORY_PRIORITY_VERY_LOW); 3]);
+            family
+        }
+
+        /// Of the shell, its child and its grandchild.
+        fn priorities(&self) -> [Option<u32>; 3] {
+            [self.shell.0.id(), self.child, self.grandchild].map(|pid| {
+                let process = Process::open(PROCESS_QUERY_LIMITED_INFORMATION, pid)?;
+                process.memory_priority(priority_api().unwrap())
+            })
+        }
+
+        fn end(pid: u32) {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn TerminateProcess(h_process: *mut c_void, exit_code: u32) -> i32;
+            }
+            const PROCESS_TERMINATE: u32 = 1;
+            if let Some(process) = Process::open(PROCESS_TERMINATE, pid) {
+                unsafe {
+                    TerminateProcess(process.0, 0);
+                }
+            }
+            wait_for(|procs| (!procs.iter().any(|p| p.pid == pid)).then_some(()));
+        }
+    }
+
+    impl Drop for Family {
+        fn drop(&mut self) {
+            Self::end(self.child);
+            Self::end(self.grandchild);
+        }
+    }
+
+    const NORMAL: Option<u32> = Some(MEMORY_PRIORITY_NORMAL);
+    const LOW: Option<u32> = Some(MEMORY_PRIORITY_VERY_LOW);
+
+    #[test]
+    fn eco_restore_reaches_what_an_app_has_started_since() {
+        let mut family = Family::start();
+        assert!(!family.ledger.restore_named("other.exe"));
+        assert_eq!(family.priorities(), [LOW; 3]);
+        assert!(family.ledger.restore_named("Shell.exe"));
+        assert_eq!(family.priorities(), [NORMAL; 3]);
+    }
+
+    #[test]
+    fn eco_restore_reaches_a_process_whose_parent_has_ended() {
+        let mut family = Family::start();
+        Family::end(family.child);
+        family.ledger = EcoLedger::default();
+        let [shell, _, grandchild] = family.priorities();
+        assert_eq!((shell, grandchild), (NORMAL, NORMAL));
+    }
+
+    #[test]
+    fn an_app_in_front_is_restored_if_it_got_eco_from_another() {
+        let mut family = Family::start();
+        let open = |pid| Process::open(PROCESS_QUERY_LIMITED_INFORMATION, pid).unwrap();
+        let app = open(family.child);
+        family.ledger.restore_app(&app);
+        assert_eq!(family.priorities(), [LOW, NORMAL, NORMAL]);
+
+        // An app that is still low after a look at all processes is not looked up on every tick.
+        let api = priority_api().unwrap();
+        let access = PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION;
+        let set_low = |pid| Process::open(access, pid).unwrap().set_memory_priority(api, MEMORY_PRIORITY_VERY_LOW);
+        assert!(set_low(family.child));
+        family.ledger.restore_app(&app);
+        assert_eq!(family.priorities(), [LOW, LOW, NORMAL]);
     }
 }
