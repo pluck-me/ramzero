@@ -262,6 +262,7 @@ fn run_inline_clean(preset: CleanPreset, cfg: &AppConfig, eco: &mut EcoLedger) -
         dry_run: false,
         allow_freeze_regions: preset.allows_freeze(),
         protect_foreground: cfg.clean.protect_foreground,
+        last_app: None,
         excluded_processes: cfg.clean.excluded_processes.clone(),
         trim_min_mb: cfg.clean.trim_min_mb,
         hard_trim: preset.default_hard_trim() || cfg.clean.hard_trim,

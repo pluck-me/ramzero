@@ -36,7 +36,7 @@ pub struct GeneralConfig {
 pub struct CleanConfig {
     /// Default preset when running `ramzero clean` without explicit regions.
     pub default_preset: CleanPreset,
-    /// Protect the foreground window's process when doing per-process trimming.
+    /// Protect the app in the foreground and its helpers when doing per-process trimming.
     pub protect_foreground: bool,
     /// Processes to never trim during per-process working set reduction (case-insensitive).
     /// A name added here also turns the global working set flush into the per-process one.

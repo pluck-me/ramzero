@@ -48,6 +48,14 @@ extern "system" {
         lpsz_class: *const u16,
         lpsz_window: *const u16,
     ) -> *mut c_void;
+    fn GetShellWindow() -> *mut c_void;
+    fn EnumWindows(
+        lp_enum_func: unsafe extern "system" fn(*mut c_void, isize) -> i32,
+        l_param: isize,
+    ) -> i32;
+    fn IsWindowVisible(h_wnd: *mut c_void) -> i32;
+    fn GetWindow(h_wnd: *mut c_void, u_cmd: u32) -> *mut c_void;
+    fn GetWindowLongW(h_wnd: *mut c_void, n_index: i32) -> i32;
 }
 
 /// Exact Windows x64 `SYSTEM_PROCESS_INFORMATION` layout (256 bytes).
@@ -123,6 +131,10 @@ pub struct ProcessMemoryInfo {
     pub thread_count: u32,
     pub handle_count: u32,
     pub is_foreground: bool,
+    /// Has a window that the user can switch to.
+    pub has_window: bool,
+    /// Runs the desktop and the taskbar.
+    pub is_shell: bool,
     pub is_suspended: bool,
     /// Process that started this one. A later process can have the same id.
     pub parent_pid: u32,
@@ -255,6 +267,8 @@ impl ProcessScanner {
         let valid_len = self.query_raw(SYSTEM_PROCESS_INFORMATION)?;
         let buf = &self.buf[..valid_len];
         let fg_pid = get_foreground_pid().unwrap_or(0);
+        let shell_pid = window_pid(unsafe { GetShellWindow() });
+        let window_pids = app_window_pids();
 
         let mut result = Vec::with_capacity(self.last_count.max(INITIAL_PROCESS_CAPACITY));
         let mut cursor = (valid_len >= PROCESS_ENTRY_SIZE).then_some(0usize);
@@ -295,6 +309,8 @@ impl ProcessScanner {
                     thread_count: spi.number_of_threads,
                     handle_count: spi.handle_count,
                     is_foreground: pid == fg_pid,
+                    has_window: window_pids.contains(&pid),
+                    is_shell: pid == shell_pid,
                     is_suspended,
                     parent_pid: spi.inherited_from_unique_process_id as u32,
                     created: spi.create_time,
@@ -349,9 +365,78 @@ impl ProcessScanner {
         }
 
         self.last_count = out.len();
-        out.sort_unstable_by_key(|&(pid, _)| pid);
+        sort_by_pid(out);
         Ok(())
     }
+}
+
+/// Every table goes through here, because each sort of its own would add 4 KB to the program.
+fn sort_by_pid(table: &mut [(u32, u64)]) {
+    table.sort_unstable_by_key(|&(pid, _)| pid);
+}
+
+/// Which processes of a list are parts of the same app.
+///
+/// An app is often more than the process with the window. Browsers run many processes of one name,
+/// and Outlook, Teams and others do most of their work in `msedgewebview2.exe`. So a process is a
+/// part of the program that started it, with two exceptions. The shell starts nearly everything,
+/// and nothing is a part of it. And a program with a window of its own is an app of its own, like
+/// a game below its launcher, or a browser that a link in a chat has opened.
+#[derive(Debug, Default)]
+pub(crate) struct AppTree {
+    /// Id and position in the list, sorted by id.
+    positions: Vec<(u32, u64)>,
+    /// Name of each process, and the position of the one that it is a part of.
+    nodes: Vec<(u64, Option<usize>)>,
+}
+
+impl AppTree {
+    pub fn new(procs: &[ProcessMemoryInfo]) -> Self {
+        let mut positions: Vec<_> = procs.iter().zip(0..).map(|(p, at)| (p.pid, at)).collect();
+        sort_by_pid(&mut positions);
+        let mut tree = Self {
+            positions,
+            nodes: Vec::with_capacity(procs.len()),
+        };
+        let shell = procs.iter().find(|p| p.is_shell).map(|p| app_of(&p.name));
+        for p in procs {
+            let app = app_of(&p.name);
+            let above = tree.position(p.parent_pid).filter(|&at| {
+                let parent = &procs[at];
+                // Ids are used again. Only an older process can be the parent, so the way up ends.
+                parent.created < p.created
+                    && !p.has_window
+                    && shell.is_none_or(|shell| shell != app && shell != app_of(&parent.name))
+            });
+            tree.nodes.push((app, above));
+        }
+        tree
+    }
+
+    /// Position of a process in the list.
+    pub fn position(&self, pid: u32) -> Option<usize> {
+        lookup_ws(&self.positions, pid).map(|at| at as usize)
+    }
+
+    /// The apps that the process at `position` is a part of, itself first.
+    pub fn apps(&self, position: usize) -> impl Iterator<Item = u64> + '_ {
+        std::iter::successors(Some(position), |&at| self.nodes[at].1).map(|at| self.nodes[at].0)
+    }
+
+    /// For each process of the list, whether it is a part of an app with the name of one of `pids`.
+    pub fn parts_of(&self, pids: &[Option<u32>]) -> Vec<bool> {
+        let positions = pids.iter().flatten().filter_map(|&pid| self.position(pid));
+        let named: Vec<u64> = positions.map(|at| self.nodes[at].0).collect();
+        let is_part = |at| self.apps(at).any(|app| named.contains(&app));
+        (0..self.nodes.len()).map(is_part).collect()
+    }
+}
+
+/// The name of a program without case, as a hash (FNV-1a).
+pub(crate) fn app_of(name: &str) -> u64 {
+    name.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte.to_ascii_lowercase())).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 /// Fast-path UTF-16 -> `String` decoding: uses a branchless ASCII check and single-allocation
@@ -583,6 +668,44 @@ fn matching_names(buf: &[u8], query: &NameQuery, names: &[String]) -> Option<Vec
     readable.then_some(found)
 }
 
+/// Id of the process that owns a window, 0 without one.
+fn window_pid(hwnd: *mut c_void) -> u32 {
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    pid
+}
+
+/// Whether the user can switch to a window. It is visible, has no owner like a dialog, and is not
+/// a tool window like a floating toolbar.
+fn is_app_window(hwnd: *mut c_void) -> bool {
+    const GW_OWNER: u32 = 4;
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOOLWINDOW: i32 = 0x80;
+    unsafe {
+        IsWindowVisible(hwnd) != 0
+            && GetWindow(hwnd, GW_OWNER).is_null()
+            && GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW == 0
+    }
+}
+
+/// The processes that own such windows, once for each window.
+fn app_window_pids() -> Vec<u32> {
+    unsafe extern "system" fn add(hwnd: *mut c_void, pids: isize) -> i32 {
+        if is_app_window(hwnd) {
+            // SAFETY: `pids` points to the vector below, which nothing else uses meanwhile.
+            unsafe { &mut *(pids as *mut Vec<u32>) }.push(window_pid(hwnd));
+        }
+        1
+    }
+    let mut pids: Vec<u32> = Vec::new();
+    unsafe {
+        EnumWindows(add, &mut pids as *mut Vec<u32> as isize);
+    }
+    pids
+}
+
 /// The window that belongs to the app itself. ApplicationFrameHost.exe owns the frame around
 /// every Store app, and the app only a child window in it.
 fn app_window(hwnd: *mut c_void) -> *mut c_void {
@@ -621,6 +744,8 @@ pub struct TrimOptions {
     pub names: Vec<String>,
     pub exclude_names: Vec<String>,
     pub protect_foreground: bool,
+    /// Process of another app to protect like the one in the foreground.
+    pub last_app: Option<u32>,
     pub suspended_only: bool,
     pub hard_trim: bool,
     pub passes: u32,
@@ -678,14 +803,11 @@ fn select_eligible(
     let mut eligible: Vec<ProcessMemoryInfo> = Vec::new();
 
     let fg_pid = report.foreground_pid;
-    // Browsers and many other apps do most of their work in helper processes of the same name.
-    // Those are protected too, unless the user asked for this app by name.
-    let fg_name = before_procs
-        .iter()
-        .find(|p| fg_pid == Some(p.pid) && !has_explicit_filter)
-        .map(|p| p.name.clone());
+    // The user can ask for a helper by name, so only the process with the window is safe then.
+    let protected = if has_explicit_filter { [None; 2] } else { [fg_pid, opts.last_app] };
+    let in_use = AppTree::new(&before_procs).parts_of(&protected);
 
-    for p in before_procs {
+    for (p, in_use) in before_procs.into_iter().zip(in_use) {
         if p.pid == self_pid || p.pid <= 4 {
             continue;
         }
@@ -716,8 +838,7 @@ fn select_eligible(
         }
 
         // Foreground protection
-        let in_foreground = fg_pid == Some(p.pid)
-            || fg_name.as_ref().is_some_and(|name| p.name.eq_ignore_ascii_case(name));
+        let in_foreground = fg_pid == Some(p.pid) || in_use;
         if opts.protect_foreground && in_foreground && !explicit_pid {
             report.skipped_count += 1;
             report.items.push(ProcessTrimItem {
@@ -973,19 +1094,81 @@ mod tests {
     }
 
     #[test]
+    fn helpers_are_parts_of_the_app_that_started_them() {
+        use super::{AppTree, ProcessMemoryInfo};
+
+        // Id, parent, start time and name. A "+" marks a window.
+        let list = [
+            // A terminal started the shell again after a crash.
+            (1, 0, 5, "terminal.exe +"),
+            (2, 1, 10, "Explorer.exe"),
+            (3, 2, 100, "mail.exe +"),
+            (4, 2, 100, "chat.exe +"),
+            (5, 2, 100, "sync.exe"),
+            // The view of the mail, and what works for it.
+            (13, 12, 120, "webview.exe"),
+            (12, 3, 110, "webview.exe"),
+            (14, 4, 110, "webview.exe"),
+            // Another process of the mail, and its helper.
+            (15, 2, 130, "MAIL.EXE"),
+            (16, 15, 140, "spelling.exe"),
+            // A link in the mail opened the browser.
+            (17, 3, 150, "browser.exe +"),
+            (18, 17, 160, "browser.exe"),
+            // The parent has ended, and a newer helper of the mail has its id.
+            (19, 20, 170, "other.exe"),
+            (20, 3, 180, "webview.exe"),
+            (21, 99, 190, "orphan.exe"),
+        ];
+        let procs = list.map(|(pid, parent_pid, created, name)| ProcessMemoryInfo {
+            pid,
+            parent_pid,
+            created,
+            name: name.trim_end_matches(" +").to_string(),
+            has_window: name.ends_with('+'),
+            is_shell: pid == 2,
+            ..Default::default()
+        });
+        let tree = AppTree::new(&procs);
+        let parts = |pids: &[Option<u32>]| -> Vec<u32> {
+            let parts = tree.parts_of(pids).into_iter().zip(&procs);
+            parts.filter(|(is_part, _)| *is_part).map(|(_, p)| p.pid).collect()
+        };
+        assert_eq!(parts(&[Some(3)]), [3, 13, 12, 15, 16, 20]);
+        assert_eq!(parts(&[None, Some(4)]), [4, 14]);
+        assert_eq!(parts(&[Some(17)]), [17, 18]);
+        assert_eq!(parts(&[Some(17), Some(4)]), [4, 14, 17, 18]);
+        // Only itself, although nearly everything here is below it.
+        assert_eq!(parts(&[Some(2)]), [2]);
+        assert_eq!(parts(&[Some(1)]), [1]);
+        // A helper in front stands for all of its name, as a browser does.
+        assert_eq!(parts(&[Some(14)]), [13, 12, 14, 20]);
+        assert!(parts(&[None, Some(98)]).is_empty());
+    }
+
+    #[test]
     fn foreground_protection_covers_the_helpers_of_the_app() {
         use super::{select_eligible, ProcessMemoryInfo, ProcessTrimReport, TrimOptions};
 
         // Real process ids are multiples of 4, so none of these is the test itself.
-        let procs = [(11, "browser.exe"), (13, "Browser.exe"), (15, "editor.exe")];
-        let trimmed = |names: &[&str], protect_foreground| -> Vec<u32> {
+        let procs = [
+            (11, 1, "browser.exe"),
+            (13, 1, "Browser.exe"),
+            (15, 1, "editor.exe"),
+            (17, 13, "video.exe"),
+            (19, 15, "spelling.exe"),
+        ];
+        let trimmed = |names: &[&str], protect_foreground, last_app| -> Vec<u32> {
             let opts = TrimOptions {
                 names: names.iter().map(|name| name.to_string()).collect(),
                 protect_foreground,
+                last_app,
                 ..Default::default()
             };
-            let procs = procs.map(|(pid, name)| ProcessMemoryInfo {
+            let procs = procs.map(|(pid, parent_pid, name)| ProcessMemoryInfo {
                 pid,
+                parent_pid,
+                created: pid.into(),
                 name: name.to_string(),
                 ..Default::default()
             });
@@ -996,10 +1179,64 @@ mod tests {
             let eligible = select_eligible(&opts, procs.to_vec(), &mut report);
             eligible.iter().map(|p| p.pid).collect()
         };
-        assert_eq!(trimmed(&[], true), [15]);
-        assert_eq!(trimmed(&[], false), [11, 13, 15]);
+        assert_eq!(trimmed(&[], true, None), [15, 19]);
+        assert_eq!(trimmed(&[], false, None), [11, 13, 15, 17, 19]);
+        // The app that the user came from counts too.
+        assert_eq!(trimmed(&[], true, Some(15)), []);
         // Asked for by name: only the process that owns the window is left alone.
-        assert_eq!(trimmed(&["browser"], true), [13]);
+        assert_eq!(trimmed(&["browser"], true, None), [13]);
+        assert_eq!(trimmed(&["video"], true, None), [17]);
+        assert_eq!(trimmed(&["editor", "spelling"], true, Some(15)), [15, 19]);
+    }
+
+    #[test]
+    fn dialogs_and_tool_windows_do_not_make_an_app() {
+        use super::{is_app_window, list_processes_memory};
+        use crate::winapi::to_wide;
+        use std::ffi::c_void;
+        use std::ptr::null_mut;
+
+        #[link(name = "user32")]
+        extern "system" {
+            fn CreateWindowExW(
+                ex_style: u32,
+                class: *const u16,
+                title: *const u16,
+                style: u32,
+                x: i32,
+                y: i32,
+                width: i32,
+                height: i32,
+                parent: *mut c_void,
+                menu: *mut c_void,
+                instance: *mut c_void,
+                param: *mut c_void,
+            ) -> *mut c_void;
+            fn DestroyWindow(hwnd: *mut c_void) -> i32;
+        }
+        const POPUP: u32 = 0x8000_0000;
+        const VISIBLE: u32 = 0x1000_0000;
+        const TOOL: u32 = 0x80;
+        const NO_ACTIVATE: u32 = 0x0800_0000;
+        let class = to_wide("STATIC");
+        // Without a size, nobody sees them.
+        let window = |ex_style, style, owner| unsafe {
+            let (class, ex_style, none) = (class.as_ptr(), ex_style | NO_ACTIVATE, null_mut());
+            CreateWindowExW(ex_style, class, class, POPUP | style, 0, 0, 0, 0, owner, none, none, none)
+        };
+        let app = window(0, VISIBLE, null_mut());
+        assert!(is_app_window(app));
+        for other in [window(0, 0, null_mut()), window(0, VISIBLE, app), window(TOOL, VISIBLE, null_mut())] {
+            assert!(!other.is_null() && !is_app_window(other));
+            unsafe {
+                DestroyWindow(other);
+            }
+        }
+        let procs = list_processes_memory().unwrap();
+        assert!(procs.iter().any(|p| p.pid == std::process::id() && p.has_window));
+        unsafe {
+            DestroyWindow(app);
+        }
     }
 
     #[test]
@@ -1158,6 +1395,7 @@ mod tests {
                 names: Vec::new(),
                 exclude_names: Vec::new(),
                 protect_foreground: true,
+                last_app: None,
                 suspended_only: false,
                 hard_trim: false,
                 passes: 1,
@@ -1194,6 +1432,8 @@ mod tests {
 
     #[test]
     fn live_scans_agree_and_find_this_process() {
+        use super::{window_pid, GetShellWindow};
+
         let mut scanner = ProcessScanner::new();
         let procs = scanner.scan().unwrap();
         let me = procs
@@ -1201,6 +1441,8 @@ mod tests {
             .find(|p| p.pid == std::process::id())
             .expect("own process listed");
         assert!(me.working_set_bytes > 0 && me.thread_count > 0 && !me.is_suspended);
+        let shell = procs.iter().find(|p| p.is_shell).map_or(0, |p| p.pid);
+        assert_eq!(shell, window_pid(unsafe { GetShellWindow() }));
         assert!(me.created > 0 && me.cycles > 0 && me.context_switches > 0);
 
         let names = [me.name.to_uppercase()];

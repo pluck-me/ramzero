@@ -387,6 +387,7 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
                 dry_run: false,
                 allow_freeze_regions,
                 protect_foreground: config.clean.protect_foreground,
+                last_app: None,
                 excluded_processes: config.clean.excluded_processes.clone(),
                 trim_min_mb: config.clean.trim_min_mb,
                 hard_trim,

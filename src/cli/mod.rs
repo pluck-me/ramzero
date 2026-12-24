@@ -1260,8 +1260,8 @@ OPTIONS:
                                   suspended-apps, modified-list, standby-priority0, standby-list,
                                   low-prio-bg (only in watch, daemon and the tray app)
       --allow-freeze            Allow freeze-prone regions (standby-list, modified-list)
-      --protect-foreground      Protect currently focused foreground window from trimming
-      --no-protect-foreground   Do not protect foreground window (overrides config)
+      --protect-foreground      Protect the app in the foreground and its helpers from trimming
+      --no-protect-foreground   Do not protect the app in the foreground (overrides config)
   -x, --exclude <CSV>           Comma-separated process names to exclude from trimming
       --min-mb <N>              Minimum working set (MiB) for smart per-process trim
       --hard-trim               Use hard working-set trim (SetProcessWorkingSetSizeEx)
@@ -1286,7 +1286,7 @@ OPTIONS:
   -n, --name <CSV>          Process name(s) or substrings to trim (e.g. chrome,code.exe)
   -x, --exclude <CSV>       Process name(s) to exclude from trimming
       --min-mb <N>          Minimum working set (MiB) when trimming eligible processes
-      --include-foreground  Also allow trimming the currently focused foreground window
+      --include-foreground  Also allow trimming the app in the foreground and its helpers
       --suspended-only      Only trim suspended UWP / modern background processes
       --hard-trim           Use hard working-set trim for deeper reclamation
       --passes <N>          Number of trim passes (1-10)

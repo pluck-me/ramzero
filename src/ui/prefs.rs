@@ -385,6 +385,7 @@ pub fn build_request(prefs: &Prefs, cfg: &AppConfig, what: CleanWhat) -> CleanRe
         allow_freeze_regions,
         // The config only seeds the checkbox; what it shows is what happens.
         protect_foreground: prefs.protect_foreground,
+        last_app: None,
         excluded_processes: cfg.clean.excluded_processes.clone(),
         trim_min_mb: cfg.clean.trim_min_mb,
         hard_trim: prefs.hard_trim || preset.is_some_and(|p| p.default_hard_trim()),

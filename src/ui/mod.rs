@@ -23,7 +23,7 @@ use crate::winapi::memory::{query_memory_snapshot, MemorySnapshot};
 use crate::winapi::memory_pressure::{analyze_memory_health, analyze_with_snapshot};
 use crate::winapi::nt_ext::EcoLedger;
 use crate::winapi::privileges::is_elevated;
-use crate::winapi::processes::{get_foreground_pid, list_processes_memory, ProcessScanner};
+use crate::winapi::processes::{get_foreground_pid, ProcessScanner};
 use crate::winapi::protected_copy::version_number;
 use crate::winapi::scheduler::{
     gui_task_installed, gui_task_is_outdated, install_gui_task, uninstall_gui_task, update_gui_copy,
@@ -678,11 +678,6 @@ fn app_in_front() -> Option<u32> {
     get_foreground_pid().filter(|&pid| pid != std::process::id() && pid != shell)
 }
 
-fn process_name(pid: u32) -> Option<String> {
-    let procs = list_processes_memory().ok()?;
-    procs.into_iter().find(|p| p.pid == pid).map(|p| p.name)
-}
-
 /// Start a worker thread. The job is boxed, so that the program has the code for this only once.
 fn spawn(job: Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>> {
     std::thread::Builder::new().spawn(job)
@@ -701,7 +696,7 @@ fn start_clean(what: CleanWhat) {
         let mut request = build_request(&app.prefs, &app.cfg, what);
         // With our own window or menu in front, the user means the app that they came from.
         if app.prefs.protect_foreground && app_in_front().is_none() {
-            request.excluded_processes.extend(app.last_app.and_then(process_name));
+            request.last_app = app.last_app;
         }
         Some((request, history))
     })
@@ -2187,15 +2182,6 @@ mod tests {
 
         let (_, mistake, refused) = load_config(&options);
         assert!(mistake.unwrap().ends_with("file not found, using the default settings") && !refused);
-    }
-
-    #[test]
-    fn process_name_is_the_one_that_exclusions_use() {
-        let exe = std::env::current_exe().unwrap();
-        let own = exe.file_name().unwrap().to_string_lossy();
-        assert_eq!(process_name(std::process::id()).as_deref(), Some(&*own));
-        // Process ids are multiples of 4.
-        assert_eq!(process_name(3), None);
     }
 
     #[test]
