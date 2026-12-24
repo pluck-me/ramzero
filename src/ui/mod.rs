@@ -70,6 +70,7 @@ const SHOWN: usize = 2;
 const NEEDS_ADMIN: usize = 3;
 
 const TIMER_ID: usize = 1;
+const REFIT_TIMER: usize = 2;
 const HOTKEY_ID: i32 = 1;
 const TICK_MS: u32 = 1000;
 /// Health analysis walks every process, so it runs less often than the memory counters.
@@ -1585,6 +1586,11 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
             0
         }
         WM_ERASEBKGND => 1,
+        WM_TIMER if w == REFIT_TIMER => {
+            KillTimer(owner, REFIT_TIMER);
+            refit_windows();
+            0
+        }
         WM_TIMER => {
             on_tick();
             0
@@ -1773,9 +1779,15 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
             resize_window();
             0
         }
-        // The text size, the taskbar or something else, because Windows does not say which. Or the user
-        // has moved the window, maybe to a monitor with less room.
-        WM_SETTINGCHANGE | WM_EXITSIZEMOVE => {
+        // The text size, the taskbar or something else, because Windows does not say which. For a new
+        // text size it sends this several times, and it sizes all windows itself in between.
+        WM_SETTINGCHANGE => {
+            const UNTIL_WINDOWS_IS_DONE_MS: u32 = 250;
+            SetTimer(owner, REFIT_TIMER, UNTIL_WINDOWS_IS_DONE_MS, ptr::null());
+            DefWindowProcW(owner, msg, w, l)
+        }
+        // The user has moved the window, maybe to a monitor with less room.
+        WM_EXITSIZEMOVE => {
             refit_windows();
             DefWindowProcW(owner, msg, w, l)
         }

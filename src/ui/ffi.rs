@@ -836,6 +836,15 @@ pub fn fit_window(window: Handle, style: u32, menu: bool, dpi: u32, size: (i32, 
     content
 }
 
+/// Whether a window has a size of its own: it is not maximized, minimized or snapped to an edge.
+pub fn is_free(window: Handle) -> bool {
+    type Ask = unsafe extern "system" fn(Handle) -> i32;
+    // Windows 10 before 1903 does not have it.
+    let is_snapped = proc_address("user32.dll", c"IsWindowArranged".as_ptr().cast())
+        .is_some_and(|p| unsafe { transmute::<*const c_void, Ask>(p)(window) } != 0);
+    !is_snapped && unsafe { IsZoomed(window) == 0 && IsIconic(window) == 0 }
+}
+
 /// Create a list view. A program without a manifest gets the old common controls, which flicker and
 /// have no dark scroll bar. Shell32.dll has a manifest for the current ones, so borrow that.
 pub fn create_list_view(parent: Handle, name: *const u16, style: u32) -> Handle {
