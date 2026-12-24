@@ -29,14 +29,18 @@ extern "system" {
     ) -> i32;
 }
 
-/// The Program Files folder as set for the whole PC. The environment variable of the same name
-/// can be changed by the user, and so by any program.
 fn program_files() -> io::Result<PathBuf> {
+    folder_of_all_users("ProgramFilesDir")
+}
+
+/// A folder as set for the whole PC. The environment variables for these folders can be changed by
+/// the user, and so by any program.
+fn folder_of_all_users(name: &str) -> io::Result<PathBuf> {
     const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
     const RRF_RT_REG_SZ: u32 = 2;
 
     let key = to_wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion");
-    let value = to_wide("ProgramFilesDir");
+    let value = to_wide(name);
     let mut path = [0u16; 512];
     let mut size = size_of_val(&path) as u32;
     let code = unsafe {
@@ -60,6 +64,22 @@ fn program_files() -> io::Result<PathBuf> {
 /// task may start this path, but not one through a link that others can point elsewhere.
 pub fn protected_path(exe: &Path) -> io::Result<Option<PathBuf>> {
     protected_path_in(&program_files()?, exe)
+}
+
+/// Whether `path` is in Program Files by its name alone. Only administrators can put a link there,
+/// so this holds for the files behind that name too.
+pub fn is_in_program_files(path: &Path) -> bool {
+    let Ok(path) = std::path::absolute(path) else {
+        return false;
+    };
+    ["ProgramFilesDir", "ProgramFilesDir (x86)"].into_iter().any(|name| {
+        let mut parts = path.components();
+        folder_of_all_users(name).is_ok_and(|folder| {
+            folder.components().all(|part| {
+                parts.next().is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(part.as_os_str()))
+            })
+        })
+    })
 }
 
 /// Copy `exe` to a protected place and return the path of the copy. Needs administrator rights.
@@ -162,7 +182,8 @@ fn discard_in(program_files: &Path, name: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        create_in, discard_in, is_outdated_in, program_files, protected_path_in, with_file_in, FOLDER,
+        create_in, discard_in, is_in_program_files, is_outdated_in, program_files, protected_path_in,
+        with_file_in, FOLDER,
     };
     use std::fs;
     use std::os::windows::fs::OpenOptionsExt;
@@ -218,6 +239,17 @@ mod tests {
         discard_in(&program_files, "ramzero.exe");
         assert!(!program_files.join("RamZero").exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn program_files_are_known_by_name() {
+        let folder = program_files().unwrap();
+        let name = folder.to_string_lossy();
+        assert!(is_in_program_files(&folder.join(r"RamZero\ramzero.toml")));
+        assert!(is_in_program_files(name.to_uppercase().as_ref()));
+        for other in [format!(r"{name} 2\x"), format!(r"{name}\..\x"), "x".into()] {
+            assert!(!is_in_program_files(other.as_ref()), "{other}");
+        }
     }
 
     #[test]

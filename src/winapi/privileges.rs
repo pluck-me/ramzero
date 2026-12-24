@@ -1,7 +1,9 @@
 use crate::winapi::to_wide;
 use std::ffi::{c_void, OsStr};
+use std::io;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
+use std::ptr;
 use std::sync::OnceLock;
 
 pub const SE_PROF_SINGLE_PROCESS_NAME: &str = "SeProfileSingleProcessPrivilege";
@@ -135,6 +137,31 @@ extern "system" {
         previous_state: *mut c_void,
         return_length: *mut u32,
     ) -> i32;
+    fn CreateRestrictedToken(
+        existing_token: *mut c_void,
+        flags: u32,
+        disable_sid_count: u32,
+        sids_to_disable: *const SidAndAttributes,
+        delete_privilege_count: u32,
+        privileges_to_delete: *const c_void,
+        restricted_sid_count: u32,
+        sids_to_restrict: *const c_void,
+        new_token: *mut *mut c_void,
+    ) -> i32;
+    fn SetTokenInformation(
+        token_handle: *mut c_void,
+        token_information_class: u32,
+        token_information: *const c_void,
+        token_information_length: u32,
+    ) -> i32;
+    fn ImpersonateLoggedOnUser(token: *mut c_void) -> i32;
+    fn RevertToSelf() -> i32;
+}
+
+#[repr(C)]
+struct SidAndAttributes {
+    sid: *const u32,
+    attributes: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,6 +292,49 @@ pub fn is_elevated() -> bool {
         }
         let _guard = HandleGuard(token);
         query_token_elevation(token)
+    }
+}
+
+/// Run `job` with the rights that this program would have without administrator rights.
+pub fn as_normal_user<T, E: From<io::Error>>(job: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    const TOKEN_DUPLICATE: u32 = 0x0002;
+    const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
+    const DISABLE_MAX_PRIVILEGE: u32 = 1;
+    const TOKEN_INTEGRITY_LEVEL: u32 = 25;
+    const SE_GROUP_INTEGRITY: u32 = 0x20;
+    // S-1-5-32-544 and S-1-16-8192
+    const ADMINISTRATORS: [u32; 4] = [0x0000_0201, 0x0500_0000, 32, 544];
+    const MEDIUM_INTEGRITY: [u32; 3] = [0x0000_0101, 0x1000_0000, 8192];
+
+    if !is_elevated() {
+        return job();
+    }
+    let check = |ok: i32| if ok != 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
+    let access = TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT;
+    let group = SidAndAttributes { sid: ADMINISTRATORS.as_ptr(), attributes: 0 };
+    let level = SidAndAttributes { sid: MEDIUM_INTEGRITY.as_ptr(), attributes: SE_GROUP_INTEGRITY };
+    let (mut own, mut limited) = (ptr::null_mut(), ptr::null_mut());
+    unsafe {
+        check(OpenProcessToken(GetCurrentProcess(), access, &mut own))?;
+        let own = HandleGuard(own);
+        check(CreateRestrictedToken(
+            own.0,
+            DISABLE_MAX_PRIVILEGE,
+            1,
+            &group,
+            0,
+            ptr::null(),
+            0,
+            ptr::null(),
+            &mut limited,
+        ))?;
+        let limited = HandleGuard(limited);
+        let size = size_of::<SidAndAttributes>() as u32;
+        check(SetTokenInformation(limited.0, TOKEN_INTEGRITY_LEVEL, ptr::addr_of!(level).cast(), size))?;
+        check(ImpersonateLoggedOnUser(limited.0))?;
+        let result = job();
+        RevertToSelf();
+        result
     }
 }
 
@@ -415,6 +485,21 @@ mod tests {
         assert_eq!(*SE_PROF_SINGLE_PROCESS_W.last().unwrap(), 0);
         assert_eq!(*SE_INCREASE_QUOTA_W.last().unwrap(), 0);
         assert_eq!(*SE_DEBUG_W.last().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_normal_user_can_write_own_files_but_not_those_of_windows() {
+        let id = std::process::id();
+        let own = std::env::temp_dir().join(format!("ramzero-own-{id}"));
+        let other = format!(r"{}\ramzero-other-{id}", std::env::var("SystemRoot").unwrap());
+        as_normal_user(|| std::fs::write(&own, "x")).unwrap();
+        std::fs::remove_file(own).unwrap();
+
+        let denied = as_normal_user(|| std::fs::write(&other, "x")).unwrap_err();
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        // After that, the program has its rights again.
+        assert_eq!(std::fs::write(&other, "x").is_ok(), is_elevated());
+        let _ = std::fs::remove_file(other);
     }
 
     #[test]

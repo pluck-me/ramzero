@@ -1,6 +1,6 @@
 //! Zero-dependency JSONL cleanup history store (`%APPDATA%\ramzero\history.jsonl`).
 
-use crate::config::{write_atomic_if, AppConfig};
+use crate::config::{write_as_user, write_atomic_if, AppConfig};
 use crate::engine::CleanReport;
 use crate::error::Result;
 use crate::json;
@@ -201,10 +201,10 @@ impl HistoryStore {
 
     pub fn append_entry(&self, entry: &HistoryEntry) -> Result<()> {
         if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
+            write_as_user(&self.path, || fs::create_dir_all(parent))?;
         }
         let lock = self.lock();
-        self.append_locked(entry, lock.is_some())
+        write_as_user(&self.path, || self.append_locked(entry, lock.is_some()))
     }
 
     fn lock(&self) -> Option<NamedMutexGuard> {
@@ -309,7 +309,7 @@ impl HistoryStore {
 
     pub fn clear(&self) -> Result<()> {
         let _lock = self.lock();
-        match fs::remove_file(&self.path) {
+        match write_as_user(&self.path, || fs::remove_file(&self.path)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
@@ -452,6 +452,25 @@ mod tests {
         let path = std::env::temp_dir().join(name);
         let _ = fs::remove_file(&path);
         HistoryStore::open_at(path, max)
+    }
+
+    #[test]
+    fn a_link_does_not_lead_the_log_into_program_files() {
+        let name = format!("ramzero-link-{}", std::process::id());
+        let target = PathBuf::from(std::env::var("ProgramFiles").unwrap()).join(&name);
+        // Only an administrator can prepare this, like the runners of GitHub.
+        if fs::create_dir(&target).is_err() {
+            return;
+        }
+        let link = std::env::temp_dir().join(name);
+        let mklink = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&target).output();
+        assert!(mklink.unwrap().status.success());
+        let store = HistoryStore::open_at(link.join("history.jsonl"), 9);
+        let result = store.append_entry(&sample(1));
+        let written = fs::read_dir(&target).unwrap().count();
+        fs::remove_dir(link).unwrap();
+        fs::remove_dir_all(target).unwrap();
+        assert!(result.is_err() && written == 0, "{result:?}, {written} files");
     }
 
     #[test]
