@@ -70,6 +70,7 @@ const SHOWN: usize = 2;
 const NEEDS_ADMIN: usize = 3;
 
 const TIMER_ID: usize = 1;
+const REFIT_TIMER: usize = 2;
 const HOTKEY_ID: i32 = 1;
 const TICK_MS: u32 = 1000;
 /// Health analysis walks every process, so it runs less often than the memory counters.
@@ -212,6 +213,8 @@ struct App {
     prefs: Prefs,
     prefs_file: PrefsFile,
     admin: bool,
+    /// Dots per inch of the monitor. The content can have more or less, see [`fit_window`].
+    dpi: u32,
     /// Shared so a frame can be drawn without keeping the app state borrowed.
     fonts: Rc<Fonts>,
     readings: Option<Readings>,
@@ -991,8 +994,12 @@ fn place_window() {
     }
     let (x, y) = initial_position(saved, rect.right - rect.left, rect.bottom - rect.top);
     move_window(window, x, y);
-    with(|app| app.set_dpi(window_dpi(window)));
+    with(|app| app.dpi = window_dpi(window));
     resize_window();
+    // The saved position can be from a smaller text size.
+    if with(|app| app.fonts.dpi != app.dpi) == Some(true) {
+        settings::move_inside(window, window);
+    }
 }
 
 fn move_window(window: Handle, x: i32, y: i32) {
@@ -1035,27 +1042,34 @@ fn toggle_window() {
     }
 }
 
-/// Fit the window to the current number of groups and DPI.
+/// Fit the window to the current number of groups, the monitor and the text size.
 fn resize_window() {
-    let Some((owner, width, height, dpi)) = with(|app| {
-        let layout = app.layout();
-        (app.hwnd, layout.width, layout.height, app.fonts.dpi)
+    let Some((owner, size, dpi)) = with(|app| {
+        let layout = Layout::for_view(&app.view(), 96);
+        (app.hwnd, (layout.width, layout.height), app.dpi)
     }) else {
         return;
     };
-    let (w, h) = outer_size(width, height, STYLE, true, dpi);
+    let content = fit_window(owner, STYLE, true, dpi, size);
+    with(|app| app.set_dpi(content));
     unsafe {
-        SetWindowPos(
-            owner,
-            ptr::null_mut(),
-            0,
-            0,
-            w,
-            h,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
         InvalidateRect(owner, ptr::null(), 0);
     }
+}
+
+/// Follow a new text size, or another work area.
+fn refit_windows() {
+    let Some((owner, settings, before)) = with(|app| (app.hwnd, app.settings, app.fonts.dpi)) else {
+        return;
+    };
+    resize_window();
+    if with(|app| app.fonts.dpi) != Some(before) {
+        settings::move_inside(owner, owner);
+    }
+    if !settings.is_null() {
+        settings::refit(settings);
+    }
+    apps::refit();
 }
 
 /// A contrast theme has its own look for the title bars, menus and scroll bars.
@@ -1572,6 +1586,11 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
             0
         }
         WM_ERASEBKGND => 1,
+        WM_TIMER if w == REFIT_TIMER => {
+            KillTimer(owner, REFIT_TIMER);
+            refit_windows();
+            0
+        }
         WM_TIMER => {
             on_tick();
             0
@@ -1755,10 +1774,22 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
         }
         WM_DPICHANGED => {
             let suggested = *(l as *const Rect);
-            with(|app| app.set_dpi((w & 0xFFFF) as u32));
+            with(|app| app.dpi = (w & 0xFFFF) as u32);
             move_window(owner, suggested.left, suggested.top);
             resize_window();
             0
+        }
+        // The text size, the taskbar or something else, because Windows does not say which. For a new
+        // text size it sends this several times, and it sizes all windows itself in between.
+        WM_SETTINGCHANGE => {
+            const UNTIL_WINDOWS_IS_DONE_MS: u32 = 250;
+            SetTimer(owner, REFIT_TIMER, UNTIL_WINDOWS_IS_DONE_MS, ptr::null());
+            DefWindowProcW(owner, msg, w, l)
+        }
+        // The user has moved the window, maybe to a monitor with less room.
+        WM_EXITSIZEMOVE => {
+            refit_windows();
+            DefWindowProcW(owner, msg, w, l)
         }
         // The user turned a contrast theme on or off, or picked another one.
         WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
@@ -2100,6 +2131,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
         prefs,
         prefs_file,
         admin,
+        dpi: window_dpi(window),
         fonts: Rc::new(Fonts::new(window_dpi(window))),
         readings: None,
         scanner: ProcessScanner::new(),

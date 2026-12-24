@@ -26,8 +26,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const CLASS: &str = "RamZeroAppsWindow";
 const STYLE: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+/// Client size, and the dots per inch of the content for which it was chosen.
+type Size = (i32, i32, u32);
 /// Client size of the first window, and the smallest one that still shows every column.
-const SIZE: (i32, i32) = (420, 460);
+const SIZE: Size = (420, 460, 96);
 const MIN_SIZE: (i32, i32) = (320, 180);
 const ROW_H: i32 = 22;
 const STATUS_H: i32 = 25;
@@ -66,12 +68,16 @@ struct State {
     status: RefCell<String>,
     scanning: Cell<bool>,
     trimming: Cell<bool>,
+    /// The size that the user wants. The screen can be too small for it.
+    size: Cell<Size>,
+    /// Dots per inch of the content when the window got its size.
+    fitted: Cell<u32>,
 }
 
 thread_local! {
     static STATE: RefCell<Option<Rc<State>>> = const { RefCell::new(None) };
     /// Where the window was when it was closed.
-    static PLACE: Cell<Option<Rect>> = const { Cell::new(None) };
+    static PLACE: Cell<Option<(Rect, Size)>> = const { Cell::new(None) };
 }
 
 fn state() -> Option<Rc<State>> {
@@ -346,13 +352,68 @@ impl State {
         self.fit_columns();
     }
 
+    /// Dots per inch of the content on a monitor with `dpi`.
+    fn content_dpi(&self, dpi: u32) -> u32 {
+        let mut rect = Rect::default();
+        unsafe {
+            GetWindowRect(self.hwnd, &mut rect);
+        }
+        fitting_dpi(&rect, dpi, MIN_SIZE, outer_size(0, 0, STYLE, false, dpi))
+    }
+
     fn set_dpi(&self, dpi: u32) {
-        let old = self.fonts.replace(Fonts::new(dpi));
+        let old = self.fonts.replace(Fonts::new(self.content_dpi(dpi)));
         let font = self.fonts.borrow().text;
         send(self.list.get(), WM_SETFONT, font as usize, 0);
         // Only now, because the list was still using them.
         drop(old);
         self.layout();
+    }
+
+    /// Outer size of the window for the size that the user wants, but not larger than the screen.
+    fn wanted(&self) -> (i32, i32) {
+        let (mut outer, mut client) = (Rect::default(), Rect::default());
+        unsafe {
+            GetWindowRect(self.hwnd, &mut outer);
+            GetClientRect(self.hwnd, &mut client);
+        }
+        let area = work_area(&outer).unwrap_or(outer);
+        let (width, height, chosen_for) = self.size.get();
+        let fit = |length: i32, frame: i32, room: i32| {
+            let (dpi, chosen_for) = (self.dpi() as i32, chosen_for as i32);
+            ((length * dpi + chosen_for / 2) / chosen_for + frame).min(room)
+        };
+        (
+            fit(width, outer.right - outer.left - client.right, area.right - area.left),
+            fit(height, outer.bottom - outer.top - client.bottom, area.bottom - area.top),
+        )
+    }
+
+    /// Size the window for its content, once for each size of the text. A window that is maximized,
+    /// minimized or snapped stays like that, and gets its size when it is free again.
+    fn fit(&self) {
+        if self.fitted.get() == self.dpi() || !is_free(self.hwnd) {
+            return;
+        }
+        self.fitted.set(self.dpi());
+        let (width, height) = self.wanted();
+        let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+        unsafe {
+            SetWindowPos(self.hwnd, ptr::null_mut(), 0, 0, width, height, flags);
+        }
+        super::settings::move_inside(self.hwnd, self.hwnd);
+    }
+
+    /// Remember the size of the window, unless it has the one that follows from the last choice.
+    fn keep_size(&self) {
+        let (mut outer, mut client) = (Rect::default(), Rect::default());
+        unsafe {
+            GetWindowRect(self.hwnd, &mut outer);
+            GetClientRect(self.hwnd, &mut client);
+        }
+        if (outer.right - outer.left, outer.bottom - outer.top) != self.wanted() {
+            self.size.set((client.right, client.bottom, self.dpi()));
+        }
     }
 
     fn set_theme(&self, dark: bool) {
@@ -667,28 +728,35 @@ unsafe extern "system" fn wnd_proc(hwnd: Handle, msg: u32, w: usize, l: isize) -
                 KillTimer(hwnd, TIMER_ID);
             } else {
                 state.layout();
+                state.fit();
                 SetTimer(hwnd, TIMER_ID, REFRESH_MS, ptr::null());
             }
         }
+        WM_EXITSIZEMOVE if is_free(hwnd) => state.keep_size(),
         WM_GETMINMAXINFO => {
             let dpi = state.dpi();
             let (width, height) = (scale(MIN_SIZE.0, dpi), scale(MIN_SIZE.1, dpi));
-            let (x, y) = outer_size(width, height, STYLE, false, dpi);
+            let (x, y) = outer_size(width, height, STYLE, false, window_dpi(hwnd));
             (*(l as *mut MinMaxInfo)).min_track_size = Point { x, y };
         }
         WM_DPICHANGED => {
             // First, because the smallest size of the window depends on it.
             state.set_dpi((w & 0xFFFF) as u32);
+            state.fitted.set(state.dpi());
             let area = *(l as *const Rect);
             let (width, height) = (area.right - area.left, area.bottom - area.top);
             let flags = SWP_NOZORDER | SWP_NOACTIVATE;
             SetWindowPos(hwnd, ptr::null_mut(), area.left, area.top, width, height, flags);
+            if is_free(hwnd) {
+                state.keep_size();
+            }
         }
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_ID);
             let mut area = Rect::default();
             if IsIconic(hwnd) == 0 && IsZoomed(hwnd) == 0 && GetWindowRect(hwnd, &mut area) != 0 {
-                PLACE.set(Some(area));
+                state.keep_size();
+                PLACE.set(Some((area, state.size.get())));
             }
             *inbox() = Inbox::default();
             super::with(|app| app.apps = ptr::null_mut());
@@ -721,6 +789,18 @@ pub fn is_trimming() -> bool {
     state().is_some_and(|state| state.trimming.get())
 }
 
+/// Follow a new text size. The window grows with its content, but not over the screen.
+pub fn refit() {
+    let Some(state) = state() else {
+        return;
+    };
+    let dpi = window_dpi(state.hwnd);
+    if state.content_dpi(dpi) != state.dpi() {
+        state.set_dpi(dpi);
+        state.fit();
+    }
+}
+
 pub fn set_theme(dark: bool) {
     if let Some(state) = state() {
         state.set_theme(dark);
@@ -742,10 +822,10 @@ fn create(near: Rect, dpi: u32, dark: bool, on_top: bool) -> Option<Rc<State>> {
     const LVM_INSERTCOLUMNW: u32 = 0x1061;
     const LVCF_TEXT: u32 = 4;
 
-    let area = PLACE.get().unwrap_or_else(|| {
+    let (area, size) = PLACE.get().unwrap_or_else(|| {
         let (left, top) = (near.left + 24, near.top + 40);
         let (w, h) = outer_size(scale(SIZE.0, dpi), scale(SIZE.1, dpi), STYLE, false, dpi);
-        Rect::new(left, top, left + w, top + h)
+        (Rect::new(left, top, left + w, top + h), SIZE)
     });
     let (w, h) = (area.right - area.left, area.bottom - area.top);
     let (x, y) = keep_inside(work_area(&area).unwrap_or(area), area.left, area.top, (w, h));
@@ -773,6 +853,8 @@ fn create(near: Rect, dpi: u32, dark: bool, on_top: bool) -> Option<Rc<State>> {
             status: RefCell::new("Right-click or Enter: options, Left/Right: sort".to_string()),
             scanning: Cell::new(false),
             trimming: Cell::new(false),
+            size: Cell::new(size),
+            fitted: Cell::new(0),
         });
         STATE.set(Some(state.clone()));
         let style = LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_OWNERDRAWFIXED | LVS_OWNERDATA;
@@ -797,6 +879,7 @@ fn create(near: Rect, dpi: u32, dark: bool, on_top: bool) -> Option<Rc<State>> {
         set_dark_title_bar(hwnd, dark);
         state.set_theme(dark);
         state.set_dpi(dpi);
+        state.fit();
         Some(state)
     }
 }
@@ -908,7 +991,47 @@ mod tests {
                 DestroyWindow(hwnd);
             }
             assert!(state().is_none());
-            assert_eq!(PLACE.get().map(|area| area.right), Some(400));
+            assert_eq!(PLACE.get().map(|(area, _)| area.right), Some(400));
+        }
+
+        let client = |window: &State| {
+            let mut client = Rect::default();
+            unsafe {
+                GetClientRect(window.hwnd, &mut client);
+            }
+            (client.right, client.bottom)
+        };
+        let scaled = |window: &State, times| {
+            window.set_dpi(window_dpi(window.hwnd) * times);
+            window.fit();
+            let mut outer = Rect::default();
+            unsafe {
+                GetWindowRect(window.hwnd, &mut outer);
+            }
+            let area = work_area(&outer).unwrap();
+            assert!(outer.right - outer.left <= area.right - area.left, "{outer:?}");
+            assert!(outer.bottom - outer.top <= area.bottom - area.top, "{outer:?}");
+            client(window)
+        };
+        let window = create(Rect::new(0, 0, 9, 9), 96, true, false).unwrap();
+        let first = client(&window);
+        assert_eq!(scaled(&window, 2), (first.0 * 2, first.1 * 2));
+        // Too large for most screens. It still knows the size that it had.
+        scaled(&window, 4);
+        assert_eq!(scaled(&window, 1), first);
+        unsafe {
+            SetWindowPos(window.hwnd, null, 0, 0, 500, 333, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            SendMessageW(window.hwnd, WM_EXITSIZEMOVE, 0, 0);
+        }
+        let chosen = client(&window);
+        scaled(&window, 4);
+        unsafe {
+            DestroyWindow(window.hwnd);
+        }
+        let again = create(Rect::new(0, 0, 9, 9), 96, true, false).unwrap();
+        assert_eq!((client(&again), chosen == first), (chosen, false));
+        unsafe {
+            DestroyWindow(again.hwnd);
         }
         // Tests run in parallel, so other tests may hold a few objects of their own.
         assert!(gui_object_count() < before + 50);
