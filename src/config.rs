@@ -243,6 +243,35 @@ impl AppConfig {
         portable_exe_dir().unwrap_or_else(env_data_dir)
     }
 
+    /// The rest of a file that [`Self::load`] refuses, for the tray app, and what is wrong with the
+    /// file. Each refused line is left out.
+    ///
+    /// The file stays refused if a list of programs to leave alone may be lost with that line,
+    /// because a cleanup would flush them.
+    pub fn load_usable(path: &Path) -> Result<(Self, Vec<String>)> {
+        const MAX_REFUSED: usize = 50;
+        let text = decode_text(fs::read(path)?)?;
+        let mut lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().collect();
+        let mut mistakes = Vec::new();
+        loop {
+            let mut warnings = Vec::new();
+            let mistake = match Self::parse(&lines.join("\n"), &mut warnings) {
+                Err(MemError::Parse(mistake)) => mistake,
+                parsed => {
+                    mistakes.append(&mut warnings);
+                    return Ok((parsed?, mistakes));
+                }
+            };
+            let number = mistake.strip_prefix("Line ").and_then(|rest| rest.split(':').next());
+            let line = number.and_then(|n| lines.get_mut(n.parse::<usize>().ok()?.checked_sub(1)?));
+            match line {
+                Some(line) if !may_hide_a_list(line) && mistakes.len() < MAX_REFUSED => *line = "",
+                _ => return Err(MemError::Parse(mistake)),
+            }
+            mistakes.push(mistake);
+        }
+    }
+
     /// Returns the config, its path, and what the user should know about that file: parts of it
     /// that have no effect, or that it does not exist although it was asked for.
     pub fn load(override_path: Option<&Path>) -> Result<(Self, PathBuf, Vec<String>)> {
@@ -539,6 +568,14 @@ fn lower_ascii_stack<'a>(s: &str, buf: &'a mut [u8; 32]) -> Option<&'a str> {
         *dst = src.to_ascii_lowercase();
     }
     std::str::from_utf8(&buf[..s.len()]).ok()
+}
+
+/// Whether a list of programs that RamZero must leave alone can be missing without this line: the
+/// list itself, or the title of its section.
+fn may_hide_a_list(line: &str) -> bool {
+    let line = line.trim_start();
+    let is = |key: &str| line.get(..key.len()).is_some_and(|start| start.eq_ignore_ascii_case(key));
+    is("[") || is("excluded_processes") || is("pause_when_running")
 }
 
 /// Set the value of one key. Returns whether `section` has such a key.
@@ -1219,6 +1256,43 @@ modified_threshold_mb = "none"
         warnings.clear();
         AppConfig::parse(&AppConfig::default().to_toml(), &mut warnings).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn the_tray_app_uses_the_rest_of_a_refused_file() {
+        let path = std::env::temp_dir().join(format!("ramzero-usable-{}.toml", std::process::id()));
+        let usable = |raw: &str| {
+            fs::write(&path, raw).unwrap();
+            AppConfig::load_usable(&path)
+        };
+        let raw = "[daemon]\nram_threshold_percent = 850\n[clean]\npasses two\ntypo = 1\n\
+                   hard_trim = [maybe\nexcluded_processes = [\n  \"game.exe\",\n]\ntrim_min_mb = 9\n";
+        assert!(AppConfig::from_toml(raw).is_err());
+        let (cfg, mistakes) = usable(raw).unwrap();
+        assert_eq!(cfg.clean.excluded_processes, ["game.exe"]);
+        assert_eq!((cfg.daemon.ram_threshold_percent, cfg.clean.trim_min_mb), (Some(85.0), 9));
+        assert_eq!(
+            mistakes,
+            [
+                "Line 2: 'ram_threshold_percent' must be between 1 and 100, not 850",
+                "Line 4: expected 'key = value', got 'passes two'",
+                "Line 6: unclosed array for key 'hard_trim'",
+                "line 5: unknown key 'typo' in [clean]",
+            ]
+        );
+
+        // Not without the programs that must be left alone, and not a file of another kind.
+        for raw in [
+            "[clean]\n Excluded_Processes = \"game.exe\"\n",
+            "[clean]\nexcluded_processes [\"game.exe\"]\n",
+            "[clean]\nexcluded_processes = [\"game.exe\"\npasses = 2\n",
+            "\u{feff}[clean\nexcluded_processes = [\"game.exe\"]\n",
+            "[daemon]\npause_when_running = game.exe\n",
+            &"some other text\n".repeat(60),
+        ] {
+            assert!(usable(raw).is_err(), "{raw}");
+        }
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]

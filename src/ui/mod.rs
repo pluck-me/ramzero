@@ -29,7 +29,7 @@ use paint::{
     paint_buffered, render, Canvas, Fonts, Group, Hit, Layout, Level, Row, View,
     COLOR_DANGER, COLOR_OK, COLOR_WARNING,
 };
-use prefs::{build_request, AutoClean, CleanWhat, Prefs, PrefsFile};
+use prefs::{build_request, while_locked, AutoClean, CleanWhat, Prefs, PrefsFile};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -176,6 +176,10 @@ struct Readings {
 struct App {
     hwnd: Handle,
     cfg: AppConfig,
+    /// What is wrong with the config file.
+    config_mistake: Option<String>,
+    /// The file is refused, so the programs to leave alone are not known. Clean nothing then.
+    config_refused: bool,
     options: GuiOptions,
     prefs: Prefs,
     prefs_file: PrefsFile,
@@ -481,7 +485,7 @@ impl App {
 
     fn auto_trigger(&mut self) -> Option<CleanWhat> {
         // An open message box must not silently pause the timer.
-        if self.cleaning || self.elevating {
+        if self.cleaning || self.elevating || self.config_refused {
             return None;
         }
         let snap = &self.readings.as_ref()?.snap;
@@ -528,6 +532,36 @@ impl App {
         self.unreachable_ticks >= TRAY_GRACE_TICKS
     }
 
+    /// Show a mistake in the config file as a balloon, but only once and not at every logon.
+    fn announce_mistake(&mut self) {
+        let mistake = self.config_mistake.clone().unwrap_or_default();
+        if self.prefs.known_mistake != mistake {
+            if !mistake.is_empty() {
+                self.tray.balloon = Some((mistake.clone(), true));
+            }
+            self.prefs.known_mistake = mistake;
+            self.save_prefs();
+        }
+    }
+
+    /// Read a config file with a mistake again, because the user may have corrected it.
+    fn reload_config(&mut self) {
+        let (cfg, mistake, refused) = load_config(&self.options);
+        if mistake == self.config_mistake {
+            return;
+        }
+        if self.config_mistake.as_ref() == Some(&self.status) {
+            self.status = first_status(mistake.as_deref(), self.admin);
+        }
+        // The interval follows the config.
+        if let Ok(prefs) = self.prefs_file.read((!refused).then_some(&cfg)) {
+            self.prefs = prefs;
+        }
+        self.cfg = cfg;
+        self.config_mistake = mistake;
+        self.config_refused = refused;
+    }
+
     fn save_prefs(&mut self) {
         if let Err(e) = self.prefs_file.save(&self.prefs) {
             self.status = format!("Could not save settings: {e}");
@@ -546,13 +580,17 @@ impl App {
 
 fn on_tick() {
     // Another program locked the settings at the start.
-    if let Some(prefs) = with(|app| app.prefs_file.read_again(&app.cfg)).flatten() {
+    let read_again = |app: &mut App| app.prefs_file.read_again((!app.config_refused).then_some(&app.cfg));
+    if let Some(prefs) = with(read_again).flatten() {
         with(|app| app.prefs = prefs);
         place_window();
         prefs_changed();
     }
     let Some((auto, stranded)) = with(|app| {
         app.ticks = app.ticks.wrapping_add(1);
+        if app.config_mistake.is_some() && app.ticks.is_multiple_of(HEALTH_EVERY_TICKS) {
+            app.reload_config();
+        }
         app.eco.restore_foreground();
         app.last_app = app_in_front().or(app.last_app);
         app.sample(false);
@@ -711,6 +749,11 @@ fn request_clean(what: CleanWhat, may_confirm: bool) {
         return;
     };
     if busy {
+        return;
+    }
+    if let Some(mistake) = with(|app| app.config_mistake.clone().filter(|_| app.config_refused)).flatten() {
+        let reason = "This file says which programs RamZero must leave alone. Cleaning is possible again a few seconds after the file is correct.";
+        ask(&format!("{mistake}\n\n{reason}"), MB_OK | MB_ICONWARNING);
         return;
     }
     if let CleanWhat::Region(region) = what {
@@ -1651,8 +1694,31 @@ fn create_window(instance: Handle, admin: bool, dark: bool) -> Result<Handle> {
     Ok(window)
 }
 
-fn load_config(options: &GuiOptions) -> Result<AppConfig> {
-    Ok(AppConfig::load(options.config.as_deref())?.0)
+/// The config, what is wrong with its file, and whether the file is refused. There is no console
+/// for an error, and a message box would come back at every logon, so the app starts anyway.
+fn load_config(options: &GuiOptions) -> (AppConfig, Option<String>, bool) {
+    let path = AppConfig::resolve_path(options.config.as_deref());
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    // A virus scanner may hold the file for a moment.
+    let _ = while_locked(|| std::fs::File::open(&path));
+    let loaded = AppConfig::load(options.config.as_deref())
+        .map(|(cfg, _, warnings)| (cfg, warnings))
+        .or_else(|_| AppConfig::load_usable(&path));
+    match loaded {
+        Ok((cfg, mistakes)) => (cfg, mistakes.first().map(|m| format!("{name}: {m}")), false),
+        Err(e) => {
+            let reason = match e {
+                MemError::Parse(reason) => reason,
+                other => other.to_string(),
+            };
+            let mistake = format!("Cleaning is off. {name}: {reason}");
+            (AppConfig::default(), Some(mistake), true)
+        }
+    }
+}
+
+fn first_status(config_mistake: Option<&str>, admin: bool) -> String {
+    config_mistake.unwrap_or(idle_status(admin, false)).to_string()
 }
 
 /// Run the GUI until the user exits, or export one frame when `options.screenshot` is set.
@@ -1666,17 +1732,21 @@ pub fn run(options: GuiOptions) -> Result<()> {
         return Ok(());
     };
 
-    let cfg = load_config(&options)?;
-    let (prefs_file, prefs) = PrefsFile::open(Prefs::path(), &cfg);
+    let (cfg, config_mistake, config_refused) = load_config(&options);
+    let usable_config = (!config_refused).then_some(&cfg);
+    let (prefs_file, prefs) = PrefsFile::open(Prefs::path(), usable_config);
     DARK.set(prefs.dark);
 
     let module = unsafe { GetModuleHandleW(ptr::null()) };
     let window = create_window(module, admin, prefs.dark)?;
     let minimized = options.minimized || prefs.start_minimized;
+    let status = first_status(config_mistake.as_deref(), admin);
 
     let app = App {
         hwnd: window,
         cfg,
+        config_mistake,
+        config_refused,
         options,
         prefs,
         prefs_file,
@@ -1693,7 +1763,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
         modal: false,
         elevating: false,
         unreachable_ticks: 0,
-        status: idle_status(admin, false).to_string(),
+        status,
         hover: Hit::None,
         pressed: Hit::None,
         tray: Tray::default(),
@@ -1718,6 +1788,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
     apply_on_top();
 
     with(|app| {
+        app.announce_mistake();
         app.sample(!minimized);
         app.update_tray();
         app.register_hotkey();
@@ -1765,8 +1836,8 @@ pub fn run(options: GuiOptions) -> Result<()> {
 /// Render one live frame of the window's client area to a BMP file without showing a window.
 pub fn export_screenshot(options: &GuiOptions, path: &Path) -> Result<()> {
     enable_dpi_awareness();
-    let cfg = load_config(options)?;
-    let prefs = Prefs::load(&Prefs::path(), &cfg).unwrap_or_else(|_| Prefs::defaults(&cfg));
+    let cfg = AppConfig::load(options.config.as_deref())?.0;
+    let prefs = Prefs::load(&Prefs::path(), Some(&cfg)).unwrap_or_else(|_| Prefs::defaults(&cfg));
     let admin = is_elevated();
     let readings = Readings {
         snap: query_memory_snapshot()?,
@@ -1836,6 +1907,34 @@ mod tests {
             assert_eq!(Layout::for_view(&view, 96).headers.len(), groups);
         }
         assert!(!build_view(None, &prefs, true, false, "").shield);
+    }
+
+    #[test]
+    fn a_mistake_in_the_config_is_shown_and_never_stops_the_app() {
+        let path = std::env::temp_dir().join(format!("ramzero-mistake-{}.toml", std::process::id()));
+        let options = GuiOptions {
+            config: Some(path.clone()),
+            ..GuiOptions::default()
+        };
+        let name = path.file_name().unwrap().to_string_lossy();
+        let load = |raw: &str| {
+            std::fs::write(&path, raw).unwrap();
+            let (cfg, mistake, refused) = load_config(&options);
+            (cfg.clean.passes, mistake.unwrap_or_default().replace(&*name, "FILE"), refused)
+        };
+        assert_eq!(load("[clean]\npasses = 2\n"), (2, String::new(), false));
+        let typo = "FILE: line 3: unknown key 'pases' in [clean]".to_string();
+        assert_eq!(load("[clean]\npasses = 2\npases = 3\n"), (2, typo, false));
+        let value = "FILE: Line 2: 'ram_threshold_percent' must be between 1 and 100, not 850";
+        let raw = "[daemon]\nram_threshold_percent = 850\n[clean]\npasses = 2\n";
+        assert_eq!(load(raw), (2, value.to_string(), false));
+        let list = "Cleaning is off. FILE: Line 3: unclosed array for key 'excluded_processes'";
+        let raw = "[clean]\npasses = 2\nexcluded_processes = [\"game.exe\",\n";
+        assert_eq!(load(raw), (1, list.to_string(), true));
+        std::fs::remove_file(&path).unwrap();
+
+        let (_, mistake, refused) = load_config(&options);
+        assert!(mistake.unwrap().ends_with("file not found, using the default settings") && !refused);
     }
 
     #[test]

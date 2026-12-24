@@ -40,6 +40,8 @@ pub struct Prefs {
     pub close_to_tray: bool,
     pub collapsed: [bool; 4],
     pub position: Option<(i32, i32)>,
+    /// Mistake in the config file that a balloon has already shown.
+    pub known_mistake: String,
 }
 
 impl Prefs {
@@ -70,6 +72,7 @@ impl Prefs {
             close_to_tray: true,
             collapsed: [false; 4],
             position: None,
+            known_mistake: String::new(),
         }
     }
 
@@ -78,12 +81,19 @@ impl Prefs {
     }
 
     /// The saved settings, or the defaults if there is no file yet. An error means that there are
-    /// settings which could not be read.
-    pub fn load(path: &Path, cfg: &AppConfig) -> io::Result<Self> {
-        let mut prefs = Self::defaults(cfg);
+    /// settings which could not be read. Without a usable config, its interval is not known, and the
+    /// saved one stays.
+    pub fn load(path: &Path, cfg: Option<&AppConfig>) -> io::Result<Self> {
+        let mut prefs = Self::defaults(cfg.unwrap_or(&AppConfig::default()));
         match std::fs::read(path) {
             // Lossy, so one stray byte from an ANSI editor cannot discard every other setting.
-            Ok(raw) => prefs.restore(&String::from_utf8_lossy(&raw), cfg),
+            Ok(raw) => {
+                let raw = String::from_utf8_lossy(&raw);
+                match cfg {
+                    Some(cfg) => prefs.restore(&raw, cfg),
+                    None => prefs.apply(&raw),
+                }
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
@@ -156,6 +166,7 @@ impl Prefs {
                         .split_once(',')
                         .and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?)));
                 }
+                "known_mistake" => self.known_mistake = value.to_string(),
                 _ => {}
             }
         }
@@ -198,6 +209,9 @@ impl Prefs {
         if let Some((x, y)) = self.position {
             let _ = writeln!(out, "position={},{}", x, y);
         }
+        if !self.known_mistake.is_empty() {
+            let _ = writeln!(out, "known_mistake={}", self.known_mistake);
+        }
         out
     }
 
@@ -233,7 +247,7 @@ fn interval_minutes(cfg: &AppConfig) -> u32 {
 }
 
 /// Try a file operation again for a moment while another program locks the file.
-fn while_locked<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+pub fn while_locked<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     const ACCESS_DENIED: i32 = 5;
     const SHARING_VIOLATION: i32 = 32;
     for _ in 0..5 {
@@ -271,13 +285,14 @@ pub struct PrefsFile {
 }
 
 impl PrefsFile {
-    pub fn open(path: PathBuf, cfg: &AppConfig) -> (Self, Prefs) {
+    pub fn open(path: PathBuf, cfg: Option<&AppConfig>) -> (Self, Prefs) {
         let mut file = Self { path, saved: None };
-        let prefs = while_locked(|| file.read(cfg)).unwrap_or_else(|_| Prefs::defaults(cfg));
+        let prefs = while_locked(|| file.read(cfg))
+            .unwrap_or_else(|_| Prefs::defaults(cfg.unwrap_or(&AppConfig::default())));
         (file, prefs)
     }
 
-    fn read(&mut self, cfg: &AppConfig) -> io::Result<Prefs> {
+    pub fn read(&mut self, cfg: Option<&AppConfig>) -> io::Result<Prefs> {
         let prefs = Prefs::load(&self.path, cfg)?;
         self.saved = Some(prefs.serialize());
         Ok(prefs)
@@ -288,7 +303,7 @@ impl PrefsFile {
     }
 
     /// Settings of a file that was locked before, once they can be read.
-    pub fn read_again(&mut self, cfg: &AppConfig) -> Option<Prefs> {
+    pub fn read_again(&mut self, cfg: Option<&AppConfig>) -> Option<Prefs> {
         self.is_unread().then(|| self.read(cfg).ok()).flatten()
     }
 
@@ -496,6 +511,7 @@ mod tests {
         prefs.above = 80;
         prefs.collapsed = [false, true, false, true];
         prefs.position = Some((-20, 40));
+        prefs.known_mistake = "config.toml: line 2: expected 'key = value'".to_string();
         prefs.toggle_region(MemoryRegion::StandbyList);
 
         let mut loaded = Prefs::defaults(&cfg);
@@ -581,21 +597,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ramzero-prefs-{}", std::process::id()));
         let path = dir.join("gui.ini");
         let cfg = AppConfig::from_toml("[daemon]\ninterval_secs = 60\n").unwrap();
-        let (mut file, mut prefs) = PrefsFile::open(path.clone(), &cfg);
+        let (mut file, mut prefs) = PrefsFile::open(path.clone(), Some(&cfg));
         prefs.warning = 60;
         file.save(&prefs).unwrap();
         // Switching the configured timer off in the GUI must survive a restart.
         prefs.every = 0;
         prefs.warning = 55;
         file.save(&prefs).unwrap();
-        assert_eq!(Prefs::load(&path, &cfg).unwrap(), prefs);
+        assert_eq!(Prefs::load(&path, Some(&cfg)).unwrap(), prefs);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 
         // A byte order mark and a stray ANSI byte only affect the line they are on.
         let mut raw = b"\xEF\xBB\xBFdark=false\nnote=\xE9\n".to_vec();
         raw.extend_from_slice(b"every=15\nconfig_every=1\n");
         std::fs::write(&path, raw).unwrap();
-        let loaded = Prefs::load(&path, &cfg).unwrap();
+        let loaded = Prefs::load(&path, Some(&cfg)).unwrap();
         assert_eq!((loaded.dark, loaded.every), (false, 15));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -615,14 +631,18 @@ mod tests {
         };
 
         let lock = open(0);
-        let (mut file, defaults) = PrefsFile::open(path.clone(), &cfg);
-        assert!(file.is_unread() && file.read_again(&cfg).is_none());
+        let (mut file, defaults) = PrefsFile::open(path.clone(), Some(&cfg));
+        assert!(file.is_unread() && file.read_again(Some(&cfg)).is_none());
         drop(lock);
         // Free again, but these are not the settings of the user.
         assert!(file.save(&defaults).is_err());
-        let mut prefs = file.read_again(&cfg).unwrap();
+        let mut prefs = file.read_again(Some(&cfg)).unwrap();
         assert_eq!((prefs.above, prefs.confirm, prefs.position), (80, false, Some((1000, 1000))));
-        assert!(!file.is_unread() && file.read_again(&cfg).is_none());
+        assert!(!file.is_unread() && file.read_again(Some(&cfg)).is_none());
+
+        // The interval that was picked in the app outlives a config that cannot be used.
+        std::fs::write(&path, "every=15\nconfig_every=30\n").unwrap();
+        assert_eq!(file.read(None).unwrap().every, 15);
 
         // This one allows to write, but not to replace the file. The last text is shorter.
         let reader = open(SHARE_READ_AND_WRITE);
