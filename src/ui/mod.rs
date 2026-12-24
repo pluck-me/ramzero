@@ -406,6 +406,9 @@ impl App {
         );
         view.hover = self.hover;
         view.pressed = self.pressed;
+        if let Some(name) = &self.auto.paused_by {
+            view.status = format!("Auto-clean paused while {name} runs");
+        }
         view
     }
 
@@ -470,6 +473,7 @@ impl App {
             return None;
         }
         let snap = &self.readings.as_ref()?.snap;
+        let ram_percent = snap.physical.percent;
         self.auto
             .decide(
                 &self.prefs,
@@ -479,6 +483,10 @@ impl App {
                 // Only an administrator can purge the standby list.
                 snap.page_lists.as_ref().filter(|_| self.admin).map(|pl| pl.standby_total_bytes),
             )
+            .filter(|&trigger| {
+                let rules = &self.cfg.daemon.pause_when_running;
+                self.auto.may_start(trigger, ram_percent, rules, &mut self.scanner)
+            })
             .map(CleanWhat::Auto)
     }
 
@@ -560,6 +568,7 @@ fn start_clean(what: CleanWhat) {
             return None;
         }
         app.cleaning = true;
+        app.auto.paused_by = None;
         app.status = "Cleaning memory...".to_string();
         let history = (app.prefs.log_results).then_some(app.cfg.general.max_history_entries);
         Some((build_request(&app.prefs, &app.cfg, what), history))

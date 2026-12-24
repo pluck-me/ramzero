@@ -3,6 +3,7 @@
 
 use crate::config::AppConfig;
 use crate::engine::{use_smart_working_set, CleanPreset, CleanRequest, MemoryRegion};
+use crate::winapi::processes::{find_running_matching_with, ProcessScanner};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -289,6 +290,12 @@ pub fn build_request(prefs: &Prefs, cfg: &AppConfig, what: CleanWhat) -> CleanRe
         CleanWhat::Preset(p) => p.allows_freeze(),
     };
 
+    // As in the CLI, a preset that is picked for one cleanup runs exactly as defined.
+    let (passes, drain_ms) = match what {
+        CleanWhat::Preset(_) | CleanWhat::Auto(Trigger::Standby) => (1, 0),
+        _ => (cfg.clean.passes, cfg.clean.adaptive_drain_ms),
+    };
+
     CleanRequest {
         source: match what {
             CleanWhat::Auto(t) => format!("gui (auto: {})", t.name()),
@@ -303,12 +310,10 @@ pub fn build_request(prefs: &Prefs, cfg: &AppConfig, what: CleanWhat) -> CleanRe
         excluded_processes: cfg.clean.excluded_processes.clone(),
         trim_min_mb: cfg.clean.trim_min_mb,
         hard_trim: prefs.hard_trim || preset.is_some_and(|p| p.default_hard_trim()),
-        passes: preset.map_or(1, |p| p.default_passes()),
+        passes: preset.map_or(1, |p| p.default_passes()).max(passes),
         // A single explicitly chosen region must never be swapped for something else.
         non_admin_fallback: !matches!(what, CleanWhat::Region(_)),
-        adaptive_drain_ms: preset.map_or(cfg.clean.adaptive_drain_ms, |p| {
-            p.default_adaptive_drain_ms()
-        }),
+        adaptive_drain_ms: preset.map_or(0, |p| p.default_adaptive_drain_ms()).max(drain_ms),
     }
 }
 
@@ -336,6 +341,10 @@ pub struct AutoClean {
     interval_anchor: Instant,
     /// Interval the anchor belongs to; a different setting restarts the countdown.
     every: Option<u32>,
+    /// Running program that holds back a cleanup which is due.
+    pub paused_by: Option<String>,
+    /// Calls of [`Self::may_start`], to space out the process lookups.
+    checks: u32,
 }
 
 impl AutoClean {
@@ -345,6 +354,8 @@ impl AutoClean {
             last: None,
             interval_anchor: now,
             every: None,
+            paused_by: None,
+            checks: 0,
         }
     }
 
@@ -371,7 +382,6 @@ impl AutoClean {
         let cooldown = Duration::from_secs(prefs.cooldown_secs.into());
         let due = self.gate.due(now, ram_percent, above, hysteresis, self.last, cooldown);
         if has_areas && prefs.above > 0 && due {
-            self.gate.fired(ram_percent);
             return Some(Trigger::Threshold);
         }
         if self.last.is_none_or(|t| now.saturating_duration_since(t) >= cooldown) {
@@ -381,8 +391,34 @@ impl AutoClean {
             }
         }
         let every = Duration::from_secs(u64::from(prefs.every) * 60);
-        (has_areas && prefs.every > 0 && now.saturating_duration_since(self.interval_anchor) >= every)
-            .then_some(Trigger::Interval)
+        if has_areas && prefs.every > 0 && now.saturating_duration_since(self.interval_anchor) >= every {
+            return Some(Trigger::Interval);
+        }
+        self.paused_by = None;
+        None
+    }
+
+    /// Whether the cleanup from [`Self::decide`] can start now. A program from the config's
+    /// `pause_when_running` holds it back, and it stays due.
+    pub fn may_start(
+        &mut self,
+        trigger: Trigger,
+        ram_percent: f64,
+        pause_when_running: &[String],
+        scanner: &mut ProcessScanner,
+    ) -> bool {
+        // Older Windows versions list every thread for this, which takes milliseconds: too long for
+        // every second of a game.
+        const LOOK_AGAIN: u32 = 5;
+        self.checks = self.checks.wrapping_add(1);
+        if self.paused_by.is_none() || self.checks.is_multiple_of(LOOK_AGAIN) {
+            self.paused_by = find_running_matching_with(scanner, pause_when_running).pop();
+        }
+        let free = self.paused_by.is_none();
+        if free && trigger == Trigger::Threshold {
+            self.gate.fired(ram_percent);
+        }
+        free
     }
 }
 
@@ -566,6 +602,20 @@ mod tests {
     }
 
     #[test]
+    fn configured_passes_count_unless_a_preset_is_picked_for_one_cleanup() {
+        let toml = "[clean]\npasses = 3\nadaptive_drain_ms = 900\n";
+        let cfg = AppConfig::from_toml(toml).unwrap();
+        let prefs = Prefs::defaults(&cfg);
+        let passes = |what| {
+            let request = build_request(&prefs, &cfg, what);
+            (request.passes, request.adaptive_drain_ms)
+        };
+        assert_eq!(passes(CleanWhat::Selected), (3, 900));
+        assert_eq!(passes(CleanWhat::Auto(Trigger::Interval)), (3, 900));
+        assert_eq!(passes(CleanWhat::Preset(CleanPreset::Full)), (1, 300));
+    }
+
+    #[test]
     fn processes_excluded_in_the_config_survive_every_kind_of_clean() {
         let cfg = AppConfig::from_toml("[clean]\nexcluded_processes = [\"game.exe\"]\n").unwrap();
         let mut prefs = Prefs::defaults(&cfg);
@@ -609,6 +659,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_running_program_from_the_config_holds_cleanups_back() {
+        let mut prefs = Prefs::defaults(&AppConfig::default());
+        prefs.above = 80;
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut auto = AutoClean::new(start);
+        let mut scanner = ProcessScanner::new();
+        // The only program that surely runs here is this test.
+        let exe = std::env::current_exe().unwrap();
+        let game = [exe.file_name().unwrap().to_string_lossy().into_owned()];
+        for s in 0..20 {
+            let trigger = auto.decide(&prefs, 5.0, at(s), 85.0, None).unwrap();
+            assert!(!auto.may_start(trigger, 85.0, &game, &mut scanner));
+        }
+        assert_eq!(auto.paused_by.as_deref(), Some(game[0].as_str()));
+
+        // Without the game it starts at once. It is the first one, so the plain cooldown follows.
+        let trigger = auto.decide(&prefs, 5.0, at(20), 85.0, None).unwrap();
+        auto.paused_by = None;
+        assert!(auto.may_start(trigger, 85.0, &[], &mut scanner));
+        auto.cleaned(at(20));
+        assert!(auto.decide(&prefs, 5.0, at(80), 85.0, None).is_some());
+
+        // Nothing is due, so nothing is paused.
+        auto.paused_by = Some(game[0].clone());
+        assert_eq!(auto.decide(&prefs, 5.0, at(81), 50.0, None), None);
+        assert_eq!(auto.paused_by, None);
     }
 
     #[test]
