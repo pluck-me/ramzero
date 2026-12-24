@@ -24,6 +24,7 @@ pub enum DaemonEvent {
         is_elevated: bool,
         ram_threshold: Option<f64>,
         standby_threshold_mb: Option<u64>,
+        modified_threshold_mb: Option<u64>,
         interval_secs: Option<u64>,
         cooldown_secs: u64,
         self_ws_bytes: u64,
@@ -126,8 +127,11 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
     let ram_threshold = dcfg
         .ram_threshold_percent
         .filter(|th| th.is_finite() && *th > 0.0);
-    let standby_threshold_mb = dcfg.standby_threshold_mb.filter(|&mb| mb > 0);
-    let modified_threshold_mb = dcfg.modified_threshold_mb.filter(|&mb| mb > 0);
+    // Without the right to purge these lists a cleanup falls back to trimming every app. The lists
+    // stay over the threshold, or grow by the trimmed pages, so it would repeat on each cooldown.
+    let can_purge = privs.has_memory_list_priv();
+    let standby_threshold_mb = dcfg.standby_threshold_mb.filter(|&mb| mb > 0 && can_purge);
+    let modified_threshold_mb = dcfg.modified_threshold_mb.filter(|&mb| mb > 0 && can_purge);
     let interval_secs = dcfg.interval_secs.filter(|&iv| iv > 0);
     let history = if config.general.log_history {
         Some(HistoryStore::open(config.general.max_history_entries))
@@ -147,6 +151,7 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
         is_elevated: privs.is_elevated,
         ram_threshold,
         standby_threshold_mb,
+        modified_threshold_mb,
         interval_secs,
         cooldown_secs: dcfg.cooldown_secs,
         self_ws_bytes: startup_ws,
@@ -587,6 +592,25 @@ mod tests {
                 DaemonEvent::Stopped
             ]
         ));
+    }
+
+    #[test]
+    fn list_triggers_need_the_right_to_purge_the_list() {
+        let mut cfg = AppConfig::default();
+        cfg.general.log_history = false;
+        cfg.daemon.standby_threshold_mb = Some(4096);
+        cfg.daemon.modified_threshold_mb = Some(512);
+
+        let can_purge = enable_all_memory_privileges().has_memory_list_priv();
+        let mut active = None;
+        run_daemon(&cfg, Arc::new(AtomicBool::new(false)), |ev| {
+            if let DaemonEvent::Started { standby_threshold_mb, modified_threshold_mb, .. } = ev {
+                active = Some((standby_threshold_mb, modified_threshold_mb));
+            }
+        })
+        .unwrap();
+        let expected = if can_purge { (Some(4096), Some(512)) } else { (None, None) };
+        assert_eq!(active, Some(expected));
     }
 
     #[test]
