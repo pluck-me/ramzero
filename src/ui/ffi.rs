@@ -500,6 +500,7 @@ extern "system" {
         hwnd: Handle,
         rect: *const Rect,
     ) -> i32;
+    pub fn GetActiveWindow() -> Handle;
     pub fn SetForegroundWindow(hwnd: Handle) -> i32;
     pub fn GetShellWindow() -> Handle;
     pub fn GetWindowThreadProcessId(hwnd: Handle, process_id: *mut u32) -> u32;
