@@ -232,7 +232,7 @@ fn main() -> ExitCode {
         Some(Commands::Trim(ref args)) => cmd_trim(args, &cfg, use_color),
         Some(Commands::Top(ref args)) => cmd_top(args, &cfg, use_color),
         Some(Commands::Watch(ref args)) => cmd_watch(args, &cfg, use_color),
-        Some(Commands::Daemon(ref args)) => cmd_daemon(args, &cfg, use_color),
+        Some(Commands::Daemon(ref args)) => cmd_daemon(args, &cfg, &cfg_path, use_color),
         Some(Commands::Task(ref args)) => cmd_task(args, cli.config.as_deref(), use_color),
         Some(Commands::History(ref args)) => cmd_history(args, &cfg, use_color),
         Some(Commands::Config(ref args)) => cmd_config(args, &cfg, &cfg_path, use_color),

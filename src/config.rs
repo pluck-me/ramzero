@@ -13,6 +13,7 @@ use std::io::{ErrorKind, Write as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::SystemTime;
 
 /// Persistent configuration for RamZero (TOML format).
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -251,6 +252,36 @@ pub(crate) fn write_as_user<T, E: From<std::io::Error>>(
         write()
     } else {
         as_normal_user(write)
+    }
+}
+
+/// Tells a running program when its config file has changed.
+pub struct ConfigWatch {
+    path: PathBuf,
+    /// Time of the last change that is in use, and of the one that the last call saw.
+    used: Option<SystemTime>,
+    seen: Option<SystemTime>,
+}
+
+impl ConfigWatch {
+    pub fn new(path: &Path) -> Self {
+        let mut watch = Self { path: path.to_path_buf(), used: None, seen: None };
+        watch.seen = watch.modified();
+        watch.used = watch.seen;
+        watch
+    }
+
+    fn modified(&self) -> Option<SystemTime> {
+        fs::metadata(&self.path).and_then(|file| file.modified()).ok()
+    }
+
+    /// Whether there is a new content. An editor may delete the file for a moment or write it in
+    /// parts, so this waits until two calls in a row see the same change.
+    pub fn has_changed(&mut self) -> bool {
+        let modified = self.modified();
+        let is_settled = modified.is_some() && modified == self.seen;
+        self.seen = modified;
+        is_settled && std::mem::replace(&mut self.used, modified) != modified
     }
 }
 
@@ -1568,6 +1599,29 @@ modified_threshold_mb = "none"
         ] {
             assert!(usable(raw).is_err(), "{raw}");
         }
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_changed_config_is_noticed_once_it_is_complete() {
+        let path = std::env::temp_dir().join(format!("ramzero-watch-{}.toml", std::process::id()));
+        let write = |second| {
+            let file = fs::File::create(&path).unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(second)).unwrap();
+        };
+        write(1000);
+        let mut watch = ConfigWatch::new(&path);
+        assert!(!watch.has_changed());
+        // The editor writes it in two parts.
+        write(2000);
+        assert!(!watch.has_changed());
+        write(3000);
+        assert_eq!([(); 3].map(|()| watch.has_changed()), [false, true, false]);
+        // Without the file, the old content stays in use.
+        fs::remove_file(&path).unwrap();
+        assert_eq!([(); 2].map(|()| watch.has_changed()), [false, false]);
+        write(4000);
+        assert_eq!([(); 3].map(|()| watch.has_changed()), [false, true, false]);
         fs::remove_file(&path).unwrap();
     }
 
