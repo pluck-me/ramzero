@@ -989,6 +989,10 @@ fn apply_theme() {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
+            // Windows 10 keeps the old color until the title bar is drawn for the other state.
+            let active = usize::from(GetActiveWindow() == window);
+            SendMessageW(window, WM_NCACTIVATE, 1 - active, 0);
+            SendMessageW(window, WM_NCACTIVATE, active, 0);
             InvalidateRect(window, ptr::null(), 0);
         }
     }
