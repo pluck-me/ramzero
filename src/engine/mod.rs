@@ -373,6 +373,21 @@ pub struct CleanReport {
     pub warnings: Vec<String>,
 }
 
+impl CleanReport {
+    /// An error when steps were executed and every one of them failed. Skipped steps, and so
+    /// dry runs, don't count as executed.
+    pub fn ensure_any_succeeded(&self) -> Result<()> {
+        let executed = || self.steps.iter().filter(|s| !s.skipped);
+        match executed().next() {
+            Some(first) if executed().all(|s| !s.succeeded) => Err(MemError::CleanFailed {
+                failed: executed().count(),
+                first: format!("{}: {}", first.region_name, first.detail),
+            }),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Lightweight `Copy` snapshot cursor carried between consecutive steps and passes
 /// so skipped steps make zero kernel queries and executed steps query only once (after).
 #[derive(Clone, Copy)]
@@ -994,6 +1009,48 @@ mod tests {
 
         assert_eq!(drain_regions(&[DnsCache], false, true, true), [SmartWorkingSet]);
         assert!(drain_regions(&[DnsCache, WorkingSet], false, false, true).is_empty());
+    }
+
+    #[test]
+    fn a_clean_fails_only_when_every_executed_step_failed() {
+        let req = CleanRequest {
+            source: "test".into(),
+            preset_label: "custom".into(),
+            regions: vec![MemoryRegion::DnsCache; 3],
+            dry_run: true,
+            allow_freeze_regions: false,
+            protect_foreground: true,
+            excluded_processes: Vec::new(),
+            trim_min_mb: 0,
+            hard_trim: false,
+            passes: 1,
+            non_admin_fallback: false,
+            adaptive_drain_ms: 0,
+        };
+        let mut report = execute_clean(&req).unwrap();
+        assert!(report.ensure_any_succeeded().is_ok(), "dry run");
+
+        // `(skipped, succeeded)` for each of the three steps.
+        let mut outcome = |steps: [(bool, bool); 3]| {
+            for (step, (skipped, succeeded)) in report.steps.iter_mut().zip(steps) {
+                (step.skipped, step.succeeded) = (skipped, succeeded);
+                step.detail = "access denied".into();
+            }
+            report.ensure_any_succeeded().map_err(|e| e.to_string())
+        };
+        const FAILED: (bool, bool) = (false, false);
+        const OK: (bool, bool) = (false, true);
+        const SKIPPED: (bool, bool) = (true, false);
+        assert!(outcome([FAILED, OK, FAILED]).is_ok());
+        assert!(outcome([SKIPPED; 3]).is_ok());
+        assert!(outcome([SKIPPED, OK, SKIPPED]).is_ok());
+        assert!(outcome([FAILED; 3]).is_err());
+        // A step that was only skipped does not rescue the run.
+        let error = outcome([SKIPPED, FAILED, (true, true)]).unwrap_err();
+        assert!(error.contains("1 failed") && error.contains("access denied"), "{error}");
+
+        report.steps.clear();
+        assert!(report.ensure_any_succeeded().is_ok());
     }
 
     #[test]

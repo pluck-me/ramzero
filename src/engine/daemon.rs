@@ -228,6 +228,11 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
             }
         }
 
+        // A closing console leaves only seconds to exit, so don't start a cleanup after a stop.
+        if !running.load(Ordering::Relaxed) {
+            break;
+        }
+
         if let Some(mut reason) = trigger_reason {
             let is_critical_escalate = dcfg.auto_escalate && phys_percent >= CRITICAL_RAM_PERCENT;
 
@@ -450,6 +455,33 @@ mod tests {
                     interval_secs: None,
                     ..
                 },
+                DaemonEvent::Stopped
+            ]
+        ));
+    }
+
+    #[test]
+    fn stop_during_a_poll_skips_the_due_cleanup_and_still_reports_stopped() {
+        let mut cfg = AppConfig::default();
+        cfg.general.log_history = false;
+        // Any machine is above this, so the first poll would clean.
+        cfg.daemon.ram_threshold_percent = Some(0.001);
+
+        let running = Arc::new(AtomicBool::new(true));
+        let stop = running.clone();
+        let mut events = Vec::new();
+        run_daemon(&cfg, running, |ev| {
+            if matches!(ev, DaemonEvent::Tick { .. }) {
+                stop.store(false, Ordering::SeqCst);
+            }
+            events.push(ev);
+        })
+        .unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                DaemonEvent::Started { .. },
+                DaemonEvent::Tick { .. },
                 DaemonEvent::Stopped
             ]
         ));

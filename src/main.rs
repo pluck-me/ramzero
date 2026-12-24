@@ -5,6 +5,7 @@ use ramzero::cli::commands::{
 use ramzero::cli::watch::cmd_watch;
 use ramzero::cli::{Cli, Commands, ConfigAction, ParseOutcome, StatusArgs};
 use ramzero::config::AppConfig;
+use ramzero::error::MemError;
 use ramzero::ui;
 use ramzero::winapi::elevate::{
     relaunch_elevated, relaunch_elevated_detached, relaunch_exe_elevated_detached, SW_SHOWNORMAL,
@@ -53,6 +54,14 @@ fn exit_code(result: ramzero::error::Result<()>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Whether `error` is already told by the JSON report on stdout. In an elevated copy stderr
+/// goes to the same capture file, where an extra line would leave the caller with invalid JSON.
+fn is_reported_as_json(error: &MemError, command: Option<&Commands>, captured: bool) -> bool {
+    captured
+        && matches!(error, MemError::CleanFailed { .. })
+        && matches!(command, Some(Commands::Clean(args)) if args.json)
 }
 
 /// Commands that keep running until stopped. Waiting for their output would hang forever.
@@ -160,7 +169,7 @@ fn main() -> ExitCode {
         Some(Commands::Top(ref args)) => cmd_top(args, &cfg, use_color),
         Some(Commands::Watch(ref args)) => cmd_watch(args, &cfg, use_color),
         Some(Commands::Daemon(ref args)) => cmd_daemon(args, &cfg, use_color),
-        Some(Commands::Task(ref args)) => cmd_task(args, use_color),
+        Some(Commands::Task(ref args)) => cmd_task(args, cli.config.as_deref(), use_color),
         Some(Commands::History(ref args)) => cmd_history(args, &cfg, use_color),
         Some(Commands::Config(ref args)) => cmd_config(args, &cfg, &cfg_path, use_color),
         Some(Commands::Doctor(ref args)) => cmd_doctor(args, &cfg, use_color),
@@ -168,7 +177,12 @@ fn main() -> ExitCode {
         Some(Commands::Gui(ref args)) => cmd_gui(args, cli.config.as_deref()),
     };
 
-    let code = exit_code(res);
+    let code = match res {
+        Err(ref e) if is_reported_as_json(e, cli.command.as_ref(), cli.out_file.is_some()) => {
+            ExitCode::FAILURE
+        }
+        res => exit_code(res),
+    };
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     code
@@ -176,8 +190,9 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{elevated_args, runs_until_stopped, tolerates_broken_config};
+    use super::{elevated_args, is_reported_as_json, runs_until_stopped, tolerates_broken_config};
     use ramzero::cli::{Cli, Commands, ParseOutcome};
+    use ramzero::error::MemError;
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
@@ -207,6 +222,20 @@ mod tests {
         let plain = elevated_args(raw, true);
         assert_eq!(plain[0], "--no-color");
         assert_eq!(plain.last().map(String::as_str), Some("85"));
+    }
+
+    #[test]
+    fn failed_clean_adds_no_text_to_captured_json() {
+        let failed = MemError::CleanFailed {
+            failed: 1,
+            first: String::new(),
+        };
+        let json = command(&["clean", "--json"]);
+        assert!(is_reported_as_json(&failed, json.as_ref(), true));
+        assert!(!is_reported_as_json(&failed, json.as_ref(), false));
+        assert!(!is_reported_as_json(&failed, command(&["clean"]).as_ref(), true));
+        let other = MemError::InvalidInput(String::new());
+        assert!(!is_reported_as_json(&other, json.as_ref(), true));
     }
 
     #[test]

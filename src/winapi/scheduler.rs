@@ -181,10 +181,28 @@ pub(crate) fn build_task_args(mode: TaskMode, extra_args: &[String]) -> Vec<Stri
     args
 }
 
+/// [`build_task_args`] plus the `--config` that `task install` itself was given, unless the
+/// extra args already choose one. It goes first, where it is valid for every subcommand.
+fn installed_task_args(mode: TaskMode, extra_args: &[String], config: Option<&Path>) -> Vec<String> {
+    let mut args = build_task_args(mode, extra_args);
+    let chosen = |a: &String| a == "--config" || a.starts_with("--config=");
+    if let Some(config) = config.filter(|_| !extra_args.iter().any(chosen)) {
+        let full = std::path::absolute(config).unwrap_or_else(|_| config.to_path_buf());
+        let forwarded = ["--config".to_string(), full.to_string_lossy().into_owned()];
+        args.splice(0..0, forwarded);
+    }
+    args
+}
+
 /// Install or overwrite the Skip-UAC scheduled task (`RamZeroElevated`) running with highest privileges.
-pub fn install_task(mode: TaskMode, extra_args: &[String]) -> Result<String> {
+/// `config` is the config file the task should use when `extra_args` don't name one.
+pub fn install_task(
+    mode: TaskMode,
+    extra_args: &[String],
+    config: Option<&Path>,
+) -> Result<String> {
     let exe_path = std::env::current_exe()?;
-    let arguments = join_win_args(&build_task_args(mode, extra_args));
+    let arguments = join_win_args(&installed_task_args(mode, extra_args, config));
     let xml = build_task_xml(
         &exe_path,
         &arguments,
@@ -392,9 +410,10 @@ fn current_user() -> Result<String> {
     }
 }
 
-/// Register the GUI logon task for the current user (requires Administrator).
-pub fn install_gui_task(exe_path: &Path) -> Result<()> {
-    let xml = build_task_xml(exe_path, "--minimized", &current_user()?, true);
+/// Register the GUI logon task, started with `args`, for the current user (requires
+/// Administrator).
+pub fn install_gui_task(exe_path: &Path, args: &[String]) -> Result<()> {
+    let xml = build_task_xml(exe_path, &join_win_args(args), &current_user()?, true);
     register_task(
         GUI_TASK_NAME,
         &xml,
@@ -464,9 +483,10 @@ pub fn uninstall_gui_task() -> Result<()> {
 mod tests {
     use super::{
         build_task_args, build_task_xml, check_schtasks_success, contains_ascii_ignore_case,
-        decode_console, parse_schtasks_list, schtasks_path, TaskMode, E_ACCESSDENIED,
-        HRESULT_FILE_NOT_FOUND, TASK_NAME,
+        decode_console, installed_task_args, parse_schtasks_list, schtasks_path, TaskMode,
+        E_ACCESSDENIED, HRESULT_FILE_NOT_FOUND, TASK_NAME,
     };
+    use crate::cli::{Cli, ParseOutcome};
     use crate::error::MemError;
     use crate::winapi::elevate::join_win_args;
     use std::os::windows::process::ExitStatusExt;
@@ -634,6 +654,39 @@ Task To Run:                          \"C:\\Program Files\\ramzero\\ramzero.exe\
         ] {
             let extra: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
             assert_eq!(join_win_args(&build_task_args(mode, &extra)), expected);
+        }
+    }
+
+    #[test]
+    fn install_forwards_its_own_config_unless_extra_args_name_one() {
+        use TaskMode::{LogonDaemon, OnDemandClean};
+        let strings = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let config = Path::new(r"my dir\ram.toml");
+        let full = std::path::absolute(config).unwrap();
+
+        for (mode, extra) in [
+            (LogonDaemon, &[][..]),
+            (LogonDaemon, &["--threshold", "85"]),
+            (OnDemandClean, &[]),
+            (OnDemandClean, &["trim", "--name", "chrome"]),
+        ] {
+            let extra = strings(extra);
+            let args = installed_task_args(mode, &extra, Some(config));
+            let ParseOutcome::Run(cli) = Cli::parse_slice(&args).unwrap() else {
+                panic!("{args:?} does not run");
+            };
+            assert_eq!(cli.config.as_deref(), Some(full.as_path()), "{args:?}");
+            // Everything else is unchanged, and nothing is added without `--config`.
+            assert_eq!(args[2..], build_task_args(mode, &extra));
+            assert_eq!(installed_task_args(mode, &extra, None), args[2..]);
+        }
+
+        for extra in [&["--config", r"C:\own.toml"][..], &[r"--config=C:\own.toml"]] {
+            let extra = strings(extra);
+            assert_eq!(
+                installed_task_args(LogonDaemon, &extra, Some(config)),
+                build_task_args(LogonDaemon, &extra)
+            );
         }
     }
 

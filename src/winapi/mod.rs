@@ -1,6 +1,7 @@
 pub mod elevate;
 pub mod memory;
 pub mod memory_pressure;
+pub mod named_mutex;
 pub mod nt;
 pub mod nt_ext;
 pub mod privileges;
@@ -13,6 +14,7 @@ use std::mem::{size_of, MaybeUninit};
 use std::ptr::addr_of_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
 const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
@@ -164,18 +166,39 @@ pub fn enable_vt_mode() -> bool {
 
 static CTRL_C_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
+const CTRL_C_EVENT: u32 = 0;
+const CTRL_BREAK_EVENT: u32 = 1;
+const CTRL_CLOSE_EVENT: u32 = 2;
+
+/// Upper bound for a clean shutdown after the console was closed. Windows ends the process on
+/// its own after about five seconds, so this only has to be longer than that.
+const CLOSE_GRACE: Duration = Duration::from_secs(30);
+
 unsafe extern "system" fn ctrl_c_trampoline(ctrl_type: u32) -> i32 {
-    // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2)
-    if ctrl_type <= 2 {
-        if let Some(flag) = CTRL_C_FLAG.get() {
-            flag.store(false, Ordering::SeqCst);
-        }
-        return 1;
-    }
-    0
+    let running = CTRL_C_FLAG.get().map(Arc::as_ref);
+    i32::from(handle_ctrl_event(ctrl_type, running, CLOSE_GRACE))
 }
 
-/// Install a Win32 console Ctrl+C handler that clears `flag` to `false`.
+/// Request a stop for Ctrl+C, Ctrl+Break and a closed console. Returns whether the event was
+/// handled; logoff and shutdown keep their default behavior.
+fn handle_ctrl_event(ctrl_type: u32, running: Option<&AtomicBool>, close_grace: Duration) -> bool {
+    let Some(running) = running else {
+        return false;
+    };
+    if !matches!(ctrl_type, CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT) {
+        return false;
+    }
+    running.store(false, Ordering::SeqCst);
+    if ctrl_type == CTRL_CLOSE_EVENT {
+        // Windows terminates the process as soon as this handler returns. It runs on its own
+        // thread, so wait here while the main thread finishes; its exit ends this wait.
+        std::thread::sleep(close_grace);
+    }
+    true
+}
+
+/// Install a Win32 console handler that clears `flag` to `false` on Ctrl+C, Ctrl+Break or when
+/// the console window is closed.
 pub fn install_ctrl_c_handler(flag: Arc<AtomicBool>) {
     if CTRL_C_FLAG.set(flag).is_ok() {
         unsafe {
@@ -495,11 +518,43 @@ pub mod console {
 #[cfg(test)]
 mod tests {
     use super::{
-        from_wide_slice, get_self_memory_bytes, is_valid_handle, local_time_now, to_wide,
-        ProcessMemoryCountersEx, SystemTime, INVALID_HANDLE_VALUE,
+        from_wide_slice, get_self_memory_bytes, handle_ctrl_event, is_valid_handle,
+        local_time_now, to_wide, ProcessMemoryCountersEx, SystemTime, CTRL_BREAK_EVENT,
+        CTRL_CLOSE_EVENT, CTRL_C_EVENT, INVALID_HANDLE_VALUE,
     };
     use std::mem::size_of;
     use std::ptr::addr_of_mut;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn stop_events_clear_the_flag_and_only_close_waits() {
+        let long = Duration::from_secs(60);
+        for event in [CTRL_C_EVENT, CTRL_BREAK_EVENT] {
+            let running = AtomicBool::new(true);
+            let start = Instant::now();
+            assert!(handle_ctrl_event(event, Some(&running), long));
+            assert!(!running.load(Ordering::SeqCst));
+            assert!(start.elapsed() < long);
+        }
+
+        let grace = Duration::from_millis(300);
+        let running = AtomicBool::new(true);
+        let start = Instant::now();
+        assert!(handle_ctrl_event(CTRL_CLOSE_EVENT, Some(&running), grace));
+        assert!(!running.load(Ordering::SeqCst));
+        assert!(start.elapsed() >= grace);
+    }
+
+    #[test]
+    fn other_console_events_keep_their_default_handling() {
+        let running = AtomicBool::new(true);
+        for event in [5, 6, 99] {
+            assert!(!handle_ctrl_event(event, Some(&running), Duration::ZERO));
+        }
+        assert!(running.load(Ordering::SeqCst));
+        assert!(!handle_ctrl_event(CTRL_C_EVENT, None, Duration::ZERO));
+    }
 
     #[test]
     fn to_wide_preallocates_and_encodes() {

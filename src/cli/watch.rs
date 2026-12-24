@@ -80,6 +80,21 @@ fn hotkey_preset(key: char) -> Option<CleanPreset> {
     }
 }
 
+fn is_quit_key(key: Key) -> bool {
+    matches!(key, Key::CtrlC | Key::Esc | Key::Char('q' | 'Q'))
+}
+
+/// Discard keys typed while a clean blocked the loop, so that they cannot start another one.
+/// Returns whether one of them asked to quit.
+fn drain_pending_keys(mut next: impl FnMut() -> Option<Key>) -> bool {
+    let mut quit = false;
+    // Read to the end even after a quit key, or the rest would be typed into the shell.
+    while let Some(key) = next() {
+        quit |= is_quit_key(key);
+    }
+    quit
+}
+
 /// Interactive real-time terminal dashboard with live Health Grade, sparkline,
 /// page lists, top processes, and instant clean hotkeys.
 pub fn cmd_watch(args: &WatchArgs, cfg: &AppConfig, use_color: bool) -> Result<()> {
@@ -201,8 +216,10 @@ pub fn cmd_watch(args: &WatchArgs, cfg: &AppConfig, use_color: bool) -> Result<(
         }
 
         if let Some(key) = poll_key(100) {
+            if is_quit_key(key) {
+                break;
+            }
             match key {
-                Key::CtrlC | Key::Esc | Key::Char('q') | Key::Char('Q') => break,
                 Key::Char('p') | Key::Char('P') => {
                     paused = !paused;
                     banner_msg = Some(Cow::Borrowed(if paused {
@@ -220,8 +237,12 @@ pub fn cmd_watch(args: &WatchArgs, cfg: &AppConfig, use_color: bool) -> Result<(
                         banner_msg = Some(Cow::Owned(run_inline_clean(preset, cfg)));
                         last_tick = None;
                         force_redraw = true;
+                        if drain_pending_keys(|| poll_key(0)) {
+                            break;
+                        }
                     }
                 }
+                _ => {}
             }
         }
     }
@@ -805,6 +826,21 @@ mod tests {
             assert!(screen.matches('\n').count() < rows, "{cols}x{rows}");
             assert_eq!(screen.contains("Last Action"), rows >= 24 && cols >= 80);
             assert_eq!(screen.matches("\x1b[2J").count(), 0);
+        }
+    }
+
+    #[test]
+    fn keys_queued_during_a_clean_are_dropped_except_quit() {
+        let drain = |keys: &[Key]| {
+            let mut queue = VecDeque::from(keys.to_vec());
+            let quit = drain_pending_keys(|| queue.pop_front());
+            assert!(queue.is_empty(), "{keys:?} left {queue:?}");
+            quit
+        };
+        assert!(!drain(&[]));
+        assert!(!drain(&[Key::Char('m'), Key::Char('u'), Key::Char('p'), Key::Char('m')]));
+        for quit in [Key::CtrlC, Key::Esc, Key::Char('q'), Key::Char('Q')] {
+            assert!(drain(&[Key::Char('m'), quit, Key::Char('u')]));
         }
     }
 

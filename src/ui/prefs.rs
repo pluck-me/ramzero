@@ -60,7 +60,7 @@ impl Prefs {
             cooldown_secs: cfg.daemon.cooldown_secs.min(3600) as u32,
             warning: percent(cfg.display.warning_percent),
             danger: percent(cfg.display.danger_percent),
-            protect_foreground: false,
+            protect_foreground: cfg.clean.protect_foreground,
             hard_trim: cfg.clean.hard_trim,
             log_results: cfg.general.log_history,
             start_minimized: false,
@@ -305,7 +305,8 @@ pub fn build_request(prefs: &Prefs, cfg: &AppConfig, what: CleanWhat) -> CleanRe
         regions,
         dry_run: false,
         allow_freeze_regions,
-        protect_foreground: prefs.protect_foreground || cfg.clean.protect_foreground,
+        // The config only seeds the checkbox; what it shows is what happens.
+        protect_foreground: prefs.protect_foreground,
         excluded_processes: cfg.clean.excluded_processes.clone(),
         trim_min_mb: cfg.clean.trim_min_mb,
         hard_trim: prefs.hard_trim || preset.is_some_and(|p| p.default_hard_trim()),
@@ -575,6 +576,33 @@ mod tests {
         assert!(guarded.protect_foreground);
         assert!(!guarded.regions.contains(&MemoryRegion::WorkingSet));
         assert!(guarded.regions.contains(&MemoryRegion::SmartWorkingSet));
+    }
+
+    #[test]
+    fn foreground_checkbox_overrides_the_config_both_ways() {
+        let every_kind = [
+            CleanWhat::Selected,
+            CleanWhat::Preset(CleanPreset::Safe),
+            CleanWhat::Region(MemoryRegion::SmartWorkingSet),
+            CleanWhat::Auto(Trigger::Threshold),
+        ];
+        for configured in [true, false] {
+            let toml = format!("[clean]\nprotect_foreground = {configured}\n");
+            let cfg = AppConfig::from_toml(&toml).unwrap();
+            let mut prefs = Prefs::defaults(&cfg);
+            assert_eq!(prefs.protect_foreground, configured, "seeded from the config");
+
+            for checked in [true, false] {
+                prefs.protect_foreground = checked;
+                // The choice also has to survive a restart.
+                let mut restored = Prefs::defaults(&cfg);
+                restored.restore(&prefs.serialize(), &cfg);
+                for what in every_kind {
+                    let request = build_request(&restored, &cfg, what);
+                    assert_eq!(request.protect_foreground, checked, "{configured} {what:?}");
+                }
+            }
+        }
     }
 
     #[test]

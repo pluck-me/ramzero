@@ -1322,7 +1322,8 @@ highest privileges without UAC prompts.
 
 ACTIONS:
   install [--mode daemon|clean] [-- <EXTRA_ARGS...>]
-                            Register the elevated scheduled task (requires Admin or -E)
+                            Register the elevated scheduled task (requires Admin or -E);
+                            the task keeps using a --config <PATH> given here
   uninstall                 Remove the scheduled task (requires Admin or -E)
   status                    Show whether the scheduled task is installed and its state
   run                       Trigger the scheduled task immediately

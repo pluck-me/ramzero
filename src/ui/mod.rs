@@ -893,6 +893,16 @@ fn startup_task_installed() -> bool {
     queried.unwrap_or(false)
 }
 
+/// Arguments of the logon task: start in the tray, with the config this instance was given.
+fn startup_task_args(options: &GuiOptions) -> Vec<String> {
+    let options = GuiOptions {
+        minimized: true,
+        config: options.config.clone(),
+        screenshot: None,
+    };
+    options.to_args()
+}
+
 fn toggle_startup_task() {
     let installed = startup_task_installed();
     if with(|app| app.admin) != Some(true) {
@@ -907,7 +917,10 @@ fn toggle_startup_task() {
     } else {
         std::env::current_exe()
             .map_err(MemError::from)
-            .and_then(|exe| install_gui_task(&exe))
+            .and_then(|exe| {
+                let args = with(|app| startup_task_args(&app.options)).unwrap_or_default();
+                install_gui_task(&exe, &args)
+            })
     };
     match result {
         Ok(()) => {
@@ -1710,6 +1723,17 @@ mod tests {
         assert_eq!(opts.to_args(), args(&["--minimized"]));
         assert!(GuiOptions::parse(&args(&["--config"])).is_err());
         assert!(GuiOptions::parse(&args(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn startup_task_keeps_the_config_the_gui_was_started_with() {
+        assert_eq!(startup_task_args(&GuiOptions::default()), ["--minimized"]);
+
+        let options = GuiOptions::parse(&args(&["--config", r"my dir\ram.toml"])).unwrap();
+        let full = std::path::absolute(r"my dir\ram.toml").unwrap();
+        let task = startup_task_args(&options);
+        assert_eq!(task, args(&["--minimized", "--config", full.to_str().unwrap()]));
+        assert_eq!(GuiOptions::parse(&task).unwrap().config, Some(full));
     }
 
     #[test]

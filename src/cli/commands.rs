@@ -22,7 +22,7 @@ use crate::winapi::processes::{
     TrimOptions,
 };
 use crate::winapi::scheduler::{
-    install_task, query_task_status, run_task_now, uninstall_task, TaskMode, TASK_NAME,
+    install_task, query_task_status, run_task_now, uninstall_task, TaskMode, TaskStatus, TASK_NAME,
 };
 use crate::winapi::{
     get_self_memory_bytes, install_ctrl_c_handler, local_time_now, self_trim_footprint,
@@ -702,7 +702,8 @@ pub fn cmd_analyze(args: &AnalyzeArgs, cfg: &AppConfig, use_color: bool) -> Resu
     flush_stdout(&out)
 }
 
-pub fn cmd_task(args: &TaskArgs, use_color: bool) -> Result<()> {
+/// `config` is an explicitly given `--config`, which an installed task keeps using.
+pub fn cmd_task(args: &TaskArgs, config: Option<&Path>, use_color: bool) -> Result<()> {
     let mut out = String::with_capacity(512);
     match &args.action {
         TaskAction::Install { mode, extra_args } => {
@@ -710,7 +711,7 @@ pub fn cmd_task(args: &TaskArgs, use_color: bool) -> Result<()> {
                 TaskMode::LogonDaemon => "daemon (runs elevated at logon)",
                 TaskMode::OnDemandClean => "clean (on-demand elevated clean)",
             };
-            match install_task(*mode, extra_args) {
+            match install_task(*mode, extra_args, config) {
                 Ok(msg) => {
                     write_paint(&mut out, "OK", GREEN, use_color);
                     let _ = writeln!(
@@ -907,6 +908,8 @@ pub fn cmd_clean(args: &CleanArgs, cfg: &AppConfig, use_color: bool) -> Result<(
     };
 
     let report = execute_clean(&req)?;
+    // Returned only after the report is printed, so the details are never lost.
+    let outcome = report.ensure_any_succeeded();
 
     if !args.dry_run && !args.no_log && cfg.general.log_history {
         let store = HistoryStore::open(cfg.general.max_history_entries);
@@ -917,7 +920,7 @@ pub fn cmd_clean(args: &CleanArgs, cfg: &AppConfig, use_color: bool) -> Result<(
         let mut out = String::with_capacity(4096 + report.steps.len() * 256);
         write_json_clean_report(&mut out, &report);
         out.push('\n');
-        return flush_stdout(&out);
+        return flush_stdout(&out).and(outcome);
     }
 
     if args.quiet {
@@ -930,7 +933,7 @@ pub fn cmd_clean(args: &CleanArgs, cfg: &AppConfig, use_color: bool) -> Result<(
             report.after.physical.percent,
             DisplayDuration(report.total_duration_ms),
         );
-        return flush_stdout(&out);
+        return flush_stdout(&out).and(outcome);
     }
 
     let multi_pass = report.passes > 1;
@@ -1102,7 +1105,7 @@ pub fn cmd_clean(args: &CleanArgs, cfg: &AppConfig, use_color: bool) -> Result<(
         out.push('\n');
     }
 
-    flush_stdout(&out)
+    flush_stdout(&out).and(outcome)
 }
 
 pub fn cmd_trim(args: &TrimArgs, cfg: &AppConfig, use_color: bool) -> Result<()> {
@@ -1671,11 +1674,44 @@ pub fn cmd_config(
     flush_stdout(&out)
 }
 
+/// JSON value of `scheduled_task_status`: `installed`, `not_installed` or `unknown`.
+fn task_status_slug(task: &Result<TaskStatus>) -> &'static str {
+    match task {
+        Ok(st) if st.installed => "installed",
+        Ok(_) => "not_installed",
+        Err(_) => "unknown",
+    }
+}
+
+/// Task fields of `doctor --json`. `scheduled_task_installed` stays a plain boolean for existing
+/// readers; `scheduled_task_status` tells a missing task from one that could not be queried.
+fn write_json_task_fields(out: &mut String, task: &Result<TaskStatus>) {
+    let (state, error) = match task {
+        Ok(st) => (st.state.as_str(), None),
+        Err(MemError::InsufficientPrivileges { .. }) => (
+            "Unknown (elevation required to query)",
+            Some("access_denied".to_string()),
+        ),
+        Err(e) => ("Unknown (query failed)", Some(e.to_string())),
+    };
+    out.push_str("  \"scheduled_task_name\": ");
+    write_json_str(out, TASK_NAME);
+    let installed = task.as_ref().is_ok_and(|t| t.installed);
+    let _ = writeln!(out, ",\n  \"scheduled_task_installed\": {installed},");
+    out.push_str("  \"scheduled_task_status\": ");
+    write_json_str(out, task_status_slug(task));
+    out.push_str(",\n  \"scheduled_task_state\": ");
+    write_json_str(out, state);
+    out.push_str(",\n  \"scheduled_task_error\": ");
+    write_json_opt_str(out, error.as_deref());
+    out.push_str(",\n");
+}
+
 pub fn cmd_doctor(args: &DoctorArgs, _cfg: &AppConfig, use_color: bool) -> Result<()> {
     let os = get_os_version();
     let privs = enable_all_memory_privileges();
     let snap = query_memory_snapshot()?;
-    let task_status = query_task_status().ok();
+    let task_status = query_task_status();
     self_trim_footprint();
     let (self_ws, self_priv) = get_self_memory_bytes();
 
@@ -1709,11 +1745,7 @@ pub fn cmd_doctor(args: &DoctorArgs, _cfg: &AppConfig, use_color: bool) -> Resul
     let registry_supported = os.is_win8_1_or_greater();
     let combine_supported = os.is_win10_or_greater();
     let page_lists_ok = snap.page_lists.is_some();
-    let task_installed = task_status.as_ref().is_some_and(|t| t.installed);
-    let task_state = task_status
-        .as_ref()
-        .map(|t| t.state.as_str())
-        .unwrap_or("Unknown (elevation required to query)");
+
 
     if args.json {
         let mut out = String::with_capacity(1536);
@@ -1727,13 +1759,7 @@ pub fn cmd_doctor(args: &DoctorArgs, _cfg: &AppConfig, use_color: bool) -> Resul
         let _ = writeln!(out, "  \"registry_cache_supported\": {},", registry_supported);
         let _ = writeln!(out, "  \"combine_lists_supported\": {},", combine_supported);
         let _ = writeln!(out, "  \"page_lists_queryable\": {},", page_lists_ok);
-        out.push_str("  \"scheduled_task_name\": ");
-        write_json_str(&mut out, TASK_NAME);
-        let _ = writeln!(out, ",");
-        let _ = writeln!(out, "  \"scheduled_task_installed\": {},", task_installed);
-        out.push_str("  \"scheduled_task_state\": ");
-        write_json_str(&mut out, task_state);
-        let _ = writeln!(out, ",");
+        write_json_task_fields(&mut out, &task_status);
         let _ = writeln!(out, "  \"page_size_bytes\": {},", snap.counts.page_size);
         let _ = writeln!(out, "  \"self_working_set_bytes\": {},", self_ws);
         let _ = writeln!(out, "  \"self_private_bytes\": {},", self_priv);
@@ -1763,13 +1789,13 @@ pub fn cmd_doctor(args: &DoctorArgs, _cfg: &AppConfig, use_color: bool) -> Resul
     write_yes_no(&mut out, page_lists_ok, use_color);
     out.push_str("\n  Skip-UAC Task     : ");
     match task_status {
-        Some(ref st) if st.installed => write_styled(
+        Ok(ref st) if st.installed => write_styled(
             &mut out,
             GREEN,
             use_color,
             format_args!("Installed ({} — {})", st.task_name, st.state),
         ),
-        Some(ref st) => write_styled(
+        Ok(ref st) => write_styled(
             &mut out,
             DIM,
             use_color,
@@ -1778,7 +1804,18 @@ pub fn cmd_doctor(args: &DoctorArgs, _cfg: &AppConfig, use_color: bool) -> Resul
                 st.task_name
             ),
         ),
-        None => write_paint(&mut out, "Unknown (run with -E to query)", YELLOW, use_color),
+        Err(MemError::InsufficientPrivileges { .. }) => write_paint(
+            &mut out,
+            "Unknown (access denied; run with -E to query)",
+            YELLOW,
+            use_color,
+        ),
+        Err(ref e) => write_styled(
+            &mut out,
+            YELLOW,
+            use_color,
+            format_args!("Unknown (query failed: {e})"),
+        ),
     }
     let _ = writeln!(
         out,
@@ -2706,6 +2743,50 @@ mod tests {
         out.clear();
         write_json_health_report(&mut out, &analyze_with_snapshot(&snap, &[]), false);
         assert_json(&out);
+    }
+
+    #[test]
+    fn doctor_json_tells_a_denied_task_query_from_a_missing_task() {
+        let status = |installed: bool, state: &str| {
+            Ok(TaskStatus {
+                installed,
+                task_name: TASK_NAME.to_string(),
+                state: state.to_string(),
+                next_run: String::new(),
+                last_run: String::new(),
+                raw_info: String::new(),
+            })
+        };
+        let denied = MemError::InsufficientPrivileges {
+            operation: "op",
+            required: "admin",
+        };
+        let failed = MemError::InvalidInput(WEIRD.to_string());
+        for (task, installed, slug, state, error) in [
+            (status(true, "Ready"), "true", "installed", "Ready", "null"),
+            (status(false, "Not Installed"), "false", "not_installed", "Not Installed", "null"),
+            (
+                Err(denied),
+                "false",
+                "unknown",
+                "Unknown (elevation required to query)",
+                "\"access_denied\"",
+            ),
+            (Err(failed), "false", "unknown", "Unknown (query failed)", "\"Invalid input: a"),
+        ] {
+            let mut out = String::from("{\n");
+            write_json_task_fields(&mut out, &task);
+            out.push_str("  \"end\": 0\n}");
+            assert_json(&out);
+            for expected in [
+                format!("\"scheduled_task_installed\": {installed},"),
+                format!("\"scheduled_task_status\": \"{slug}\","),
+                format!("\"scheduled_task_state\": \"{state}\","),
+                format!("\"scheduled_task_error\": {error}"),
+            ] {
+                assert!(out.contains(&expected), "missing {expected} in {out}");
+            }
+        }
     }
 
     #[test]

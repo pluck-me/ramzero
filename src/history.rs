@@ -4,10 +4,15 @@ use crate::config::{write_atomic, AppConfig};
 use crate::engine::CleanReport;
 use crate::error::Result;
 use crate::json;
+use crate::winapi::named_mutex::NamedMutexGuard;
 use std::fmt::Write as FmtWrite;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// How long to wait for another RamZero process that is writing the same log.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// One recorded cleanup event stored in JSONL history.
 #[derive(Debug, Clone, PartialEq)]
@@ -145,6 +150,30 @@ fn has_torn_tail(file: &mut fs::File) -> std::io::Result<bool> {
     Ok(last[0] != b'\n')
 }
 
+/// Name of the mutex guarding the log at `path`, the same in every process however the path is
+/// spelled. Its directory must exist for relative and linked spellings to agree.
+fn lock_name(path: &Path) -> String {
+    let resolved = fs::canonicalize(path)
+        .or_else(|e| match (path.parent(), path.file_name()) {
+            // Not created yet: resolve the directory it will be created in.
+            (Some(dir), Some(file)) => {
+                let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+                fs::canonicalize(dir).map(|dir| dir.join(file))
+            }
+            _ => Err(e),
+        })
+        .unwrap_or_else(|_| path.to_path_buf());
+    // FNV-1a: unlike the standard hasher, it cannot differ between builds of the CLI and GUI.
+    let hash = resolved
+        .to_string_lossy()
+        .to_lowercase()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    format!("Global\\RamZeroHistory-{hash:016x}")
+}
+
 pub struct HistoryStore {
     path: PathBuf,
     max_entries: usize,
@@ -174,7 +203,17 @@ impl HistoryStore {
         if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
+        let lock = self.lock();
+        self.append_locked(entry, lock.is_some())
+    }
 
+    fn lock(&self) -> Option<NamedMutexGuard> {
+        NamedMutexGuard::acquire(&lock_name(&self.path), LOCK_TIMEOUT)
+    }
+
+    /// Without the lock the entry is still recorded, but trimming is left to a later run: it
+    /// replaces the whole file and could drop what another process appends meanwhile.
+    fn append_locked(&self, entry: &HistoryEntry, may_trim: bool) -> Result<()> {
         let cap = 217 + entry.timestamp.len() + entry.source.len() + entry.preset.len();
         let mut buf = String::with_capacity(cap);
 
@@ -193,7 +232,9 @@ impl HistoryStore {
         drop(file);
 
         // The entry is already on disk; a failed trim leaves the log intact and is retried next time.
-        let _ = self.trim_if_needed();
+        if may_trim {
+            let _ = self.trim_if_needed();
+        }
         Ok(())
     }
 
@@ -267,6 +308,7 @@ impl HistoryStore {
     }
 
     pub fn clear(&self) -> Result<()> {
+        let _lock = self.lock();
         match fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
@@ -431,6 +473,69 @@ mod tests {
         store.append_entry(&sample(3)).unwrap();
         assert_eq!(store.read_all().unwrap(), [sample(2), sample(3)]);
         assert_eq!(fs::read_to_string(store.path()).unwrap().lines().count(), 2);
+        store.clear().unwrap();
+    }
+
+    #[test]
+    fn lock_name_identifies_the_file_not_its_spelling() {
+        let store = temp_store("lockname", 1);
+        let path = store.path();
+        let missing = lock_name(path);
+        store.append_entry(&sample(1)).unwrap();
+        assert_eq!(lock_name(path), missing, "same before and after creation");
+
+        let dir = path.parent().unwrap();
+        let detour = dir.join("..").join(dir.file_name().unwrap());
+        assert_eq!(lock_name(&detour.join(path.file_name().unwrap())), missing);
+        let shouted = PathBuf::from(path.to_string_lossy().to_uppercase());
+        assert_eq!(lock_name(&shouted), missing);
+
+        assert_ne!(lock_name(&dir.join("other.jsonl")), missing);
+        assert_ne!(lock_name(HistoryStore::open(1).path()), missing);
+        store.clear().unwrap();
+    }
+
+    #[test]
+    fn concurrent_writers_never_lose_an_entry_to_trimming() {
+        const WRITERS: u64 = 4;
+        const EACH: u64 = 12;
+        const KEEP: usize = 20;
+        let store = temp_store("race", KEEP);
+        std::thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let store = &store;
+                scope.spawn(move || {
+                    for n in 0..EACH {
+                        store.append_entry(&sample(writer * 1000 + n)).unwrap();
+                    }
+                });
+            }
+        });
+
+        let all = store.read_all().unwrap();
+        assert!(all.len() >= KEEP, "only {} entries left", all.len());
+        for writer in 0..WRITERS {
+            let kept: Vec<u64> = all
+                .iter()
+                .map(|e| e.reclaimed_bytes)
+                .filter(|n| n / 1000 == writer)
+                .collect();
+            // Trimming drops the oldest entries, so each writer keeps an unbroken tail.
+            let end = writer * 1000 + EACH;
+            let expected: Vec<u64> = (end - kept.len() as u64..end).collect();
+            assert_eq!(kept, expected, "writer {writer}");
+        }
+        store.clear().unwrap();
+    }
+
+    #[test]
+    fn entry_is_recorded_but_not_trimmed_without_the_lock() {
+        let store = temp_store("unlocked", 1);
+        store.append_locked(&sample(1), false).unwrap();
+        store.append_locked(&sample(2), false).unwrap();
+        assert_eq!(store.read_all().unwrap(), [sample(1), sample(2)]);
+        store.append_entry(&sample(3)).unwrap();
+        assert_eq!(store.read_all().unwrap(), [sample(3)]);
         store.clear().unwrap();
     }
 

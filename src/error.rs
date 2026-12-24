@@ -24,6 +24,8 @@ pub enum MemError {
         feature: &'static str,
         min_version: &'static str,
     },
+    /// A cleanup ran, but none of its steps succeeded. `first` describes the first failure.
+    CleanFailed { failed: usize, first: String },
     /// Configuration or I/O error.
     Io(std::io::Error),
     /// Serialization or parsing error.
@@ -101,6 +103,9 @@ impl fmt::Display for MemError {
                 feature,
                 min_version,
             } => write!(f, "{feature} requires {min_version}"),
+            Self::CleanFailed { failed, first } => {
+                write!(f, "no cleanup step succeeded ({failed} failed), first: {first}")
+            }
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::Parse(msg) => write!(f, "Parse error: {msg}"),
             Self::InvalidInput(msg) => write!(f, "Invalid input: {msg}"),
