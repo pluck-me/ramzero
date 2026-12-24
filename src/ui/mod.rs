@@ -497,7 +497,7 @@ impl App {
             )
             .filter(|&trigger| {
                 let rules = &self.cfg.daemon.pause_when_running;
-                self.auto.may_start(trigger, ram_percent, rules, &mut self.scanner)
+                self.auto.may_start(trigger, Instant::now(), ram_percent, rules, &mut self.scanner)
             })
             .map(CleanWhat::Auto)
     }

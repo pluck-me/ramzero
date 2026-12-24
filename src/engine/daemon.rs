@@ -51,14 +51,15 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
 /// If RAM is over the threshold again as soon as the cooldown ends, running apps need that memory.
 /// Another cleanup would only make them read it back from disk, so the wait doubles each time. It
 /// returns to the cooldown once RAM has stayed below the hysteresis band for that long, or when
-/// RAM has grown by the hysteresis since the last cleanup started.
+/// RAM has grown by the hysteresis since the last cleanup started, or by half of what was free.
 #[derive(Debug, Default)]
 pub(crate) struct ThresholdGate {
     threshold: f64,
     /// Cleanups in a row without lasting relief.
     repeats: u32,
-    /// RAM % that started the last one.
-    fired_at: f64,
+    /// RAM % that started the last one, and when that was.
+    fired_percent: f64,
+    fired: Option<Instant>,
     calm_since: Option<Instant>,
 }
 
@@ -84,18 +85,27 @@ impl ThresholdGate {
             now.saturating_duration_since(calm_since) >= self.wait(cooldown)
         } else {
             self.calm_since = None;
-            ram_percent >= self.fired_at + hysteresis
+            // At 96 % there are no 5 points left to grow.
+            let growth = hysteresis.min((100.0 - self.fired_percent) / 2.0);
+            ram_percent >= self.fired_percent + growth
         };
         if relieved {
             self.repeats = 0;
         }
+        let passed = |since: Option<Instant>, wait| {
+            since.is_none_or(|t| now.saturating_duration_since(t) >= wait)
+        };
+        // Other cleanups only start the cooldown. If they restarted the longer wait too, a busy
+        // standby guard would hold this trigger back forever.
         ram_percent >= threshold
-            && last_clean.is_none_or(|t| now.saturating_duration_since(t) >= self.wait(cooldown))
+            && passed(last_clean, cooldown)
+            && passed(self.fired, self.wait(cooldown))
     }
 
-    pub fn fired(&mut self, ram_percent: f64) {
+    pub fn fired(&mut self, now: Instant, ram_percent: f64) {
         self.repeats = self.repeats.saturating_add(1);
-        self.fired_at = ram_percent;
+        self.fired_percent = ram_percent;
+        self.fired = Some(now);
     }
 
     fn wait(&self, cooldown: Duration) -> Duration {
@@ -251,7 +261,7 @@ pub fn run_daemon<F: FnMut(DaemonEvent)>(
                 "Physical RAM {:.1}% >= threshold {:.1}%",
                 phys_percent, th
             ));
-            threshold_gate.fired(phys_percent);
+            threshold_gate.fired(Instant::now(), phys_percent);
         }
 
         // 2. Standby list bloat trigger (fixes Windows standby-list stutter)
@@ -477,17 +487,29 @@ mod tests {
     /// Seconds at which an hour of polling every 2 s cleans. `ram` gets the time and the seconds
     /// since the last cleanup.
     fn cleanups(hysteresis: f64, ram: impl Fn(u64, Option<u64>) -> f64) -> Vec<u64> {
+        cleanups_beside_a_guard(None, hysteresis, ram)
+    }
+
+    /// The same while the standby guard also cleans every `guard` seconds.
+    fn cleanups_beside_a_guard(
+        guard: Option<u64>,
+        hysteresis: f64,
+        ram: impl Fn(u64, Option<u64>) -> f64,
+    ) -> Vec<u64> {
         let start = Instant::now();
         let at = |secs| start + Duration::from_secs(secs);
         let mut gate = ThresholdGate::default();
         let mut runs: Vec<u64> = Vec::new();
+        let mut last_clean = None;
         for t in (0..3600).step_by(2) {
-            let last = runs.last().copied();
-            let percent = ram(t, last.map(|l| t - l));
+            let percent = ram(t, runs.last().map(|l| t - l));
             let cooldown = Duration::from_secs(60);
-            if gate.due(at(t), percent, 85.0, hysteresis, last.map(at), cooldown) {
-                gate.fired(percent);
+            if gate.due(at(t), percent, 85.0, hysteresis, last_clean, cooldown) {
+                gate.fired(at(t), percent);
                 runs.push(t);
+                last_clean = Some(at(t));
+            } else if guard.is_some_and(|every| t % every == 0) {
+                last_clean = Some(at(t));
             }
         }
         runs
@@ -512,6 +534,15 @@ mod tests {
         // Backed off at 87 % until 1860 s, but RAM climbs to 95 % at 1000 s.
         let climb = |t, _| if t < 1000 { 87.0 } else { 95.0 };
         assert_eq!(cleanups(5.0, climb), [0, 60, 180, 420, 900, 1000, 1060, 1180, 1420, 1900, 2860]);
+        // The same when RAM is nearly full and cannot grow by 5 points any more.
+        let full = |t, _| if t < 1000 { 96.0 } else { 99.0 };
+        assert_eq!(cleanups(5.0, full), cleanups(5.0, climb));
+    }
+
+    #[test]
+    fn a_busy_standby_guard_does_not_hold_the_threshold_back() {
+        let backed_off = [0, 60, 180, 420, 900, 1860];
+        assert_eq!(cleanups_beside_a_guard(Some(60), 5.0, |_, _| 90.0), backed_off);
     }
 
     #[test]
@@ -521,13 +552,13 @@ mod tests {
         let hour = Duration::from_secs(3600);
         let mut gate = ThresholdGate::default();
         for _ in 0..40 {
-            gate.fired(90.0);
+            gate.fired(at(0), 90.0);
         }
         assert!(!gate.due(at(1801), 80.0, 70.0, 5.0, Some(at(0)), hour));
         assert!(gate.due(at(3600), 80.0, 70.0, 5.0, Some(at(0)), hour));
 
         for _ in 0..40 {
-            gate.fired(80.0);
+            gate.fired(at(0), 80.0);
         }
         let minute = Duration::from_secs(60);
         assert!(!gate.due(at(1799), 80.0, 70.0, 5.0, Some(at(0)), minute));
