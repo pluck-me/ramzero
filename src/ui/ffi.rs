@@ -382,6 +382,8 @@ extern "system" {
         rect: *const Rect,
     ) -> i32;
     pub fn SetForegroundWindow(hwnd: Handle) -> i32;
+    pub fn GetShellWindow() -> Handle;
+    pub fn GetWindowThreadProcessId(hwnd: Handle, process_id: *mut u32) -> u32;
     pub fn ClientToScreen(hwnd: Handle, point: *mut Point) -> i32;
     pub fn MapWindowPoints(from: Handle, to: Handle, points: *mut Point, count: u32) -> i32;
     pub fn RegisterHotKey(hwnd: Handle, id: i32, modifiers: u32, vk: u32) -> i32;

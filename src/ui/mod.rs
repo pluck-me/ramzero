@@ -21,7 +21,7 @@ use crate::winapi::memory::{query_memory_snapshot, MemorySnapshot};
 use crate::winapi::memory_pressure::{analyze_memory_health, analyze_with_snapshot};
 use crate::winapi::nt_ext::EcoLedger;
 use crate::winapi::privileges::is_elevated;
-use crate::winapi::processes::ProcessScanner;
+use crate::winapi::processes::{get_foreground_pid, list_processes_memory, ProcessScanner};
 use crate::winapi::scheduler::{gui_task_installed, install_gui_task, uninstall_gui_task};
 use crate::winapi::{self_trim_footprint, to_wide};
 use ffi::*;
@@ -184,6 +184,8 @@ struct App {
     fonts: Rc<Fonts>,
     readings: Option<Readings>,
     scanner: ProcessScanner,
+    /// Process of the app that the user worked with last.
+    last_app: Option<u32>,
     ticks: u32,
     auto: AutoClean,
     eco: EcoLedger,
@@ -543,6 +545,7 @@ fn on_tick() {
     let Some((auto, stranded)) = with(|app| {
         app.ticks = app.ticks.wrapping_add(1);
         app.eco.restore_foreground();
+        app.last_app = app_in_front().or(app.last_app);
         app.sample(false);
         app.update_tray();
         // The program that owns the hotkey can be closed at any time.
@@ -567,6 +570,21 @@ fn on_tick() {
     self_trim_footprint();
 }
 
+/// Process of the app in the foreground. `None` if that is RamZero itself, or Explorer, because
+/// the way to RamZero leads through its taskbar.
+fn app_in_front() -> Option<u32> {
+    let mut shell = 0;
+    unsafe {
+        GetWindowThreadProcessId(GetShellWindow(), &mut shell);
+    }
+    get_foreground_pid().filter(|&pid| pid != std::process::id() && pid != shell)
+}
+
+fn process_name(pid: u32) -> Option<String> {
+    let procs = list_processes_memory().ok()?;
+    procs.into_iter().find(|p| p.pid == pid).map(|p| p.name)
+}
+
 /// Run a cleanup on a worker thread so the window stays responsive.
 fn start_clean(what: CleanWhat) {
     let job = with(|app| {
@@ -577,7 +595,12 @@ fn start_clean(what: CleanWhat) {
         app.auto.paused_by = None;
         app.status = "Cleaning memory...".to_string();
         let history = (app.prefs.log_results).then_some(app.cfg.general.max_history_entries);
-        Some((build_request(&app.prefs, &app.cfg, what), history))
+        let mut request = build_request(&app.prefs, &app.cfg, what);
+        // With our own window or menu in front, the user means the app that they came from.
+        if app.prefs.protect_foreground && app_in_front().is_none() {
+            request.excluded_processes.extend(app.last_app.and_then(process_name));
+        }
+        Some((request, history))
     })
     .flatten();
     let Some((request, history)) = job else {
@@ -1638,6 +1661,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
         fonts: Rc::new(Fonts::new(window_dpi(window))),
         readings: None,
         scanner: ProcessScanner::new(),
+        last_app: None,
         ticks: 0,
         auto: AutoClean::new(Instant::now()),
         eco: EcoLedger::default(),
@@ -1798,6 +1822,15 @@ mod tests {
             assert_eq!(Layout::for_view(&view, 96).headers.len(), groups);
         }
         assert!(!build_view(None, &prefs, true, false, "").shield);
+    }
+
+    #[test]
+    fn process_name_is_the_one_that_exclusions_use() {
+        let exe = std::env::current_exe().unwrap();
+        let own = exe.file_name().unwrap().to_string_lossy();
+        assert_eq!(process_name(std::process::id()).as_deref(), Some(&*own));
+        // Process ids are multiples of 4.
+        assert_eq!(process_name(3), None);
     }
 
     #[test]
