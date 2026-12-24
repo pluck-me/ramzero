@@ -47,6 +47,12 @@ function ProtectedProgram([string] $task) {
     $program
 }
 
+function NewUser([string] $name) {
+    $password = 'Zz!' + [guid]::NewGuid().ToString('N').Substring(0, 9)
+    net user $name $password /add | Out-Null
+    [pscredential]::new($name, (ConvertTo-SecureString $password -AsPlainText -Force))
+}
+
 # Every step of every preset
 foreach ($preset in 'safe', 'default', 'gaming', 'full', 'max', 'ultra') {
     $report = & $exe clean --preset $preset --json | ConvertFrom-Json
@@ -69,9 +75,7 @@ Check 'the daemon runs without a window' `
 $dir = Join-Path $env:PUBLIC 'ramzero-test'
 New-Item -ItemType Directory -Force $dir | Out-Null
 Copy-Item $exe $dir
-$password = 'Zz!' + [guid]::NewGuid().ToString('N').Substring(0, 9)
-net user ramzerotest $password /add | Out-Null
-$user = [pscredential]::new('ramzerotest', (ConvertTo-SecureString $password -AsPlainText -Force))
+$user = NewUser 'ramzerotest'
 $stop = Start-Process (Join-Path $dir 'ramzero.exe') -ArgumentList 'daemon --stop' -Credential $user `
     -WorkingDirectory $dir -Wait -PassThru
 Check 'daemon --stop as a normal user' ($stop.ExitCode -eq 0)
@@ -79,6 +83,29 @@ WaitFor 'the daemon has ended' { -not (Get-Process ramzero -ErrorAction Silently
 & $exe task uninstall
 Check 'task uninstall' (-not (HasTask 'RamZeroElevated'))
 Check 'its copy is gone' (-not (Test-Path $cliCopy))
+
+# -E in a terminal that is not elevated. The account of the runner always has all rights, so this
+# takes another administrator. Windows must not ask, because nobody could answer.
+$policy = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+Check 'Windows elevates without a prompt here' ((Get-ItemProperty $policy).ConsentPromptBehaviorAdmin -eq 0)
+$admin = NewUser 'ramzeroadmin'
+net localgroup Administrators ramzeroadmin /add | Out-Null
+icacls $dir /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
+function AsAdmin([string] $arguments) {
+    $process = Start-Process (Join-Path $dir 'ramzero.exe') -ArgumentList $arguments -Credential $admin `
+        -LoadUserProfile -WorkingDirectory $dir -Wait -PassThru `
+        -RedirectStandardOutput "$dir\out.txt" -RedirectStandardError "$dir\err.txt"
+    @{ Code = $process.ExitCode; Text = Get-Content "$dir\out.txt" -Raw; Error = Get-Content "$dir\err.txt" -Raw }
+}
+$plain = AsAdmin 'doctor --json'
+Check 'this terminal is not elevated' (-not ($plain.Text | ConvertFrom-Json).is_elevated)
+$copy = AsAdmin '-E doctor --json'
+Check '-E runs elevated and its JSON arrives' `
+    ($copy.Code -eq 0 -and -not $copy.Error -and ($copy.Text | ConvertFrom-Json).is_elevated)
+Set-Content "$dir\broken.toml" '[general'
+$failed = AsAdmin '-E --config broken.toml status'
+Check '-E passes on the error and the exit code' `
+    ($failed.Code -eq 1 -and $failed.Text -match 'Configuration error')
 
 # The startup switch in the menu of the tray app
 $WM_COMMAND, $STARTUP_TASK, $EXIT = 0x111, 72, 3

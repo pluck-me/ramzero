@@ -1,14 +1,12 @@
 use crate::error::{MemError, Result};
+use crate::winapi::output_pipe::OutputPipe;
 use crate::winapi::to_wide;
 use std::ffi::c_void;
-use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::mem::{size_of, transmute};
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
 const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
@@ -165,10 +163,10 @@ extern "system" {
     fn CloseHandle(h_object: *mut c_void) -> i32;
 }
 
-struct LibraryGuard(*mut c_void);
+pub(super) struct LibraryGuard(*mut c_void);
 
 impl LibraryGuard {
-    fn load(wide_name: &[u16], operation: &'static str) -> Result<Self> {
+    pub(super) fn load(wide_name: &[u16], operation: &'static str) -> Result<Self> {
         let h_mod = unsafe {
             LoadLibraryExW(
                 wide_name.as_ptr(),
@@ -185,7 +183,7 @@ impl LibraryGuard {
         Ok(Self(h_mod))
     }
 
-    fn get_proc_address(
+    pub(super) fn get_proc_address(
         &self,
         proc_name: &'static [u8],
         operation: &'static str,
@@ -235,42 +233,6 @@ impl Drop for HandleGuard {
                 CloseHandle(self.0);
             }
         }
-    }
-}
-
-struct TempFileGuard(PathBuf);
-
-impl TempFileGuard {
-    /// Create an empty capture file that no other launch can be using. `create_new` never opens
-    /// a file or link somebody else planted under the same name.
-    fn create() -> io::Result<Self> {
-        static NEXT_ID: AtomicU32 = AtomicU32::new(0);
-        let dir = std::env::temp_dir();
-        loop {
-            let stamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            let path = dir.join(format!(
-                "ramzero-elev-{}-{stamp:x}-{}.out",
-                std::process::id(),
-                NEXT_ID.fetch_add(1, Ordering::Relaxed)
-            ));
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => return Ok(Self(path)),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -415,19 +377,8 @@ pub(crate) fn join_win_args(args: &[String]) -> String {
     joined
 }
 
-fn build_elevated_params(args: &[String], out_file: Option<&Path>) -> String {
-    let out_file_cow = out_file.map(Path::to_string_lossy);
-    let out_len = out_file_cow
-        .as_ref()
-        .map_or(0, |p| "--out-file ".len() + p.len() + 2);
-    let args_len: usize = forwarded_args(args).map(|a| a.len() + 1).sum();
-
-    let mut params = String::with_capacity(out_len + args_len);
-
-    if let Some(path_str) = out_file_cow.as_deref() {
-        params.push_str("--out-file ");
-        push_quoted_win_arg(&mut params, path_str);
-    }
+fn build_elevated_params(args: &[String], out_pipe: Option<u128>) -> String {
+    let mut params = out_pipe.map_or_else(String::new, |id| format!("--out-pipe {id:032x}"));
 
     for arg in forwarded_args(args) {
         if !params.is_empty() {
@@ -437,20 +388,6 @@ fn build_elevated_params(args: &[String], out_file: Option<&Path>) -> String {
     }
 
     params
-}
-
-fn stream_file_to_writer<W: Write>(path: &Path, writer: &mut W) -> Result<u64> {
-    match File::open(path) {
-        Ok(mut file) => {
-            let copied = io::copy(&mut file, writer)?;
-            if copied > 0 {
-                writer.flush()?;
-            }
-            Ok(copied)
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
-        Err(e) => Err(MemError::Io(e)),
-    }
 }
 
 fn shell_execute_runas(
@@ -522,13 +459,13 @@ fn shell_execute_runas(
     }
 }
 
-/// Relaunch the current executable with UAC elevation (`runas`), wait for completion,
-/// forward its captured output to stdout verbatim, and return its exit code.
+/// Relaunch the current executable with UAC elevation (`runas`), forward its output to stdout
+/// verbatim while it runs, and return its exit code.
 pub fn relaunch_elevated(args: &[String]) -> Result<u32> {
     let exe_path = std::env::current_exe()?;
-    let tmp_guard = TempFileGuard::create()?;
+    let pipe = OutputPipe::create()?;
 
-    let params = build_elevated_params(&absolutize_path_args(args), Some(tmp_guard.path()));
+    let params = build_elevated_params(&absolutize_path_args(args), Some(pipe.id));
     let proc_handle = shell_execute_runas(
         &exe_path,
         &params,
@@ -540,6 +477,8 @@ pub fn relaunch_elevated(args: &[String]) -> Result<u32> {
         // Success without a handle sets no error code, so there is no GetLastError to report.
         io::Error::other("Windows started the elevated process but returned no handle to wait on")
     })?;
+
+    let arrived = pipe.forward(proc_handle.as_raw(), &mut io::stdout().lock())?;
 
     let wait_res = unsafe { WaitForSingleObject(proc_handle.as_raw(), INFINITE) };
     if wait_res == WAIT_FAILED {
@@ -556,10 +495,8 @@ pub fn relaunch_elevated(args: &[String]) -> Result<u32> {
             code: unsafe { GetLastError() },
         });
     }
-    drop(proc_handle);
 
-    let copied = stream_file_to_writer(tmp_guard.path(), &mut io::stdout().lock())?;
-    if copied == 0 && exit_code != 0 {
+    if arrived == 0 && exit_code != 0 {
         let _ = writeln!(
             io::stderr(),
             "Error: the elevated process exited with code {exit_code} (0x{exit_code:08X}) and no output"
@@ -620,14 +557,11 @@ pub fn relaunch_elevated_detached(args: &[String]) -> Result<()> {
 mod tests {
     use super::{
         absolutize_path_args, build_elevated_params, com_init_needs_uninit, detached_show_mode,
-        join_win_args, quote_win_arg, stream_file_to_writer, HandleGuard, ShellExecuteInfoW,
-        TempFileGuard, INVALID_HANDLE_VALUE, OLE32_DLL_W, RUNAS_W, SHELL32_DLL_W, SW_HIDE,
-        SW_SHOWNORMAL,
+        join_win_args, quote_win_arg, HandleGuard, ShellExecuteInfoW, INVALID_HANDLE_VALUE,
+        OLE32_DLL_W, RUNAS_W, SHELL32_DLL_W, SW_HIDE, SW_SHOWNORMAL,
     };
     use crate::winapi::to_wide;
-    use std::io::Write;
     use std::mem::size_of;
-    use std::path::Path;
     use std::ptr;
 
     fn args(items: &[&str]) -> Vec<String> {
@@ -697,18 +631,6 @@ mod tests {
         );
         let untouched = args(&["--config", r"C:\x\y.toml", "clean", "--exclude=a.exe", "--config"]);
         assert_eq!(absolutize_path_args(&untouched), untouched);
-    }
-
-    #[test]
-    fn capture_files_are_unique_and_removed() {
-        let first = TempFileGuard::create().unwrap();
-        let second = TempFileGuard::create().unwrap();
-        assert_ne!(first.path(), second.path());
-        assert!(first.path().is_file() && second.path().is_file());
-        let kept = first.path().to_path_buf();
-        drop(first);
-        assert!(!kept.exists());
-        assert!(second.path().is_file());
     }
 
     #[test]
@@ -783,44 +705,14 @@ mod tests {
             "max".to_string(),
             "-E".to_string(),
         ];
-        let out_path = Path::new(r"C:\Users\Test User\Temp\ramzero-elev-42.out");
         assert_eq!(
-            build_elevated_params(&args, Some(out_path)),
-            r#"--out-file "C:\Users\Test User\Temp\ramzero-elev-42.out" clean --preset max"#
+            build_elevated_params(&args, Some(0x2a)),
+            "--out-pipe 0000000000000000000000000000002a clean --preset max"
         );
         assert_eq!(build_elevated_params(&args, None), "clean --preset max");
         assert_eq!(
             build_elevated_params(&["-E".to_string(), "--elevate".to_string()], None),
             ""
         );
-    }
-
-    #[test]
-    fn stream_file_to_writer_streams_large_output_and_cleans_up() {
-        let tmp_path;
-        {
-            let guard = TempFileGuard::create().unwrap();
-            tmp_path = guard.path().to_path_buf();
-            let mut sink = Vec::new();
-            assert_eq!(
-                stream_file_to_writer(Path::new(r"C:\ramzero-missing.out"), &mut sink).unwrap(),
-                0
-            );
-            assert_eq!(stream_file_to_writer(guard.path(), &mut sink).unwrap(), 0);
-            assert!(sink.is_empty());
-
-            let payload = vec![b'A'; 128 * 1024 + 37];
-            {
-                let mut f = std::fs::File::create(guard.path()).unwrap();
-                f.write_all(&payload).unwrap();
-                f.flush().unwrap();
-            }
-
-            let copied = stream_file_to_writer(guard.path(), &mut sink).unwrap();
-            assert_eq!(copied as usize, payload.len());
-            assert_eq!(sink, payload);
-        }
-
-        assert!(!tmp_path.exists());
     }
 }

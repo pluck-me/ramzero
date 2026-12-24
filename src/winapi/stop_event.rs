@@ -1,10 +1,8 @@
 //! Named event that lets `ramzero daemon --stop` end a daemon that runs in another process.
 
-use super::to_wide;
+use super::{to_wide, SecurityAttributes};
 use crate::error::{MemError, Result};
 use std::ffi::c_void;
-use std::mem::size_of;
-use std::ptr;
 use std::time::Duration;
 
 /// One daemon for each logon session.
@@ -20,14 +18,6 @@ const CREATE_EVENT_MANUAL_RESET: u32 = 0x0001;
 const WAIT_OBJECT_0: u32 = 0;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_ALREADY_EXISTS: u32 = 183;
-const SDDL_REVISION_1: u32 = 1;
-
-#[repr(C)]
-struct SecurityAttributes {
-    length: u32,
-    descriptor: *mut c_void,
-    inherit_handle: i32,
-}
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -41,18 +31,7 @@ extern "system" {
     fn SetEvent(event: *mut c_void) -> i32;
     fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
     fn CloseHandle(object: *mut c_void) -> i32;
-    fn LocalFree(memory: *mut c_void) -> *mut c_void;
     fn GetLastError() -> u32;
-}
-
-#[link(name = "advapi32")]
-extern "system" {
-    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        text: *const u16,
-        revision: u32,
-        descriptor: *mut *mut c_void,
-        size: *mut u32,
-    ) -> i32;
 }
 
 /// Stays set once somebody asked the daemon to stop.
@@ -75,27 +54,9 @@ impl StopEvent {
     }
 
     fn create_named(name: &str) -> Result<Option<Self>> {
-        let sddl = to_wide(SESSION_USER_MAY_STOP);
+        let attributes = SecurityAttributes::from_sddl(SESSION_USER_MAY_STOP)?;
         let name = to_wide(name);
-        let mut descriptor = ptr::null_mut();
         let (handle, code) = unsafe {
-            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                ptr::null_mut(),
-            ) == 0
-            {
-                return Err(MemError::Win32 {
-                    operation: "ConvertStringSecurityDescriptorToSecurityDescriptorW",
-                    code: GetLastError(),
-                });
-            }
-            let attributes = SecurityAttributes {
-                length: size_of::<SecurityAttributes>() as u32,
-                descriptor,
-                inherit_handle: 0,
-            };
             // Asking for more rights than the descriptor grants would fail when the event exists.
             let handle = CreateEventExW(
                 &attributes,
@@ -103,9 +64,7 @@ impl StopEvent {
                 CREATE_EVENT_MANUAL_RESET,
                 EVENT_MODIFY_STATE | SYNCHRONIZE,
             );
-            let code = GetLastError();
-            LocalFree(descriptor);
-            (handle, code)
+            (handle, GetLastError())
         };
         if handle.is_null() {
             return Err(MemError::Win32 { operation: "CreateEventExW", code });

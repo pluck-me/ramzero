@@ -4,6 +4,7 @@ pub mod memory_pressure;
 pub mod named_mutex;
 pub mod nt;
 pub mod nt_ext;
+pub mod output_pipe;
 pub mod privileges;
 pub mod processes;
 pub mod protected_copy;
@@ -11,15 +12,17 @@ pub mod scheduler;
 pub mod stop_event;
 pub mod volumes;
 
+use crate::error::{MemError, Result};
 use std::ffi::c_void;
 use std::mem::{size_of, MaybeUninit};
-use std::ptr::addr_of_mut;
+use std::ptr::{self, addr_of_mut};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
 const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
 const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+const SDDL_REVISION_1: u32 = 1;
 
 #[inline]
 fn is_valid_handle(h: *mut c_void) -> bool {
@@ -53,6 +56,48 @@ struct ProcessMemoryCountersEx {
     private_usage: usize,
 }
 
+/// Decides who may open a new kernel object.
+#[repr(C)]
+struct SecurityAttributes {
+    length: u32,
+    descriptor: *mut c_void,
+    inherit_handle: i32,
+}
+
+impl SecurityAttributes {
+    fn from_sddl(text: &str) -> Result<Self> {
+        let text = to_wide(text);
+        let mut descriptor = ptr::null_mut();
+        unsafe {
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                ptr::null_mut(),
+            ) == 0
+            {
+                return Err(MemError::Win32 {
+                    operation: "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+                    code: GetLastError(),
+                });
+            }
+        }
+        Ok(Self {
+            length: size_of::<Self>() as u32,
+            descriptor,
+            inherit_handle: 0,
+        })
+    }
+}
+
+impl Drop for SecurityAttributes {
+    fn drop(&mut self) {
+        unsafe {
+            LocalFree(self.descriptor);
+        }
+    }
+}
+
 type HandlerRoutine = unsafe extern "system" fn(dw_ctrl_type: u32) -> i32;
 
 #[link(name = "kernel32")]
@@ -77,6 +122,18 @@ extern "system" {
     fn GetConsoleMode(h_console_handle: *mut c_void, lp_mode: *mut u32) -> i32;
     fn SetConsoleMode(h_console_handle: *mut c_void, dw_mode: u32) -> i32;
     fn SetConsoleCtrlHandler(handler_routine: Option<HandlerRoutine>, add: i32) -> i32;
+    fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    fn GetLastError() -> u32;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        text: *const u16,
+        revision: u32,
+        descriptor: *mut *mut c_void,
+        size: *mut u32,
+    ) -> i32;
 }
 
 /// Convert a Rust `&str` to a NUL-terminated UTF-16 `Vec<u16>` for Win32 wide APIs.
