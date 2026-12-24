@@ -125,6 +125,7 @@ pub enum Hit {
     Header(usize),
     Button,
     Arrow,
+    Status,
 }
 
 /// Everything needed to draw one frame.
@@ -212,6 +213,8 @@ impl Layout {
             Hit::Arrow
         } else if self.button.contains(x, y) {
             Hit::Button
+        } else if self.status.contains(x, y) {
+            Hit::Status
         } else {
             self.headers
                 .iter()
@@ -456,7 +459,7 @@ pub fn render(hdc: Handle, view: &View, layout: &Layout, fonts: &Fonts) {
         hdc,
         &view.status,
         layout.status,
-        theme.dim,
+        if view.hover == Hit::Status { theme.text } else { theme.dim },
         DT_CENTER | DT_END_ELLIPSIS,
     );
     // The caller deletes the fonts, so none may stay selected.
@@ -612,12 +615,33 @@ mod tests {
         assert_eq!(open.hit(h.left + 1, h.top + 1), Hit::Header(2));
         assert_eq!(open.hit(open.button.left + 1, open.button.top + 1), Hit::Button);
         assert_eq!(open.hit(open.arrow.left + 1, open.arrow.top + 1), Hit::Arrow);
+        assert_eq!(open.hit(open.status.left + 1, open.status.top + 1), Hit::Status);
         assert_eq!(open.hit(1, 1), Hit::None);
         assert!(open.status.bottom <= open.height);
 
         let hidpi = Layout::new(&[(3, false); 4], 192);
         assert_eq!(hidpi.width, 672);
         assert_eq!(hidpi.height, open.height * 2);
+    }
+
+    #[test]
+    fn the_status_line_lights_up_under_the_pointer() {
+        let drawn = |hover| {
+            let view = View {
+                dark: true,
+                groups: Vec::new(),
+                button: "",
+                shield: false,
+                status: "status".to_string(),
+                hover,
+                pressed: Hit::None,
+            };
+            let layout = Layout::for_view(&view, 96);
+            let mut canvas = Canvas::new(layout.width, layout.height).unwrap();
+            render(canvas.dc, &view, &layout, &Fonts::new(96));
+            canvas.pixels().to_vec()
+        };
+        assert!(drawn(Hit::Status) != drawn(Hit::None));
     }
 
     #[test]

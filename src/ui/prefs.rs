@@ -11,6 +11,20 @@ use std::time::{Duration, Instant};
 
 const MAX_GUARD_MB: u32 = 1_048_576;
 
+/// Settings that the config has too. The areas belong to the preset.
+const IN_CONFIG: [&str; 10] = [
+    "preset",
+    "every",
+    "trim_idle",
+    "standby_guard_mb",
+    "cooldown_secs",
+    "warning",
+    "danger",
+    "protect_foreground",
+    "hard_trim",
+    "log_results",
+];
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prefs {
     pub dark: bool,
@@ -25,12 +39,8 @@ pub struct Prefs {
     pub above: u32,
     /// Auto-clean every N minutes, 0 = disabled.
     pub every: u32,
-    /// `daemon.interval_secs` (in minutes) last taken from the TOML config.
-    pub config_every: u32,
     /// Trim the apps that nobody used for N minutes, 0 = disabled.
     pub trim_idle: u32,
-    /// `daemon.trim_idle_secs` (in minutes) last taken from the TOML config.
-    pub config_trim_idle: u32,
     /// Purge standby lists once they exceed this many MiB, 0 = disabled.
     pub standby_guard_mb: u32,
     pub cooldown_secs: u32,
@@ -60,9 +70,7 @@ impl Prefs {
             preset: Some(cfg.clean.default_preset),
             above: 0,
             every: minutes(cfg.daemon.interval_secs),
-            config_every: minutes(cfg.daemon.interval_secs),
             trim_idle: minutes(cfg.daemon.trim_idle_secs),
-            config_trim_idle: minutes(cfg.daemon.trim_idle_secs),
             standby_guard_mb: cfg
                 .daemon
                 .standby_threshold_mb
@@ -86,50 +94,32 @@ impl Prefs {
         AppConfig::default_data_dir().join("gui.ini")
     }
 
-    /// The saved settings, or the defaults if there is no file yet. An error means that there are
-    /// settings which could not be read. Without a usable config, its interval is not known, and the
-    /// saved one stays.
-    pub fn load(path: &Path, cfg: Option<&AppConfig>) -> io::Result<Self> {
-        let mut prefs = Self::defaults(cfg.unwrap_or(&AppConfig::default()));
-        match std::fs::read(path) {
-            // Lossy, so one stray byte from an ANSI editor cannot discard every other setting.
-            Ok(raw) => {
-                let raw = String::from_utf8_lossy(&raw);
-                match cfg {
-                    Some(cfg) => prefs.restore(&raw, cfg),
-                    None => prefs.apply(&raw),
-                }
+    /// Layer the text of `gui.ini` over the settings from the config. The last change counts: a choice
+    /// in the app is over when the config has another value than the one noted with that choice.
+    fn restore(&mut self, raw: &str) {
+        let mut over = Vec::new();
+        for note in raw.lines().filter_map(|line| line.strip_prefix("config_")) {
+            let mut noted = self.clone();
+            noted.apply(note);
+            if noted != *self {
+                over.push(key_of(note));
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
         }
-        Ok(prefs)
+        if over.contains(&"preset") {
+            over.push("regions");
+        }
+        self.apply_except(raw, &over);
     }
 
-    /// Layer a saved `gui.ini` over the defaults. A `daemon.interval_secs` or `trim_idle_secs` that
-    /// changed in the TOML config since the last save wins; otherwise the choice made in the GUI is
-    /// kept.
-    fn restore(&mut self, raw: &str, cfg: &AppConfig) {
-        self.config_every = 0;
-        self.config_trim_idle = 0;
-        self.apply(raw);
-        for (setting, known, secs) in [
-            (&mut self.every, &mut self.config_every, cfg.daemon.interval_secs),
-            (&mut self.trim_idle, &mut self.config_trim_idle, cfg.daemon.trim_idle_secs),
-        ] {
-            let configured = minutes(secs);
-            if *known != configured {
-                *setting = configured;
-                *known = configured;
-            }
-        }
+    fn apply(&mut self, raw: &str) {
+        self.apply_except(raw, &[]);
     }
 
     /// Unknown keys and malformed values are ignored so a damaged file never blocks startup.
-    pub fn apply(&mut self, raw: &str) {
+    fn apply_except(&mut self, raw: &str, skipped: &[&str]) {
         let mut listed_regions = false;
         let mut named_preset = false;
-        for line in raw.trim_start_matches('\u{feff}').lines() {
+        for line in raw.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
@@ -137,6 +127,7 @@ impl Prefs {
             let flag = |current: bool| value.parse().unwrap_or(current);
             let number = |current: u32, max: u32| value.parse::<u32>().map_or(current, |v| v.min(max));
             match key.trim() {
+                key if skipped.contains(&key) => {}
                 "dark" => self.dark = flag(self.dark),
                 "on_top" => self.on_top = flag(self.on_top),
                 "show_health" => self.show_health = flag(self.show_health),
@@ -156,11 +147,7 @@ impl Prefs {
                 }
                 "above" => self.above = number(self.above, 99),
                 "every" => self.every = number(self.every, u32::MAX),
-                "config_every" => self.config_every = number(self.config_every, u32::MAX),
                 "trim_idle" => self.trim_idle = number(self.trim_idle, u32::MAX),
-                "config_trim_idle" => {
-                    self.config_trim_idle = number(self.config_trim_idle, u32::MAX);
-                }
                 "standby_guard_mb" => {
                     self.standby_guard_mb = number(self.standby_guard_mb, MAX_GUARD_MB);
                 }
@@ -195,7 +182,8 @@ impl Prefs {
         }
     }
 
-    pub fn serialize(&self) -> String {
+    /// Every setting, always as the same lines in the same order.
+    fn serialize(&self) -> String {
         let regions: Vec<&str> = self.regions.iter().map(MemoryRegion::slug).collect();
         let collapsed: String = self
             .collapsed
@@ -211,9 +199,7 @@ impl Prefs {
         let _ = writeln!(out, "preset={}", self.preset.map_or("custom", |p| p.name()));
         let _ = writeln!(out, "above={}", self.above);
         let _ = writeln!(out, "every={}", self.every);
-        let _ = writeln!(out, "config_every={}", self.config_every);
         let _ = writeln!(out, "trim_idle={}", self.trim_idle);
-        let _ = writeln!(out, "config_trim_idle={}", self.config_trim_idle);
         let _ = writeln!(out, "standby_guard_mb={}", self.standby_guard_mb);
         let _ = writeln!(out, "cooldown_secs={}", self.cooldown_secs);
         let _ = writeln!(out, "warning={}", self.warning);
@@ -225,12 +211,9 @@ impl Prefs {
         let _ = writeln!(out, "balloon={}", self.balloon);
         let _ = writeln!(out, "close_to_tray={}", self.close_to_tray);
         let _ = writeln!(out, "collapsed={}", collapsed);
-        if let Some((x, y)) = self.position {
-            let _ = writeln!(out, "position={},{}", x, y);
-        }
-        if !self.known_mistake.is_empty() {
-            let _ = writeln!(out, "known_mistake={}", self.known_mistake);
-        }
+        let position = self.position.map(|(x, y)| format!("{x},{y}"));
+        let _ = writeln!(out, "position={}", position.unwrap_or_default());
+        let _ = writeln!(out, "known_mistake={}", self.known_mistake);
         out
     }
 
@@ -279,24 +262,47 @@ fn replace_file(path: &Path, text: &str) -> io::Result<()> {
     while_locked(|| write_atomic(path, text.as_bytes()).or_else(|e| write_over().map_err(|_: io::Error| e)))
 }
 
-/// `gui.ini` and what is known about its content.
+/// The setting that a line of `gui.ini` is about.
+fn key_of(line: &str) -> &str {
+    line.split('=').next().unwrap_or(line).trim()
+}
+
+/// `gui.ini` and what is known about its content. It has only the settings that the user changed in
+/// the app, so that all others follow the config.
 pub struct PrefsFile {
     path: PathBuf,
-    /// The settings in the file. `None` if it exists but could not be read, and must be kept.
+    /// The text of the file. `None` if it exists but could not be read, and must be kept.
     saved: Option<String>,
+    /// The settings before any change in the app: those of the config. While that is refused, nobody
+    /// knows its values, and these are the ones of the file.
+    base: Prefs,
+    knows_config: bool,
 }
 
 impl PrefsFile {
+    /// `cfg` is `None` if the config is refused.
     pub fn open(path: PathBuf, cfg: Option<&AppConfig>) -> (Self, Prefs) {
-        let mut file = Self { path, saved: None };
-        let prefs = while_locked(|| file.read(cfg))
-            .unwrap_or_else(|_| Prefs::defaults(cfg.unwrap_or(&AppConfig::default())));
+        let base = Prefs::defaults(cfg.unwrap_or(&AppConfig::default()));
+        let mut file = Self { path, saved: None, base, knows_config: cfg.is_some() };
+        let prefs = while_locked(|| file.read()).unwrap_or_else(|_| file.base.clone());
         (file, prefs)
     }
 
-    pub fn read(&mut self, cfg: Option<&AppConfig>) -> io::Result<Prefs> {
-        let prefs = Prefs::load(&self.path, cfg)?;
-        self.saved = Some(prefs.serialize());
+    fn read(&mut self) -> io::Result<Prefs> {
+        let raw = match std::fs::read(&self.path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+            read => read?,
+        };
+        // Lossy, so one stray byte from an ANSI editor cannot discard every other setting.
+        let raw = String::from_utf8_lossy(&raw).trim_start_matches('\u{feff}').to_string();
+        let mut prefs = self.base.clone();
+        if self.knows_config {
+            prefs.restore(&raw);
+        } else {
+            prefs.apply(&raw);
+            self.base = prefs.clone();
+        }
+        self.saved = Some(raw);
         Ok(prefs)
     }
 
@@ -305,18 +311,51 @@ impl PrefsFile {
     }
 
     /// Settings of a file that was locked before, once they can be read.
-    pub fn read_again(&mut self, cfg: Option<&AppConfig>) -> Option<Prefs> {
-        self.is_unread().then(|| self.read(cfg).ok()).flatten()
+    pub fn read_again(&mut self) -> Option<Prefs> {
+        self.is_unread().then(|| self.read().ok()).flatten()
+    }
+
+    /// The settings to go on with after the config has changed.
+    pub fn follow(&mut self, cfg: &AppConfig, prefs: &Prefs) -> Prefs {
+        let changes = self.changes(prefs);
+        self.base = Prefs::defaults(cfg);
+        self.knows_config = true;
+        let mut prefs = self.base.clone();
+        prefs.restore(&changes);
+        prefs
+    }
+
+    /// The new text of the file: each setting that the user changed, and what the config said then.
+    fn changes(&self, prefs: &Prefs) -> String {
+        let saved = self.saved.as_deref().unwrap_or_default();
+        let mut text = String::new();
+        for (before, now) in self.base.serialize().lines().zip(prefs.serialize().lines()) {
+            let key = key_of(now);
+            if now != before {
+                let _ = writeln!(text, "{now}");
+                if self.knows_config && IN_CONFIG.contains(&key) {
+                    let _ = writeln!(text, "config_{before}");
+                }
+            } else if !self.knows_config {
+                // Without the config, nobody can say if this is a choice. So the file keeps its lines.
+                let is_same = |line: &&str| key_of(line.strip_prefix("config_").unwrap_or(line)) == key;
+                saved.lines().filter(is_same).for_each(|line| text.extend([line, "\n"]));
+            }
+        }
+        text
     }
 
     pub fn save(&mut self, prefs: &Prefs) -> io::Result<()> {
+        let text = self.changes(prefs);
         let Some(saved) = &mut self.saved else {
             return Err(io::Error::other("gui.ini could not be read"));
         };
-        let text = prefs.serialize();
         if *saved != text {
             with_user_rights(&self.path, || replace_file(&self.path, &text))?;
             *saved = text;
+        }
+        if !self.knows_config {
+            self.base = prefs.clone();
         }
         Ok(())
     }
@@ -506,6 +545,98 @@ impl AutoClean {
 mod tests {
     use super::*;
 
+    fn config(toml: &str) -> AppConfig {
+        AppConfig::from_toml(toml).unwrap()
+    }
+
+    /// Start with this text in `gui.ini`. Without `cfg`, the config is refused.
+    fn start(text: &str, cfg: Option<&AppConfig>) -> (PrefsFile, Prefs) {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("ramzero-start-{}-{id}.ini", std::process::id()));
+        std::fs::write(&path, text).unwrap();
+        let started = PrefsFile::open(path.clone(), cfg);
+        std::fs::remove_file(&path).unwrap();
+        started
+    }
+
+    #[test]
+    fn only_changes_are_saved_and_the_last_one_counts() {
+        let (mut file, mut prefs) = start("", Some(&config("[daemon]\ncooldown_secs = 90\n")));
+        assert_eq!(file.changes(&prefs), "");
+        prefs.dark = false;
+        prefs.cooldown_secs = 120;
+        let text = file.changes(&prefs);
+        assert_eq!(text, "dark=false\ncooldown_secs=120\nconfig_cooldown_secs=90\n");
+
+        // Everything else follows the config, at the next start and in the running app.
+        let edited = config(
+            "[general]\nlog_history = false\n[clean]\ndefault_preset = \"safe\"\nhard_trim = true\n\
+             protect_foreground = false\n[daemon]\ncooldown_secs = 90\nstandby_threshold_mb = 4096\n\
+             interval_secs = 60\ntrim_idle_secs = 600\n[display]\nwarning_percent = 60\ndanger_percent = 80\n",
+        );
+        let expected = Prefs { dark: false, cooldown_secs: 120, ..Prefs::defaults(&edited) };
+        assert_eq!(start(&text, Some(&edited)).1, expected);
+        prefs = file.follow(&edited, &prefs);
+        assert_eq!(prefs, expected);
+
+        // The user changes the same setting in the config later, or sets it back in the app.
+        prefs.select_preset(CleanPreset::Max);
+        prefs.toggle_region(MemoryRegion::DnsCache);
+        prefs.every = 0;
+        let text = file.changes(&prefs);
+        assert_eq!(start(&text, Some(&edited)).1, prefs);
+        let newest = config("[clean]\ndefault_preset = \"gaming\"\n[daemon]\ncooldown_secs = 600\n");
+        let expected = Prefs { dark: false, ..Prefs::defaults(&newest) };
+        assert_eq!(start(&text, Some(&newest)).1, expected);
+        assert_eq!(file.follow(&newest, &prefs), expected);
+        assert_eq!(file.changes(&expected), "dark=false\n");
+
+        // The config changes every setting that it has, so each of them needs its note.
+        let (file, _) = start("", Some(&AppConfig::default()));
+        assert_eq!(file.changes(&Prefs::defaults(&edited)).matches("config_").count(), IN_CONFIG.len());
+    }
+
+    #[test]
+    fn a_refused_config_loses_and_pins_nothing() {
+        // "Off" is the default too, but here it is a choice.
+        let (mut file, mut prefs) = start("every=0\nconfig_every=30\nwarning=75\nconfig_warning=65\n", None);
+        assert_eq!((prefs.every, prefs.warning), (0, 75));
+        prefs.dark = false;
+        prefs.trim_idle = 10;
+        let text = file.changes(&prefs);
+        let expected = "dark=false\nevery=0\nconfig_every=30\ntrim_idle=10\nwarning=75\nconfig_warning=65\n";
+        assert_eq!(text, expected);
+
+        let corrected = config(
+            "[daemon]\ninterval_secs = 1800\ncooldown_secs = 600\n[display]\nwarning_percent = 65\n",
+        );
+        let expected = Prefs { dark: false, every: 0, trim_idle: 10, warning: 75, ..Prefs::defaults(&corrected) };
+        assert_eq!(start(&text, Some(&corrected)).1, expected);
+        assert_eq!(file.follow(&corrected, &prefs), expected);
+        // Now the config is known, also for the choice that was made without it.
+        assert_eq!(file.changes(&expected), text.replace("=10\n", "=10\nconfig_trim_idle=0\n"));
+    }
+
+    #[test]
+    fn a_file_of_version_3_0_keeps_its_meaning() {
+        let text = "dark=true\non_top=true\nshow_health=true\nconfirm=true\n\
+                    regions=combine-memory-lists,registry-cache,modified-file-cache,system-file-cache,\
+                    dns-cache,working-set,standby-priority0\npreset=default\nabove=0\nevery=0\n\
+                    config_every=0\nstandby_guard_mb=0\ncooldown_secs=60\nwarning=70\ndanger=90\n\
+                    protect_foreground=true\nhard_trim=false\nlog_results=true\nstart_minimized=false\n\
+                    balloon=true\nclose_to_tray=true\ncollapsed=0100\nposition=10,20\n";
+        let cfg = config("[daemon]\ncooldown_secs = 600\ninterval_secs = 300\n");
+        let (file, prefs) = start(text, Some(&cfg));
+        // It has every setting, so the cooldown can be a choice. The interval is new in the config.
+        assert_eq!((prefs.cooldown_secs, prefs.every, prefs.on_top), (60, 5, true));
+        // From now on, it has only what differs.
+        let changes = "on_top=true\ncooldown_secs=60\nconfig_cooldown_secs=600\ncollapsed=0100\nposition=10,20\n";
+        assert_eq!(file.changes(&prefs), changes);
+        let (file, prefs) = start(text, None);
+        assert_eq!(file.changes(&prefs), text, "not while the config is refused");
+    }
+
     #[test]
     fn prefs_roundtrip_and_ignore_garbage() {
         let cfg = AppConfig::default();
@@ -515,7 +646,6 @@ mod tests {
         prefs.collapsed = [false, true, false, true];
         prefs.position = Some((-20, 40));
         prefs.trim_idle = 30;
-        prefs.config_trim_idle = 10;
         prefs.known_mistake = "config.toml: line 2: expected 'key = value'".to_string();
         prefs.toggle_region(MemoryRegion::StandbyList);
 
@@ -531,25 +661,17 @@ mod tests {
 
     #[test]
     fn configured_interval_applies_on_startup_until_overridden_in_the_gui() {
-        let cfg = AppConfig::from_toml("[daemon]\ninterval_secs = 60\n").unwrap();
-        assert_eq!(Prefs::defaults(&cfg).every, 1);
-
+        let cfg = config("[daemon]\ninterval_secs = 60\n");
         // A gui.ini saved before the config had an interval picks it up.
-        let mut prefs = Prefs::defaults(&cfg);
-        prefs.restore("every=0\n", &cfg);
+        let (file, mut prefs) = start("every=0\nconfig_every=0\n", Some(&cfg));
         assert_eq!(prefs.every, 1);
 
         // A later choice in the GUI survives restarts while the config is unchanged.
         prefs.every = 30;
-        let saved = prefs.serialize();
-        let mut next = Prefs::defaults(&cfg);
-        next.restore(&saved, &cfg);
-        assert_eq!(next.every, 30);
-
-        let edited = AppConfig::from_toml("[daemon]\ninterval_secs = 90\n").unwrap();
-        let mut after_edit = Prefs::defaults(&edited);
-        after_edit.restore(&saved, &edited);
-        assert_eq!(after_edit.every, 2);
+        let saved = file.changes(&prefs);
+        assert_eq!(start(&saved, Some(&cfg)).1.every, 30);
+        let edited = config("[daemon]\ninterval_secs = 90\n");
+        assert_eq!(start(&saved, Some(&edited)).1.every, 2);
 
         let mut auto = AutoClean::new(Instant::now());
         let later = Instant::now() + Duration::from_secs(61);
@@ -561,25 +683,19 @@ mod tests {
 
     #[test]
     fn the_idle_time_follows_the_config_until_overridden_in_the_gui() {
-        let config = |secs| AppConfig::from_toml(&format!("[daemon]\ntrim_idle_secs = {secs}\n")).unwrap();
-        assert_eq!(Prefs::defaults(&AppConfig::default()).trim_idle, 0);
-        assert_eq!(Prefs::defaults(&config(600)).trim_idle, 10);
-        let restored = |raw: &str, cfg: &AppConfig| {
-            let mut prefs = Prefs::defaults(cfg);
-            prefs.restore(raw, cfg);
-            prefs
-        };
+        let config = |secs| config(&format!("[daemon]\ntrim_idle_secs = {secs}\n"));
         // A gui.ini from before this setting picks it up.
-        let mut prefs = restored("every=15\nconfig_every=0\n", &config(600));
+        let (file, mut prefs) = start("every=15\nconfig_every=0\n", Some(&config(600)));
         assert_eq!((prefs.trim_idle, prefs.every), (10, 15));
         // A choice in the GUI, also "off", stays as long as the config does.
         for chosen in [30, 0] {
             prefs.trim_idle = chosen;
-            assert_eq!(restored(&prefs.serialize(), &config(600)).trim_idle, chosen);
+            let saved = file.changes(&prefs);
+            assert_eq!(start(&saved, Some(&config(600))).1.trim_idle, chosen);
+            let after_edit = start(&saved, Some(&config(1201))).1;
+            assert_eq!((after_edit.trim_idle, after_edit.every), (21, 15));
+            assert_eq!(start(&saved, Some(&AppConfig::default())).1.trim_idle, 0);
         }
-        let after_edit = restored(&prefs.serialize(), &config(1201));
-        assert_eq!((after_edit.trim_idle, after_edit.every), (21, 15));
-        assert_eq!(restored(&after_edit.serialize(), &AppConfig::default()).trim_idle, 0);
     }
 
     #[test]
@@ -632,14 +748,14 @@ mod tests {
         prefs.every = 0;
         prefs.warning = 55;
         file.save(&prefs).unwrap();
-        assert_eq!(Prefs::load(&path, Some(&cfg)).unwrap(), prefs);
+        assert_eq!(PrefsFile::open(path.clone(), Some(&cfg)).1, prefs);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 
         // A byte order mark and a stray ANSI byte only affect the line they are on.
         let mut raw = b"\xEF\xBB\xBFdark=false\nnote=\xE9\n".to_vec();
         raw.extend_from_slice(b"every=15\nconfig_every=1\n");
         std::fs::write(&path, raw).unwrap();
-        let loaded = Prefs::load(&path, Some(&cfg)).unwrap();
+        let loaded = PrefsFile::open(path, Some(&cfg)).1;
         assert_eq!((loaded.dark, loaded.every), (false, 15));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -660,17 +776,13 @@ mod tests {
 
         let lock = open(0);
         let (mut file, defaults) = PrefsFile::open(path.clone(), Some(&cfg));
-        assert!(file.is_unread() && file.read_again(Some(&cfg)).is_none());
+        assert!(file.is_unread() && file.read_again().is_none());
         drop(lock);
         // Free again, but these are not the settings of the user.
         assert!(file.save(&defaults).is_err());
-        let mut prefs = file.read_again(Some(&cfg)).unwrap();
+        let mut prefs = file.read_again().unwrap();
         assert_eq!((prefs.above, prefs.confirm, prefs.position), (80, false, Some((1000, 1000))));
-        assert!(!file.is_unread() && file.read_again(Some(&cfg)).is_none());
-
-        // The interval that was picked in the app outlives a config that cannot be used.
-        std::fs::write(&path, "every=15\nconfig_every=30\n").unwrap();
-        assert_eq!(file.read(None).unwrap().every, 15);
+        assert!(!file.is_unread() && file.read_again().is_none());
 
         // This one allows to write, but not to replace the file. The last text is shorter.
         let reader = open(SHARE_READ_AND_WRITE);
@@ -679,12 +791,21 @@ mod tests {
         prefs.position = None;
         file.save(&prefs).unwrap();
         drop(reader);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), prefs.serialize());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), file.changes(&prefs));
 
         // Without a change there is nothing to write.
         std::fs::write(&path, "above=85\n").unwrap();
         file.save(&prefs).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "above=85\n");
+
+        // While the config is refused, a setting can be changed, and changed back.
+        std::fs::write(&path, "every=0\nconfig_every=30\n").unwrap();
+        let (mut file, mut prefs) = PrefsFile::open(path.clone(), None);
+        for every in [15, 0] {
+            prefs.every = every;
+            file.save(&prefs).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("every={every}\n"));
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -827,8 +948,7 @@ mod tests {
             for checked in [true, false] {
                 prefs.protect_foreground = checked;
                 // The choice also has to survive a restart.
-                let mut restored = Prefs::defaults(&cfg);
-                restored.restore(&prefs.serialize(), &cfg);
+                let restored = start(&start("", Some(&cfg)).0.changes(&prefs), Some(&cfg)).1;
                 for what in every_kind {
                     let request = build_request(&restored, &cfg, what);
                     assert_eq!(request.protect_foreground, checked, "{configured} {what:?}");
