@@ -1,10 +1,11 @@
 //! GUI preferences (`gui.ini` beside the RamZero data files) and the auto-clean decision logic.
 //! Kept separate from the TOML config so the GUI never rewrites a hand-edited file.
 
-use crate::config::AppConfig;
+use crate::config::{write_atomic, AppConfig};
 use crate::engine::{use_smart_working_set, CleanPreset, CleanRequest, MemoryRegion};
 use crate::winapi::processes::{find_running_matching_with, ProcessScanner};
 use std::fmt::Write as _;
+use std::io::{self, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -58,7 +59,7 @@ impl Prefs {
                 .daemon
                 .standby_threshold_mb
                 .map_or(0, |v| v.min(MAX_GUARD_MB.into()) as u32),
-            cooldown_secs: cfg.daemon.cooldown_secs.min(3600) as u32,
+            cooldown_secs: cfg.daemon.cooldown_secs.try_into().unwrap_or(u32::MAX),
             warning: percent(cfg.display.warning_percent),
             danger: percent(cfg.display.danger_percent),
             protect_foreground: cfg.clean.protect_foreground,
@@ -76,30 +77,17 @@ impl Prefs {
         AppConfig::default_data_dir().join("gui.ini")
     }
 
-    pub fn load(path: &Path, cfg: &AppConfig) -> Self {
+    /// The saved settings, or the defaults if there is no file yet. An error means that there are
+    /// settings which could not be read.
+    pub fn load(path: &Path, cfg: &AppConfig) -> io::Result<Self> {
         let mut prefs = Self::defaults(cfg);
-        // Lossy, so one stray byte from an ANSI editor cannot discard every other setting.
-        if let Ok(raw) = std::fs::read(path) {
-            prefs.restore(&String::from_utf8_lossy(&raw), cfg);
+        match std::fs::read(path) {
+            // Lossy, so one stray byte from an ANSI editor cannot discard every other setting.
+            Ok(raw) => prefs.restore(&String::from_utf8_lossy(&raw), cfg),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
-        prefs
-    }
-
-    /// Replace the file in one step: the last save happens while Windows is shutting down, and
-    /// a half-written file would lose every setting.
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let text = self.serialize();
-        let staged = path.with_extension("ini.tmp");
-        let replaced = std::fs::write(&staged, &text).and_then(|()| std::fs::rename(&staged, path));
-        if replaced.is_err() {
-            // A scanner or sync client may hold the old file open without delete sharing.
-            let _ = std::fs::remove_file(&staged);
-            return std::fs::write(path, text);
-        }
-        Ok(())
+        Ok(prefs)
     }
 
     /// Layer a saved `gui.ini` over the defaults. A `daemon.interval_secs` that changed in the
@@ -144,12 +132,12 @@ impl Prefs {
                     named_preset = true;
                 }
                 "above" => self.above = number(self.above, 99),
-                "every" => self.every = number(self.every, 1440),
-                "config_every" => self.config_every = number(self.config_every, 1440),
+                "every" => self.every = number(self.every, u32::MAX),
+                "config_every" => self.config_every = number(self.config_every, u32::MAX),
                 "standby_guard_mb" => {
                     self.standby_guard_mb = number(self.standby_guard_mb, MAX_GUARD_MB);
                 }
-                "cooldown_secs" => self.cooldown_secs = number(self.cooldown_secs, 3600),
+                "cooldown_secs" => self.cooldown_secs = number(self.cooldown_secs, u32::MAX),
                 "warning" => self.warning = number(self.warning, 100),
                 "danger" => self.danger = number(self.danger, 100),
                 "protect_foreground" => self.protect_foreground = flag(self.protect_foreground),
@@ -241,7 +229,80 @@ fn in_kernel_order(keep: impl Fn(MemoryRegion) -> bool) -> Vec<MemoryRegion> {
 fn interval_minutes(cfg: &AppConfig) -> u32 {
     cfg.daemon
         .interval_secs
-        .map_or(0, |secs| secs.div_ceil(60).min(1440) as u32)
+        .map_or(0, |secs| secs.div_ceil(60).try_into().unwrap_or(u32::MAX))
+}
+
+/// Try a file operation again for a moment while another program locks the file.
+fn while_locked<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    for _ in 0..5 {
+        match operation() {
+            Err(e) if matches!(e.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION)) => {
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            done => return done,
+        }
+    }
+    operation()
+}
+
+/// Replace the file in one step: the last save happens while Windows is shutting down, and
+/// a half-written file would lose every setting.
+fn replace_file(path: &Path, text: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // A scanner or sync client may hold the old file open without delete sharing. Write over the
+    // old text then, and never empty the file first.
+    let write_over = || {
+        let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+        file.write_all(text.as_bytes())?;
+        file.set_len(text.len() as u64)
+    };
+    while_locked(|| write_atomic(path, text.as_bytes()).or_else(|e| write_over().map_err(|_: io::Error| e)))
+}
+
+/// `gui.ini` and what is known about its content.
+pub struct PrefsFile {
+    path: PathBuf,
+    /// The settings in the file. `None` if it exists but could not be read, and must be kept.
+    saved: Option<String>,
+}
+
+impl PrefsFile {
+    pub fn open(path: PathBuf, cfg: &AppConfig) -> (Self, Prefs) {
+        let mut file = Self { path, saved: None };
+        let prefs = while_locked(|| file.read(cfg)).unwrap_or_else(|_| Prefs::defaults(cfg));
+        (file, prefs)
+    }
+
+    fn read(&mut self, cfg: &AppConfig) -> io::Result<Prefs> {
+        let prefs = Prefs::load(&self.path, cfg)?;
+        self.saved = Some(prefs.serialize());
+        Ok(prefs)
+    }
+
+    pub fn is_unread(&self) -> bool {
+        self.saved.is_none()
+    }
+
+    /// Settings of a file that was locked before, once they can be read.
+    pub fn read_again(&mut self, cfg: &AppConfig) -> Option<Prefs> {
+        self.is_unread().then(|| self.read(cfg).ok()).flatten()
+    }
+
+    pub fn save(&mut self, prefs: &Prefs) -> io::Result<()> {
+        let Some(saved) = &mut self.saved else {
+            return Err(io::Error::other("gui.ini could not be read"));
+        };
+        let text = prefs.serialize();
+        if *saved != text {
+            replace_file(&self.path, &text)?;
+            *saved = text;
+        }
+        Ok(())
+    }
 }
 
 /// What a cleanup run should cover.
@@ -519,22 +580,88 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ramzero-prefs-{}", std::process::id()));
         let path = dir.join("gui.ini");
         let cfg = AppConfig::from_toml("[daemon]\ninterval_secs = 60\n").unwrap();
-        let mut prefs = Prefs::defaults(&cfg);
-        prefs.save(&path).unwrap();
+        let (mut file, mut prefs) = PrefsFile::open(path.clone(), &cfg);
+        prefs.warning = 60;
+        file.save(&prefs).unwrap();
         // Switching the configured timer off in the GUI must survive a restart.
         prefs.every = 0;
         prefs.warning = 55;
-        prefs.save(&path).unwrap();
-        assert_eq!(Prefs::load(&path, &cfg), prefs);
+        file.save(&prefs).unwrap();
+        assert_eq!(Prefs::load(&path, &cfg).unwrap(), prefs);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 
         // A byte order mark and a stray ANSI byte only affect the line they are on.
         let mut raw = b"\xEF\xBB\xBFdark=false\nnote=\xE9\n".to_vec();
         raw.extend_from_slice(b"every=15\nconfig_every=1\n");
         std::fs::write(&path, raw).unwrap();
-        let loaded = Prefs::load(&path, &cfg);
+        let loaded = Prefs::load(&path, &cfg).unwrap();
         assert_eq!((loaded.dark, loaded.every), (false, 15));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_in_use_is_read_later_and_never_lost() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ_AND_WRITE: u32 = 3;
+        let dir = std::env::temp_dir().join(format!("ramzero-locked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gui.ini");
+        std::fs::write(&path, "above=80\nconfirm=false\nposition=1000,1000\n").unwrap();
+        let cfg = AppConfig::default();
+        let open = |share| {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).share_mode(share).open(&path).unwrap()
+        };
+
+        let lock = open(0);
+        let (mut file, defaults) = PrefsFile::open(path.clone(), &cfg);
+        assert!(file.is_unread() && file.read_again(&cfg).is_none());
+        drop(lock);
+        // Free again, but these are not the settings of the user.
+        assert!(file.save(&defaults).is_err());
+        let mut prefs = file.read_again(&cfg).unwrap();
+        assert_eq!((prefs.above, prefs.confirm, prefs.position), (80, false, Some((1000, 1000))));
+        assert!(!file.is_unread() && file.read_again(&cfg).is_none());
+
+        // This one allows to write, but not to replace the file. The last text is shorter.
+        let reader = open(SHARE_READ_AND_WRITE);
+        prefs.warning = 55;
+        file.save(&prefs).unwrap();
+        prefs.position = None;
+        file.save(&prefs).unwrap();
+        drop(reader);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), prefs.serialize());
+
+        // Without a change there is nothing to write.
+        std::fs::write(&path, "above=85\n").unwrap();
+        file.save(&prefs).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "above=85\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_locked_file_is_tried_again() {
+        let tries = |mut errors: Vec<i32>| {
+            let mut tries = 0;
+            let result = while_locked(|| {
+                tries += 1;
+                errors.pop().map_or(Ok(()), |code| Err(io::Error::from_raw_os_error(code)))
+            });
+            (tries, result.is_ok())
+        };
+        const FILE_NOT_FOUND: i32 = 2;
+        assert_eq!(tries(vec![5, 32]), (3, true));
+        assert_eq!(tries(vec![FILE_NOT_FOUND]), (1, false));
+    }
+
+    #[test]
+    fn long_waits_from_the_config_are_not_shortened() {
+        let toml = "[daemon]\ninterval_secs = 172800\ncooldown_secs = 7200\n";
+        let prefs = Prefs::defaults(&AppConfig::from_toml(toml).unwrap());
+        assert_eq!((prefs.every, prefs.cooldown_secs), (2880, 7200));
+        let mut loaded = Prefs::defaults(&AppConfig::default());
+        loaded.apply(&prefs.serialize());
+        assert_eq!(loaded, prefs);
     }
 
     #[test]
