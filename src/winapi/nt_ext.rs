@@ -689,7 +689,7 @@ mod tests {
             let child = Command::new("cmd.exe")
                 .args(args)
                 .stdin(Stdio::piped())
-                .stdout(Stdio::null())
+                .stdout(Stdio::piped())
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
             Self(child.unwrap())
@@ -786,7 +786,9 @@ mod tests {
         let mut ledger = EcoLedger::default();
         ledger.lower(api, ended.0.id(), "ended.exe").unwrap();
         ledger.lower(api, running.0.id(), "running.exe").unwrap();
+        let pid = ended.0.id();
         drop(ended);
+        wait_until_gone(pid);
         ledger.absorb(EcoLedger::default());
         let names: Vec<&str> = ledger.lowered.iter().map(|l| l.name.as_str()).collect();
         assert_eq!(names, ["running.exe"]);
@@ -876,6 +878,11 @@ mod tests {
         }
     }
 
+    /// Windows lists a process for a moment after its end.
+    fn wait_until_gone(pid: u32) {
+        wait_for(|procs| (!procs.iter().any(|p| p.pid == pid)).then_some(()));
+    }
+
     /// A shell that was lowered and then started `cmd`, which started `ping`.
     struct Family {
         ledger: EcoLedger,
@@ -886,13 +893,13 @@ mod tests {
 
     impl Family {
         fn start() -> Self {
-            use std::io::Write;
+            use std::io::{BufRead, BufReader, Write};
 
             let mut shell = Idle::cmd(&["/d", "/q"]);
             shell.set_priority(MEMORY_PRIORITY_NORMAL);
             let mut ledger = EcoLedger::default();
             ledger.lower(priority_api().unwrap(), shell.0.id(), "shell.exe").unwrap();
-            let line = b"cmd /d /c ping -n 60 127.0.0.1 >nul\r\n";
+            let line = b"cmd /d /c ping -n 60 127.0.0.1\r\n";
             shell.0.stdin.as_mut().unwrap().write_all(line).unwrap();
             let child_of = |parent, name: &str| {
                 wait_for(|procs| {
@@ -904,6 +911,13 @@ mod tests {
             };
             let child = child_of(shell.0.id(), "cmd");
             let grandchild = child_of(child, "ping");
+            // `cmd` may still be starting it until it writes its first line.
+            let mut output = BufReader::new(shell.0.stdout.take().unwrap());
+            let mut text = Vec::new();
+            while !text.ends_with(b"127.0.0.1") {
+                assert_ne!(output.read_until(b'1', &mut text).unwrap(), 0);
+            }
+            shell.0.stdout = Some(output.into_inner());
             let family = Self {
                 ledger,
                 shell,
@@ -933,7 +947,7 @@ mod tests {
                     TerminateProcess(process.0, 0);
                 }
             }
-            wait_for(|procs| (!procs.iter().any(|p| p.pid == pid)).then_some(()));
+            wait_until_gone(pid);
         }
     }
 
