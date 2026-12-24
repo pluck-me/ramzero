@@ -457,6 +457,9 @@ impl App {
             Level::Warning => COLOR_WARNING,
             Level::Danger => COLOR_DANGER,
         };
+        if !self.tray.due(percent as u32, color) {
+            return;
+        }
         let mut tip = format!(
             "Physical: {:.1}%\nPagefile: {:.1}%\nSystem cache: {:.1}%",
             percent,
@@ -640,7 +643,8 @@ fn finish_clean(outcome: Outcome, eco: EcoLedger) {
             Err(e) => (format!("Cleaning failed: {e}"), true),
         };
         app.status = message.clone();
-        app.sample(true);
+        let shown = app.visible();
+        app.sample(shown);
         if app.prefs.balloon {
             app.tray.balloon = Some((message, warning));
         }
@@ -1338,6 +1342,13 @@ unsafe extern "system" fn wnd_proc(owner: Handle, msg: u32, w: usize, l: isize) 
         }
         tray::CALLBACK => {
             let event = (l as u32) & 0xFFFF;
+            if event == WM_MOUSEMOVE {
+                with(|app| {
+                    if app.tray.watch() {
+                        app.update_tray();
+                    }
+                });
+            }
             if !matches!(
                 event,
                 NIN_SELECT | NIN_KEYSELECT | WM_MBUTTONUP | WM_CONTEXTMENU
@@ -1669,7 +1680,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
     apply_on_top();
 
     with(|app| {
-        app.sample(true);
+        app.sample(!minimized);
         app.update_tray();
         app.register_hotkey();
     });
